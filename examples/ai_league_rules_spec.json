@@ -1,0 +1,67 @@
+{
+  "title": "FM27 AI Custom China League Rules",
+  "author": "FM27AI",
+  "description": "Custom 2-tier Chinese league pyramid with Championship/Relegation split groups, 32-team FA Cup, foreign/U21 rules, and transfer windows",
+  "nation": "中国",
+  "season_start": "2026-03-07",
+  "season_end": "2026-11-28",
+  "season_update_day": "01-15",
+  "verified_versions": ["27.0.0"],
+  "discipline": {
+    "yellow_limit": 4,
+    "yellow_ban": 1,
+    "red_ban": 1
+  },
+  "transfer_windows": [
+    {"start": "01-09", "end": "02-27"},
+    {"start": "06-18", "end": "07-22"}
+  ],
+  "fixture_rules": [
+    {
+      "subs_used": 5,
+      "subs_bench": 12,
+      "max_foreign_starting11": 5,
+      "max_foreign_match": 5,
+      "max_foreign_squad": 6,
+      "min_u21_match": 2,
+      "min_u21_first11": 1,
+      "max_squad_size": 30
+    }
+  ],
+  "divisions": [
+    {
+      "comp": "中超",
+      "level": 0,
+      "teams": 16,
+      "rounds": 1,
+      "promotion_places": 0,
+      "relegation_places": 2,
+      "split_groups": [
+        {"name": "争冠组", "top_n": 8, "rounds": 2, "keep_points": true},
+        {"name": "保级组", "bottom_n": 8, "rounds": 2, "keep_points": true}
+      ],
+      "prize_money": [5000000, 3000000, 2000000, 1000000],
+      "fixture_rule_index": 0
+    },
+    {
+      "comp": "中甲",
+      "level": 1,
+      "teams": 16,
+      "rounds": 2,
+      "promotion_places": 2,
+      "relegation_places": 2,
+      "lower_comp": 130932,
+      "fixture_rule_index": 0
+    }
+  ],
+  "cups": [
+    {
+      "comp": "中国足协杯",
+      "teams": 32,
+      "cup_type": 2,
+      "two_legged_semis": true,
+      "extra_time_penalties": true,
+      "fixture_rule_index": 0
+    }
+  ]
+}

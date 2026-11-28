@@ -1,0 +1,101 @@
+{
+  "title": "FM27 AI All DB Features Test",
+  "author": "FM27AI",
+  "description": "Comprehensive test: Club finances/facilities, Stadium capacity, Comp rep, Nation youth rating, Player PDxx attributes/positions/foot, Free Agent release, and New Wonderkid with negative PA (-95)",
+  "edit_date": "2026-11-29",
+  "edits": [
+    {"club": "曼联", "field": "Crep", "value": 9999},
+    {"club": "曼联", "field": "Ccba", "value": 500000000},
+    {"club": "曼联", "field": "Ctbu", "value": 300000000},
+    {"club": "曼联", "field": "Ctlv", "value": 20},
+    {"club": "曼联", "field": "Cyfb", "value": 20},
+    {"club": "曼联", "field": "Cytv", "value": 20},
+    {"club": "曼联", "field": "Crcb", "value": 20},
+    {"club": "曼联", "field": "Cyim", "value": 20},
+    {"club": "曼联", "field": "CcfE", "value": 20},
+
+    {"stadium": "Old Trafford", "field": "Secy", "value": 110000},
+    {"stadium": "Old Trafford", "field": "Scpy", "value": 99000},
+    {"stadium": "Old Trafford", "field": "Sscy", "value": 99000},
+
+    {"comp": "中超", "field": "crep", "value": 185},
+
+    {"table": "National Team", "nation": "中国", "field": "NYRt", "value": 180},
+    {"table": "National Team", "nation": "中国", "field": "Nrep", "value": 8500},
+
+    {"player": "Lamine Yamal", "field": "PCAB", "value": 196},
+    {"player": "Lamine Yamal", "field": "PPAB", "value": 200},
+    {"player": "Lamine Yamal", "field": "PDfn", "value": 20},
+    {"player": "Lamine Yamal", "field": "PDdr", "value": 20},
+    {"player": "Lamine Yamal", "field": "PDpc", "value": 20},
+    {"player": "Lamine Yamal", "field": "PDac", "value": 20},
+    {"player": "Lamine Yamal", "field": "PDde", "value": 20},
+    {"player": "Lamine Yamal", "field": "PDlf", "value": 20},
+    {"player": "Lamine Yamal", "field": "PDri", "value": 18},
+    {"player": "Lamine Yamal", "field": "Pace", "value": 20}
+  ],
+  "transfers": [
+    {"player": "Harry Kane", "club": null}
+  ],
+  "create_players": [
+    {
+      "first_name": "Wei",
+      "second_name": "Chen",
+      "shirt_name": "W. Chen",
+      "dob": "2009-08-08",
+      "gender": "男",
+      "ethnicity": "东亚",
+      "skin_tone": 6,
+      "hair_colour": "黑色",
+      "hair_length": "短",
+      "body_type": "偏瘦健壮",
+      "height": 184,
+      "birth_city": "上海",
+      "nation": "中国",
+      "nationality_info": "出生在此国",
+      "second_nations": ["西班牙"],
+      "club": "皇家马德里",
+      "contract_type": "全职",
+      "join_date": "2026-07-01",
+      "contract_signed": "2026-07-01",
+      "contract_expiry": "2031-06-30",
+      "wage": 25000,
+      "squad_number": 29,
+      "preferred_squad_number": 9,
+      "squad_status": "一线队",
+      "u21_apps": 8,
+      "u21_goals": 5,
+      "ca": 115,
+      "pa": -95,
+      "left_foot": 15,
+      "right_foot": 20,
+      "positions": {
+        "ST": 20,
+        "AMR": 18,
+        "AML": 16,
+        "AMC": 14
+      },
+      "attributes": {
+        "PDfn": 16,
+        "PDdr": 15,
+        "PDft": 15,
+        "PDtc": 15,
+        "PDpc": 17,
+        "PDac": 17,
+        "PDal": 15,
+        "PDmv": 15,
+        "PDcp": 14,
+        "PDde": 17,
+        "Ppro": 18,
+        "Pamb": 17,
+        "PDcy": 14,
+        "PDim": 15
+      },
+      "traits": [
+        "推射死角",
+        "反越位",
+        "经常带球突破"
+      ]
+    }
+  ]
+}

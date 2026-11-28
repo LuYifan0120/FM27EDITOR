@@ -1,0 +1,298 @@
+"""Pack, repack, and natively verify FM27 .fmf (afe. / fmf.) archives.
+
+Verified 2026-11-29:
+- FM27 .fmf entries do NOT have a hidden-key 32-byte MAC trailer.
+- Each encrypted (`afe.`) entry chunk is simply:
+      u32(16) + u32(16) + random_key(16) + random_iv(16) + AES-128-CTR(data)
+  where `data` is either the raw entry bytes (`comp_mode=0`, matching official
+  Editor 27 output) or zstd(raw) (`comp_mode=3`, matching FM Scout archives).
+- Unencrypted (`fmf.`) archives store raw (or zstd) entry bytes directly.
+"""
+import argparse
+import json
+import os
+import secrets
+import struct
+import subprocess
+import sys
+import tempfile
+import zstandard as z
+from Crypto.Cipher import AES
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fmf_decrypt
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_ENGINE_ROOT = os.environ.get(
+    "FM27_ENGINE_ROOT",
+    os.path.join(REPO_ROOT, "_research", "tactics_release", "engine"),
+)
+DEFAULT_SIM_EXE = os.environ.get(
+    "FM27_SIM_EXE",
+    os.path.join(DEFAULT_ENGINE_ROOT, "fm27_native", "steam_27_1_1", "FM27Simulator.exe"),
+)
+DEFAULT_GAME_ROOT = os.environ.get(
+    "FM27_GAME_ROOT",
+    r"C:\Program Files (x86)\Steam\steamapps\common\Football Manager 27",
+)
+DEFAULT_DLL_SHA256 = "4781439443abfb4b8197de03f1bed5b76063c862d014cfe01c5f54d83c9875ee"
+
+
+def _pack_str(s: bytes) -> bytes:
+    return struct.pack("<I", len(s)) + s
+
+
+def encode_entry(plain: bytes, encrypted: bool = True, comp_mode: int = 0,
+                 key: bytes = None, iv: bytes = None) -> bytes:
+    """Encode a single entry into its archive payload chunk."""
+    if comp_mode == 3:
+        body = z.ZstdCompressor(level=3).compress(plain)
+    elif comp_mode == 0:
+        body = plain
+    else:
+        raise ValueError(f"unsupported comp_mode: {comp_mode}")
+
+    if not encrypted:
+        return body
+
+    if key is None:
+        key = secrets.token_bytes(16)
+    if iv is None:
+        iv = secrets.token_bytes(16)
+    if len(key) != 16 or len(iv) != 16:
+        raise ValueError("AES-128 key and IV must be 16 bytes each")
+
+    ct = AES.new(
+        key, AES.MODE_CTR, nonce=b"",
+        initial_value=int.from_bytes(iv, "big"),
+    ).encrypt(body)
+    return struct.pack("<II", 16, 16) + key + iv + ct
+
+
+def build_fmf(title: bytes, top_entries, folder_entries,
+              magic: bytes = b"afe.", comp_mode: int = 0,
+              hdr_u64: int = 0x11) -> bytes:
+    """Build a complete FM27 .fmf container.
+
+    top_entries:    [(name_bytes, ext_bytes, plain_bytes, t1, t2), ...]
+    folder_entries: [(folder_name_bytes, [(name, ext, plain, t1, t2), ...]), ...]
+    """
+    if magic not in (b"afe.", b"fmf."):
+        raise ValueError(f"magic must be b'afe.' or b'fmf.', got {magic!r}")
+    encrypted = magic == b"afe."
+
+    payload = bytearray()
+    toc = bytearray()
+    toc += _pack_str(title)
+    toc += struct.pack("<I", len(top_entries))
+    for name, ext, plain, t1, t2 in top_entries:
+        rel = len(payload)
+        chunk = encode_entry(plain, encrypted=encrypted, comp_mode=comp_mode)
+        payload += chunk
+        toc += _pack_str(name) + _pack_str(ext) + struct.pack(
+            "<5Q", rel, len(chunk), len(plain), t1, t2
+        )
+
+    toc += struct.pack("<I", len(folder_entries))
+    for fname, items in folder_entries:
+        toc += _pack_str(fname)
+        toc += struct.pack("<I", len(items))
+        for name, ext, plain, t1, t2 in items:
+            rel = len(payload)
+            chunk = encode_entry(plain, encrypted=encrypted, comp_mode=comp_mode)
+            payload += chunk
+            toc += _pack_str(name) + _pack_str(ext) + struct.pack(
+                "<5Q", rel, len(chunk), len(plain), t1, t2
+            )
+    toc += struct.pack("<I", 0)
+
+    toc_z = z.ZstdCompressor(level=3).compress(bytes(toc))
+    hdr = (
+        b"\x02\x01" + magic + b"\x08\x00\x00"
+        + struct.pack("<QQB", 17 + len(payload), hdr_u64, comp_mode)
+    )
+    assert len(hdr) == 26
+    trailer = b"\x02\x01fmf.\x08\x00\x00" + toc_z
+    return hdr + bytes(payload) + trailer
+
+
+def repack_fmf(in_path: str, out_path: str, replacements: dict = None,
+               magic: bytes = b"afe.", comp_mode: int = 0,
+               rename_jpg_to_image: bool = False) -> dict:
+    """Decrypt all entries of `in_path`, apply optional replacements, and write `out_path`.
+
+    replacements maps entry full name (e.g. '_data/details.aom' or 'foo.dbc') -> new bytes.
+    """
+    replacements = replacements or {}
+    info = fmf_decrypt.parse_archive(in_path)
+    b = info["data"]
+    payload = b[26:info["toff"]]
+    src_enc = info["magic"] == b"afe."
+    src_mode = info["comp_mode"]
+
+    top_out = []
+    for name, ext, rel, span, raw, t1, t2 in info["top_entries"]:
+        key_name = (name + ext).decode("utf-8", "replace")
+        if key_name in replacements:
+            pt = replacements[key_name]
+        else:
+            pt = fmf_decrypt.decrypt_entry(
+                payload[rel:rel + span], raw, encrypted=src_enc, comp_mode=src_mode
+            )
+        out_name = b"image" if (rename_jpg_to_image and ext == b".jpg") else name
+        top_out.append((out_name, ext, pt, t1, t2))
+
+    folder_out = []
+    for fname, items in info["folder_entries"]:
+        out_items = []
+        for name, ext, rel, span, raw, t1, t2 in items:
+            key_name = (fname + b"/" + name + ext).decode("utf-8", "replace")
+            if key_name in replacements:
+                pt = replacements[key_name]
+            else:
+                pt = fmf_decrypt.decrypt_entry(
+                    payload[rel:rel + span], raw, encrypted=src_enc, comp_mode=src_mode
+                )
+            out_items.append((name, ext, pt, t1, t2))
+        folder_out.append((fname, out_items))
+
+    out_bytes = build_fmf(
+        info["title"], top_out, folder_out, magic=magic, comp_mode=comp_mode
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(out_bytes)
+    return {
+        "out_path": out_path,
+        "size": len(out_bytes),
+        "top_entries": [(n + e, pt) for n, e, pt, _, _ in top_out],
+        "folder_entries": [
+            (fn + b"/" + n + e, pt)
+            for fn, items in folder_out
+            for n, e, pt, _, _ in items
+        ],
+    }
+
+
+def verify_with_simulator(fmf_path: str, expected_raw: bytes = None,
+                          expected_details: bytes = None,
+                          sim_exe: str = DEFAULT_SIM_EXE) -> dict:
+    """Run FM27Simulator.exe on `fmf_path` and verify native acceptance and decryption."""
+    with tempfile.TemporaryDirectory(prefix="fm27_verify_") as td:
+        out_jsonl = os.path.join(td, "sim.jsonl")
+        out_raw = os.path.join(td, "raw.bin")
+        out_det = os.path.join(td, "details.bin")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("FM27_")}
+        env.update({
+            "FM27_IMPORT_FMF": os.path.abspath(fmf_path),
+            "FM27_FMF_AUDIT": "1",
+            "FM27_GAME_ROOT": DEFAULT_GAME_ROOT,
+            "FM27_EXPECTED_DLL_SHA256": DEFAULT_DLL_SHA256,
+            "FM27_ENGINE_ROOT": DEFAULT_ENGINE_ROOT,
+            "FM27_FMF_RAW_ENTRY": out_raw,
+            "FM27_FMF_DETAILS": out_det,
+        })
+        proc = subprocess.run(
+            [sim_exe, "--output", out_jsonl],
+            cwd=os.path.dirname(sim_exe),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        events = []
+        if os.path.exists(out_jsonl):
+            for line in open(out_jsonl, encoding="utf-8", errors="replace"):
+                line = line.strip()
+                if line:
+                    try:
+                        events.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        pass
+        fmf_open = any(
+            e.get("event") == "native_fmf_archive_open" and e.get("folder") is True
+            for e in events
+        )
+        raw_bytes = open(out_raw, "rb").read() if os.path.exists(out_raw) else None
+        det_bytes = open(out_det, "rb").read() if os.path.exists(out_det) else None
+
+        ok = fmf_open and proc.returncode != 87
+        if expected_raw is not None:
+            ok = ok and (raw_bytes == expected_raw)
+        if expected_details is not None:
+            ok = ok and (det_bytes == expected_details)
+
+        return {
+            "ok": ok,
+            "exit_code": proc.returncode,
+            "fmf_open": fmf_open,
+            "raw_len": len(raw_bytes) if raw_bytes is not None else None,
+            "det_len": len(det_bytes) if det_bytes is not None else None,
+            "raw_match": (raw_bytes == expected_raw) if expected_raw is not None else None,
+            "det_match": (det_bytes == expected_details) if expected_details is not None else None,
+            "fmf_events": [e for e in events if str(e.get("event", "")).startswith("native_fmf_")],
+        }
+
+
+def _parse_mode(mode_str: str):
+    mapping = {
+        "afe0": (b"afe.", 0),
+        "afe3": (b"afe.", 3),
+        "fmf0": (b"fmf.", 0),
+    }
+    if mode_str not in mapping:
+        raise ValueError(f"unknown mode {mode_str!r}, choose from {list(mapping)}")
+    return mapping[mode_str]
+
+
+def main():
+    ap = argparse.ArgumentParser(description="FM27 .fmf packer and native verifier")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_rep = sub.add_parser("repack", help="Repack an existing .fmf with optional replacements")
+    p_rep.add_argument("input", help="Source .fmf path")
+    p_rep.add_argument("output", help="Destination .fmf path")
+    p_rep.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0"])
+    p_rep.add_argument("--replace", action="append", default=[],
+                       help="Replace entry: entry_name=local_file (e.g. _data/details.aom=new.aom)")
+    p_rep.add_argument("--rename-jpg", action="store_true",
+                       help="Rename .jpg entry to 'image' so FM27Simulator dumps the .dbc")
+    p_rep.add_argument("--verify", action="store_true", help="Verify output with FM27Simulator")
+
+    p_ver = sub.add_parser("verify", help="Verify an .fmf with FM27Simulator")
+    p_ver.add_argument("input", help="Path to .fmf file")
+
+    args = ap.parse_args()
+    if args.cmd == "repack":
+        repls = {}
+        for item in args.replace:
+            k, v = item.split("=", 1)
+            repls[k] = open(v, "rb").read()
+        magic, comp_mode = _parse_mode(args.mode)
+        res = repack_fmf(
+            args.input, args.output, replacements=repls,
+            magic=magic, comp_mode=comp_mode, rename_jpg_to_image=args.rename_jpg,
+        )
+        print(f"Wrote {res['out_path']} ({res['size']} bytes, mode={args.mode})")
+        if args.verify:
+            exp_det = next(
+                (pt for name, pt in res["folder_entries"] if name == b"_data/details.aom"),
+                None,
+            )
+            exp_raw = None
+            if args.rename_jpg:
+                exp_raw = next(
+                    (pt for name, pt in res["top_entries"] if name.endswith(b".dbc")),
+                    None,
+                )
+            vres = verify_with_simulator(args.output, expected_raw=exp_raw, expected_details=exp_det)
+            print(json.dumps(vres, indent=2))
+            sys.exit(0 if vres["ok"] else 1)
+    elif args.cmd == "verify":
+        vres = verify_with_simulator(args.input)
+        print(json.dumps(vres, indent=2))
+        sys.exit(0 if vres["ok"] else 1)
+
+
+if __name__ == "__main__":
+    main()

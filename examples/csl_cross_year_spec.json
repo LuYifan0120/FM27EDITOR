@@ -1,0 +1,127 @@
+{
+  "title": "FM27 中超跨年赛制完整版 (CSL Cross-Year 2026-27)",
+  "author": "FM27AI",
+  "description": "中超/中甲跨年赛制（8月-次年5月，全面对接亚冠精英联赛与欧洲转会窗）：含7周冬季休赛期（12/20-2/10避开严寒与春节）、夏/冬双转会窗与注册窗、中超16队双循环（5外援+2U21+真实交锋排序+阶梯奖金）、中甲16队双循环（3外援+2U21+升2降2）、非激活中乙承接、U21预备队跨年联赛、32队跨年中国足协杯（两回合半决赛+5月收官决赛）及8月中国超级杯揭幕战。",
+  "nation": "中国",
+  "season_start": "2026-08-08",
+  "season_end": "2027-05-29",
+  "season_update_day": "06-20",
+  "verified_versions": ["27.0.0"],
+  "discipline": {
+    "yellow_limit": 4,
+    "yellow_ban": 1,
+    "red_ban": 1
+  },
+  "transfer_windows": [
+    {"start": "06-25", "end": "09-01", "deadline_day": true},
+    {"start": "01-01", "end": "02-05", "deadline_day": true}
+  ],
+  "ignored_dates": [
+    {"start": "12-20", "end": "12-31", "type": 1},
+    {"start": "01-01", "end": "02-10", "type": 1}
+  ],
+  "reserve_leagues": {
+    "enabled": true,
+    "reserve_type": 6
+  },
+  "game_start_dates": [
+    "2026-07-15"
+  ],
+  "fixture_rules": [
+    {
+      "subs_used": 5,
+      "subs_bench": 12,
+      "max_foreign_starting11": 5,
+      "max_foreign_match": 5,
+      "max_foreign_squad": 5,
+      "min_u21_match": 2,
+      "max_squad_size": 35
+    },
+    {
+      "subs_used": 5,
+      "subs_bench": 12,
+      "max_foreign_starting11": 3,
+      "max_foreign_match": 3,
+      "max_foreign_squad": 3,
+      "min_u21_match": 2,
+      "max_squad_size": 35
+    }
+  ],
+  "divisions": [
+    {
+      "comp": "中超",
+      "level": 0,
+      "teams": 16,
+      "rounds": 2,
+      "promotion_places": 0,
+      "relegation_places": 2,
+      "tiebreakers": [3, 18, 29, 0, 1, 20],
+      "prize_money": [
+        2000000, 1500000, 1200000, 1000000,
+        850000, 750000, 680000, 620000,
+        560000, 520000, 480000, 440000,
+        400000, 360000, 330000, 300000
+      ],
+      "fixture_rule_index": 0,
+      "start_date": "2026-08-08",
+      "end_date": "2027-05-29",
+      "subs_rule_enum": 61,
+      "match_days": [
+        {"day": 7, "time": 1935},
+        {"day": 1, "time": 1935}
+      ]
+    },
+    {
+      "comp": "中甲",
+      "level": 1,
+      "teams": 16,
+      "rounds": 2,
+      "promotion_places": 2,
+      "relegation_places": 2,
+      "lower_comp": 130932,
+      "tiebreakers": [3, 18, 29, 0, 1, 20],
+      "prize_money": [
+        500000, 380000, 300000, 250000,
+        220000, 200000, 180000, 165000,
+        150000, 140000, 130000, 120000,
+        110000, 100000, 90000, 80000
+      ],
+      "fixture_rule_index": 1,
+      "start_date": "2026-08-15",
+      "end_date": "2027-05-22",
+      "subs_rule_enum": 61,
+      "match_days": [
+        {"day": 7, "time": 1530},
+        {"day": 1, "time": 1530}
+      ]
+    }
+  ],
+  "cups": [
+    {
+      "comp": "中国足协杯",
+      "teams": 32,
+      "cup_type": 2,
+      "two_legged_semis": true,
+      "extra_time_penalties": true,
+      "fixture_rule_index": 0,
+      "start_date": "2026-09-23",
+      "end_date": "2027-05-22",
+      "round_dates": [
+        "2026-09-23",
+        "2026-10-28",
+        "2026-12-02",
+        ["2027-03-17", "2027-04-07"],
+        "2027-05-22"
+      ]
+    }
+  ],
+  "super_cups": [
+    {
+      "comp": 135942,
+      "league_comp": "中超",
+      "main_cup_comp": "中国足协杯",
+      "date_mmdd": "08-01",
+      "extra_time_penalties": true
+    }
+  ]
+}

@@ -1,0 +1,209 @@
+"""Build and query the official FM27 Editor database schema index from editor.fmf XMLs."""
+import argparse
+import json
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCHEMA_XML_ROOT = os.path.join(REPO_ROOT, "work", "schema", "editor", "editor", "format")
+SCHEMA_JSON_PATH = os.path.join(REPO_ROOT, "work", "schema", "fm27_schema.json")
+
+
+def _clean_name(s: str) -> str:
+    if not s:
+        return ""
+    return re.sub(r"\[COMMENT[^\]]*\]", "", s).strip()
+
+
+def _parse_enum_list(list_el):
+    vals = {}
+    for rec in list_el.findall("record"):
+        ev = rec.attrib.get("enum")
+        if ev is None:
+            for ch in rec:
+                if ch.attrib.get("id") in ("enum", "id", "value"):
+                    ev = ch.attrib.get("value")
+                    break
+        name = ""
+        for ch in rec:
+            if ch.attrib.get("id") == "name":
+                name = _clean_name(ch.attrib.get("value", ""))
+                break
+        if ev is not None:
+            vals[str(ev)] = name
+    return vals
+
+
+def build_schema(xml_root: str = SCHEMA_XML_ROOT, out_json: str = SCHEMA_JSON_PATH) -> dict:
+    enums = {}
+    tables = {}
+    fields_by_code = {}
+    fields_by_entity = {}
+
+    # 1. Parse db enums.xml
+    enum_file = os.path.join(xml_root, "db enums.xml")
+    if os.path.exists(enum_file):
+        root = ET.parse(enum_file).getroot()
+        for rec in root.findall("record"):
+            eid = rec.attrib.get("id")
+            if not eid:
+                continue
+            lst = rec.find("list[@id='enum_values']")
+            if lst is not None:
+                enums[eid] = _parse_enum_list(lst)
+        if "dbts" in enums:
+            tables = enums["dbts"]
+
+    # 2. Parse database/*.xml
+    db_dir = os.path.join(xml_root, "database")
+    if os.path.isdir(db_dir):
+        for fn in sorted(os.listdir(db_dir)):
+            if not fn.endswith(".xml"):
+                continue
+            fpath = os.path.join(db_dir, fn)
+            entity = os.path.splitext(fn)[0]
+            try:
+                root = ET.parse(fpath).getroot()
+            except ET.ParseError:
+                continue
+            ent_fields = []
+            # Walk top-level fields first (<record>/<list id="fields">/<record>), then nested sub-fields
+            top_records = set()
+            for main_rec in root.findall("record"):
+                flist = main_rec.find("list[@id='fields']")
+                if flist is not None:
+                    for rec in flist.findall("record"):
+                        top_records.add(rec)
+
+            # Process top-level records FIRST so they always win over nested list sub-fields
+            ordered_recs = list(top_records) + [r for r in root.iter("record") if r not in top_records]
+            for rec in ordered_recs:
+                f_el = rec.find("./flags[@id='field']")
+                if f_el is None:
+                    continue
+                code = f_el.attrib.get("value", "")
+                if not code or len(code) > 8:
+                    continue
+                is_top = rec in top_records
+                name_el = rec.find("./translation[@id='name']")
+                if name_el is None:
+                    name_el = rec.find("./string[@id='name']")
+                name = _clean_name(name_el.attrib.get("value", "")) if name_el is not None else ""
+                type_el = rec.find("./flags[@id='type']")
+                ftype = type_el.attrib.get("value", "") if type_el is not None else ""
+                cat_el = rec.find("./translation[@id='category']")
+                if cat_el is None:
+                    cat_el = rec.find("./string[@id='category']")
+                category = _clean_name(cat_el.attrib.get("value", "")) if cat_el is not None else ""
+                min_el = rec.find("./integer[@id='min_value']")
+                max_el = rec.find("./integer[@id='max_value']")
+                enum_ref_el = rec.find("./flags[@id='enum_id']")
+                inline_enum_el = rec.find("./list[@id='enum_values']")
+                ro_el = rec.find("./boolean[@id='is_read_only']")
+                dbg_el = rec.find("./boolean[@id='debug_only']")
+
+                entry = {
+                    "code": code,
+                    "name": name,
+                    "type": ftype,
+                    "entity": entity,
+                    "top_level": is_top,
+                }
+                if category:
+                    entry["category"] = category
+                if min_el is not None and "value" in min_el.attrib:
+                    try:
+                        entry["min"] = int(min_el.attrib["value"])
+                    except ValueError:
+                        pass
+                if max_el is not None and "value" in max_el.attrib:
+                    try:
+                        entry["max"] = int(max_el.attrib["value"])
+                    except ValueError:
+                        pass
+                if enum_ref_el is not None and "value" in enum_ref_el.attrib:
+                    entry["enum_id"] = enum_ref_el.attrib["value"]
+                if inline_enum_el is not None:
+                    entry["enum_values"] = _parse_enum_list(inline_enum_el)
+                if ro_el is not None and ro_el.attrib.get("value") == "true":
+                    entry["read_only"] = True
+                if dbg_el is not None and dbg_el.attrib.get("value") == "true":
+                    entry["debug_only"] = True
+
+                ent_fields.append(entry)
+                prev = fields_by_code.get(code)
+                if prev is None or (is_top and not prev.get("top_level")) or (not prev.get("name") and name):
+                    fields_by_code[code] = entry
+            fields_by_entity[entity] = ent_fields
+
+    # Add special DB meta operations
+    tables.setdefault("55", "Database (Add/Remove Record)")
+    fields_by_code.setdefault("ADDR", {"code": "ADDR", "name": "Add Record", "type": "record", "entity": "database"})
+    fields_by_code.setdefault("REMR", {"code": "REMR", "name": "Remove Record", "type": "record", "entity": "database"})
+
+    schema = {
+        "tables": tables,
+        "enums": enums,
+        "fields": fields_by_code,
+        "entities": {k: len(v) for k, v in fields_by_entity.items()},
+        "by_entity": fields_by_entity,
+    }
+    os.makedirs(os.path.dirname(out_json), exist_ok=True)
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump(schema, f, ensure_ascii=False, indent=2)
+    return schema
+
+
+def load_schema(path: str = SCHEMA_JSON_PATH) -> dict:
+    if not os.path.exists(path):
+        return build_schema(out_json=path)
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="FM27 official database schema indexer & lookup")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("build", help="Rebuild work/schema/fm27_schema.json from extracted XMLs")
+    p_s = sub.add_parser("search", help="Search fields by code or English name")
+    p_s.add_argument("query")
+    p_s.add_argument("--entity", default=None)
+    p_s.add_argument("--limit", type=int, default=30)
+    p_t = sub.add_parser("tables", help="List all database table types (dtty)")
+
+    args = ap.parse_args()
+    if args.cmd == "build":
+        sc = build_schema()
+        print(f"Built {SCHEMA_JSON_PATH}: tables={len(sc['tables'])}, enums={len(sc['enums'])}, fields={len(sc['fields'])}")
+    elif args.cmd == "tables":
+        sc = load_schema()
+        for k, v in sorted(sc["tables"].items(), key=lambda x: int(x[0]) if x[0].lstrip("-").isdigit() else 9999):
+            print(f"  {k:>4s}: {v}")
+    elif args.cmd == "search":
+        sc = load_schema()
+        q = args.query.lower()
+        hits = []
+        source_iter = (
+            sc.get("by_entity", {}).get(args.entity, [])
+            if args.entity and "by_entity" in sc
+            else sc["fields"].values()
+        )
+        for info in source_iter:
+            code = info["code"]
+            if q in code.lower() or q in info.get("name", "").lower() or q in info.get("category", "").lower():
+                hits.append(info)
+        hits.sort(key=lambda x: (0 if x.get("top_level") else 1, x["code"]))
+        for h in hits[:args.limit]:
+            rng = ""
+            if "min" in h or "max" in h:
+                rng = f" [{h.get('min', '')}..{h.get('max', '')}]"
+            enum_tag = f" enum={h['enum_id']}" if "enum_id" in h else ""
+            tl = "TOP" if h.get("top_level") else "sub"
+            print(f"  {h['code']:6s} | {tl:3s} | {h['entity']:14s} | {h['type']:12s}{rng}{enum_tag} | {h['name']}")
+        print(f"Total hits: {len(hits)}")
+
+
+if __name__ == "__main__":
+    main()

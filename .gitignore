@@ -1,0 +1,19 @@
+# 仅上传成品：忽略逆向研究资料、运行缓存、本机提取的游戏版权数据与临时实验文件
+_research/
+work/
+__pycache__/
+*.py[cod]
+*.sqlite
+*.db
+*.dmp
+*.log
+*.bak
+.DS_Store
+Thumbs.db
+
+# 早期原型脚本（已被 fmf_decrypt.py / fmf_pack.py 替代）
+tools/fmf_extract.py
+tools/fmf_inspect.py
+
+# 内部开发交接笔记
+AGENTS.md
