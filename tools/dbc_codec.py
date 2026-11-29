@@ -480,6 +480,8 @@ class PatchBuilder:
                    db_id: int = None, value_type: int = None,
                    club_id: int = None, nation_id: int = None,
                    comp_id: int = None, cont_id: int = None,
+                   city_id: int = None, stadium_id: int = None,
+                   award_id: int = None,
                    date: str = None, color: str = None,
                    old_value=None):
         """Edit a single property on an existing database record (with valid odvl)."""
@@ -508,6 +510,15 @@ class PatchBuilder:
         elif cont_id is not None:
             nw_t, nw_v = TYPE_RECORD, _ref_record("cont", cont_id)["value"]
             od_t, od_v = TYPE_NULL, None
+        elif city_id is not None:
+            nw_t, nw_v = TYPE_RECORD, _ref_record("city", city_id)["value"]
+            od_t, od_v = TYPE_NULL, None
+        elif stadium_id is not None:
+            nw_t, nw_v = TYPE_RECORD, _ref_record("stad", stadium_id)["value"]
+            od_t, od_v = TYPE_NULL, None
+        elif award_id is not None:
+            nw_t, nw_v = TYPE_RECORD, _ref_record("awrd", award_id)["value"]
+            od_t, od_v = TYPE_NULL, None
         elif date is not None:
             nw_t, nw_v = TYPE_DATE, {"iso": date, "extra": 0}
             od_t, od_v = TYPE_DATE, {"iso": "1900-01-01", "extra": 0}
@@ -534,6 +545,9 @@ class PatchBuilder:
                 od_t, od_v = compact_int_typed(old_p[1])
             else:
                 od_t, od_v = TYPE_U8, 0
+        elif isinstance(value, float):
+            nw_t, nw_v = TYPE_F32, value
+            od_t, od_v = TYPE_F32, 0.0
         elif isinstance(value, str):
             nw_t, nw_v = TYPE_STRING, value
             od_t, od_v = TYPE_STRING, ""
@@ -541,6 +555,20 @@ class PatchBuilder:
             raise ValueError(f"Cannot infer FM27 binary type for {field_code}={value!r}")
 
         self.add_raw_change(dtty, db_id, uid, field_code, nw_t, nw_v, odvl_type=od_t, odvl_val=od_v)
+
+    def remove_record(self, table, uid: int, db_id: int = None):
+        """Remove an existing database record (table 55 REMR operation)."""
+        dtty = self.resolve_table(table)
+        if db_id is None:
+            db_id = uid
+        rem_nw = [
+            _fld("dtty", TYPE_U8, dtty),
+            _fld("duni", TYPE_UID_PAIR, [db_id, uid]),
+        ]
+        self.add_raw_change(
+            55, 1, 1, "REMR", TYPE_RECORD, rem_nw,
+            extra_fields=[_fld("DBCI", TYPE_I32, _rand_rdui())],
+        )
 
     def transfer_player(self, person_uid: int, club_id=None,
                         contract_expiry: str = None, join_date: str = None,
@@ -1032,6 +1060,149 @@ class PatchBuilder:
 
         return db_id, uid
 
+    def add_player_home_grown(self, db_id: int, uid: int,
+                              home_grown_clubs: list = None,
+                              home_grown_nations: list = None):
+        """Attach Trained-at-Club (Phgc) and Trained-in-Nation (Phgn) entries to a player."""
+        for hc in (home_grown_clubs or []):
+            cid = hc["club_id"] if isinstance(hc, dict) else int(hc)
+            hgty = hc.get("type", 1) if isinstance(hc, dict) else 1
+            self._emit_list_add_ref(
+                1, db_id, uid, "Phgc", "club", "Ttea", cid,
+                default_olvl_fields=[_fld("hgty", TYPE_U8, hgty), _fld("club", TYPE_NULL, None)],
+            )
+        for hn in (home_grown_nations or []):
+            nid = hn["nation_id"] if isinstance(hn, dict) else int(hn)
+            hgty = hn.get("type", 1) if isinstance(hn, dict) else 1
+            self._emit_list_add_ref(
+                1, db_id, uid, "Phgn", "nati", "Nnat", nid,
+                default_olvl_fields=[_fld("hgty", TYPE_U8, hgty), _fld("nati", TYPE_NULL, None)],
+            )
+
+    def create_staff(self, first_name: str, second_name: str, dob: str,
+                     nation_id: int, club_id: int = None,
+                     role: str = "manager", ca: int = 130, pa: int = 150,
+                     wage: int = None, join_date: str = None, contract_expiry: str = None,
+                     attributes: dict = None, db_id: int = None, uid: int = None) -> tuple:
+        """Create a new Non-Player / Staff record (Manager, Coach, Scout, DoF, Physio)."""
+        if db_id is None:
+            db_id = self._next_new_db_id
+            self._next_new_db_id += 1
+        if uid is None:
+            uid = secrets.randbelow(0x70000000) + 0x01000000
+
+        role_field = {
+            "manager": "PPmn", "主教练": "PPmn",
+            "assistant": "PPam", "助理教练": "PPam",
+            "coach": "PPco", "教练": "PPco",
+            "gk_coach": "PPgk", "门将教练": "PPgk",
+            "fitness": "PPfc", "体能教练": "PPfc",
+            "scout": "PPsc", "球探": "PPsc",
+            "dof": "PPdf", "体育总监": "PPdf",
+            "hoyd": "PPhy", "青训主管": "PPhy",
+            "physio": "PPph", "队医": "PPph",
+        }.get(str(role).strip().lower(), "PPmn")
+
+        self.add_raw_change(
+            55, 1, 1, "ADDR", TYPE_RECORD,
+            [
+                _fld("dtty", TYPE_U8, 1),
+                _fld("dcty", TYPE_U32, 1),  # Person type 1 = Non-Player
+                _fld("duni", TYPE_UID_PAIR, [db_id, uid]),
+            ],
+            extra_fields=[_fld("ISCF", TYPE_BOOL, True), _fld("DBCI", TYPE_I32, _rand_rdui())],
+        )
+        self.add_raw_change(1, db_id, uid, "Pfna", TYPE_STRING, first_name,
+                            odvl_type=TYPE_STRING, odvl_val="", extra_fields=[_fld("ISLF", TYPE_BOOL, True)])
+        self.add_raw_change(1, db_id, uid, "Psna", TYPE_STRING, second_name,
+                            odvl_type=TYPE_STRING, odvl_val="", extra_fields=[_fld("ISLF", TYPE_BOOL, True)])
+        self.add_raw_change(1, db_id, uid, "Pdob", TYPE_DATE, {"iso": dob, "extra": 0},
+                            odvl_type=TYPE_DATE, odvl_val={"iso": "1900-01-01", "extra": 0})
+        self.add_raw_change(1, db_id, uid, "Pnti", TYPE_RECORD, _ref_record("Nnat", nation_id)["value"],
+                            odvl_type=TYPE_NULL, odvl_val=None)
+        if club_id is not None:
+            self.add_raw_change(1, db_id, uid, "Pcti", TYPE_RECORD, _ref_record("Ttea", club_id)["value"],
+                                odvl_type=TYPE_NULL, odvl_val=None)
+        if join_date:
+            self.add_raw_change(1, db_id, uid, "Pcjd", TYPE_DATE, {"iso": join_date, "extra": 0},
+                                odvl_type=TYPE_DATE, odvl_val={"iso": "1900-01-01", "extra": 0})
+        if contract_expiry:
+            self.add_raw_change(1, db_id, uid, "Pcex", TYPE_DATE, {"iso": contract_expiry, "extra": 0},
+                                odvl_type=TYPE_DATE, odvl_val={"iso": "1900-01-01", "extra": 0})
+        if wage is not None:
+            t, v = compact_int_typed(wage)
+            self.add_raw_change(1, db_id, uid, "Pcwg", t, v, odvl_type=TYPE_U8, odvl_val=0)
+        for code, val in [(role_field, 20), ("PCAB", ca), ("PPAB", pa)]:
+            if val is not None:
+                t, v = compact_int_typed(val)
+                self.add_raw_change(1, db_id, uid, code, t, v, odvl_type=TYPE_U8, odvl_val=0)
+        for code, val in (attributes or {}).items():
+            t, v = compact_int_typed(int(val))
+            self.add_raw_change(1, db_id, uid, code, t, v, odvl_type=TYPE_U8, odvl_val=0)
+        return db_id, uid
+
+    def create_club(self, name: str, nation_id: int, short_name: str = None,
+                    city_id: int = None, stadium_id: int = None, comp_id: int = None,
+                    reputation: int = 5000, balance: int = 10000000, transfer_budget: int = 5000000,
+                    facilities: dict = None, db_id: int = None, uid: int = None) -> tuple:
+        """Create a brand-new Club record (dtty=3)."""
+        if db_id is None:
+            db_id = self._next_new_db_id
+            self._next_new_db_id += 1
+        if uid is None:
+            uid = secrets.randbelow(0x70000000) + 0x01000000
+
+        self.add_raw_change(
+            55, 1, 1, "ADDR", TYPE_RECORD,
+            [_fld("dtty", TYPE_U8, 3), _fld("duni", TYPE_UID_PAIR, [db_id, uid])],
+            extra_fields=[_fld("ISCF", TYPE_BOOL, True), _fld("DBCI", TYPE_I32, _rand_rdui())],
+        )
+        self.add_raw_change(3, db_id, uid, "Cnam", TYPE_STRING, name, odvl_type=TYPE_STRING, odvl_val="")
+        self.add_raw_change(3, db_id, uid, "Csna", TYPE_STRING, short_name or name, odvl_type=TYPE_STRING, odvl_val="")
+        self.add_raw_change(3, db_id, uid, "Cnti", TYPE_RECORD, _ref_record("Nnat", nation_id)["value"],
+                            odvl_type=TYPE_NULL, odvl_val=None)
+        if city_id is not None:
+            self.add_raw_change(3, db_id, uid, "Ccti", TYPE_RECORD, _ref_record("city", city_id)["value"],
+                                odvl_type=TYPE_NULL, odvl_val=None)
+        if stadium_id is not None:
+            self.add_raw_change(3, db_id, uid, "Csti", TYPE_RECORD, _ref_record("stad", stadium_id)["value"],
+                                odvl_type=TYPE_NULL, odvl_val=None)
+        if comp_id is not None:
+            self.add_raw_change(3, db_id, uid, "Cdvi", TYPE_RECORD, _ref_record("comp", comp_id)["value"],
+                                odvl_type=TYPE_NULL, odvl_val=None)
+        for code, val in [("Crep", reputation), ("Ccba", balance), ("Ctbu", transfer_budget)]:
+            if val is not None:
+                t, v = compact_int_typed(val)
+                self.add_raw_change(3, db_id, uid, code, t, v, odvl_type=TYPE_U8, odvl_val=0)
+        for code, val in (facilities or {}).items():
+            t, v = compact_int_typed(int(val))
+            self.add_raw_change(3, db_id, uid, code, t, v, odvl_type=TYPE_U8, odvl_val=0)
+        return db_id, uid
+
+    def create_stadium(self, name: str, city_id: int = None,
+                       capacity: int = 30000, seating: int = None, expansion: int = None,
+                       db_id: int = None, uid: int = None) -> tuple:
+        """Create a brand-new Stadium record (dtty=21)."""
+        if db_id is None:
+            db_id = self._next_new_db_id
+            self._next_new_db_id += 1
+        if uid is None:
+            uid = secrets.randbelow(0x70000000) + 0x01000000
+
+        self.add_raw_change(
+            55, 1, 1, "ADDR", TYPE_RECORD,
+            [_fld("dtty", TYPE_U8, 21), _fld("duni", TYPE_UID_PAIR, [db_id, uid])],
+            extra_fields=[_fld("ISCF", TYPE_BOOL, True), _fld("DBCI", TYPE_I32, _rand_rdui())],
+        )
+        self.add_raw_change(21, db_id, uid, "Snam", TYPE_STRING, name, odvl_type=TYPE_STRING, odvl_val="")
+        if city_id is not None:
+            self.add_raw_change(21, db_id, uid, "Scti", TYPE_RECORD, _ref_record("city", city_id)["value"],
+                                odvl_type=TYPE_NULL, odvl_val=None)
+        for code, val in [("Secy", expansion or max(capacity, 40000)), ("Scpy", capacity), ("Sscy", seating or capacity)]:
+            t, v = compact_int_typed(val)
+            self.add_raw_change(21, db_id, uid, code, t, v, odvl_type=TYPE_U8, odvl_val=0)
+        return db_id, uid
+
     def build_dbc_doc(self) -> dict:
         summary = [
             _fld("dchc", TYPE_U64, len(self.changes)),
@@ -1105,32 +1276,26 @@ def _opt_resolve(kind: str, val):
     return fm27_db_index.resolve_uid(kind, val)
 
 
-def build_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict:
-    pb = PatchBuilder(
-        title=spec["title"],
-        author=spec.get("author", "FM27AI"),
-        description=spec.get("description", spec["title"]),
-        edit_date=spec.get("edit_date"),
-    )
+def apply_spec_to_builder(pb: PatchBuilder, spec: dict):
+    """Apply all DB sections of a JSON spec (`edits`, `transfers`, `create_players`,
+    `create_staff`, `create_clubs`, `create_stadiums`, `remove_records`) onto `pb`."""
     for ed in spec.get("edits", []):
         table = ed.get("table", "Person")
         uid = ed.get("uid")
         if uid is None:
-            for k, kind in [("player", "player"), ("person", "person"), ("club", "club"),
-                            ("nation", "nation"), ("comp", "comp"), ("city", "city"),
-                            ("stadium", "stadium"), ("award", "award")]:
+            for k, kind in [("player", "player"), ("person", "person"), ("staff", "staff"),
+                            ("club", "club"), ("nation", "nation"), ("comp", "comp"),
+                            ("city", "city"), ("stadium", "stadium"), ("award", "award")]:
                 if k in ed:
-                    uid = fm27_db_index.resolve_uid(kind, ed[k])
+                    c_hint = _opt_resolve("club", ed.get("player_club")) if k in ("player", "person", "staff") else None
+                    uid = fm27_db_index.resolve_uid(kind, ed[k], club_uid=c_hint)
                     if "table" not in ed:
-                        table = {"player": "Person", "person": "Person", "club": "Club",
-                                 "nation": "Nation", "comp": "Competition", "city": "City",
-                                 "stadium": "Stadium", "award": "Award"}[k]
+                        table = {"player": "Person", "person": "Person", "staff": "Person",
+                                 "club": "Club", "nation": "Nation", "comp": "Competition",
+                                 "city": "City", "stadium": "Stadium", "award": "Award"}[k]
                     break
         if uid is None:
             raise ValueError(f"Edit entry missing 'uid' or entity name: {ed!r}")
-        club_id = _opt_resolve("club", ed.get("club_id", ed.get("club_name")))
-        nation_id = _opt_resolve("nation", ed.get("nation_id", ed.get("nation_name")))
-        comp_id = _opt_resolve("comp", ed.get("comp_id", ed.get("comp_name")))
         pb.edit_field(
             table=table,
             uid=uid,
@@ -1138,15 +1303,19 @@ def build_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict:
             value=ed.get("value"),
             db_id=ed.get("db_id"),
             value_type=ed.get("value_type"),
-            club_id=club_id,
-            nation_id=nation_id,
-            comp_id=comp_id,
+            club_id=_opt_resolve("club", ed.get("club_id", ed.get("club_name"))),
+            nation_id=_opt_resolve("nation", ed.get("nation_id", ed.get("nation_name"))),
+            comp_id=_opt_resolve("comp", ed.get("comp_id", ed.get("comp_name"))),
             cont_id=ed.get("cont_id"),
+            city_id=_opt_resolve("city", ed.get("city_id", ed.get("city_name"))),
+            stadium_id=_opt_resolve("stadium", ed.get("stadium_id", ed.get("stadium_name"))),
+            award_id=_opt_resolve("award", ed.get("award_id", ed.get("award_name"))),
             date=ed.get("date"),
             color=ed.get("color"),
         )
     for tr in spec.get("transfers", []):
-        p_uid = tr["uid"] if "uid" in tr else fm27_db_index.resolve_uid("player", tr["player"])
+        c_hint = _opt_resolve("club", tr.get("from_club"))
+        p_uid = tr["uid"] if "uid" in tr else fm27_db_index.resolve_uid("player", tr["player"], club_uid=c_hint)
         c_raw = tr.get("club_id", tr.get("club"))
         c_uid = _opt_resolve("club", c_raw)
         pb.transfer_player(
@@ -1160,12 +1329,8 @@ def build_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict:
         nat_uid = _opt_resolve("nation", cp.get("nation_id", cp.get("nation")))
         club_uid = _opt_resolve("club", cp.get("club_id", cp.get("club")))
         birth_city_uid = _opt_resolve("city", cp.get("birth_city_id", cp.get("birth_city")))
-        sec_nats = [
-            _opt_resolve("nation", sn)
-            for sn in (cp.get("second_nations") or [])
-            if sn is not None
-        ]
-        pb.create_player(
+        sec_nats = [_opt_resolve("nation", sn) for sn in (cp.get("second_nations") or []) if sn is not None]
+        db_id, uid = pb.create_player(
             first_name=cp["first_name"],
             second_name=cp["second_name"],
             dob=cp["dob"],
@@ -1208,8 +1373,104 @@ def build_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict:
             db_id=cp.get("db_id"),
             uid=cp.get("uid"),
         )
+        hg_clubs = [
+            {"club_id": _opt_resolve("club", x["club"] if isinstance(x, dict) else x),
+             "type": x.get("type", 1) if isinstance(x, dict) else 1}
+            for x in (cp.get("home_grown_clubs") or [])
+        ]
+        hg_nations = [
+            {"nation_id": _opt_resolve("nation", x["nation"] if isinstance(x, dict) else x),
+             "type": x.get("type", 1) if isinstance(x, dict) else 1}
+            for x in (cp.get("home_grown_nations") or [])
+        ]
+        if hg_clubs or hg_nations:
+            pb.add_player_home_grown(db_id, uid, home_grown_clubs=hg_clubs, home_grown_nations=hg_nations)
+    for cs in spec.get("create_staff", []):
+        pb.create_staff(
+            first_name=cs["first_name"],
+            second_name=cs["second_name"],
+            dob=cs["dob"],
+            nation_id=_opt_resolve("nation", cs.get("nation_id", cs.get("nation"))),
+            club_id=_opt_resolve("club", cs.get("club_id", cs.get("club"))),
+            role=cs.get("role", "manager"),
+            ca=cs.get("ca", 130),
+            pa=cs.get("pa", 150),
+            wage=cs.get("wage"),
+            join_date=cs.get("join_date"),
+            contract_expiry=cs.get("contract_expiry"),
+            attributes=cs.get("attributes"),
+            db_id=cs.get("db_id"),
+            uid=cs.get("uid"),
+        )
+    for st in spec.get("create_stadiums", []):
+        pb.create_stadium(
+            name=st["name"],
+            city_id=_opt_resolve("city", st.get("city_id", st.get("city"))),
+            capacity=st.get("capacity", 30000),
+            seating=st.get("seating"),
+            expansion=st.get("expansion"),
+            db_id=st.get("db_id"),
+            uid=st.get("uid"),
+        )
+    for cl in spec.get("create_clubs", []):
+        pb.create_club(
+            name=cl["name"],
+            short_name=cl.get("short_name"),
+            nation_id=_opt_resolve("nation", cl.get("nation_id", cl.get("nation"))),
+            city_id=_opt_resolve("city", cl.get("city_id", cl.get("city"))),
+            stadium_id=_opt_resolve("stadium", cl.get("stadium_id", cl.get("stadium"))),
+            comp_id=_opt_resolve("comp", cl.get("comp_id", cl.get("comp"))),
+            reputation=cl.get("reputation", 5000),
+            balance=cl.get("balance", 10000000),
+            transfer_budget=cl.get("transfer_budget", 5000000),
+            facilities=cl.get("facilities"),
+            db_id=cl.get("db_id"),
+            uid=cl.get("uid"),
+        )
+    for rm in spec.get("remove_records", []):
+        table = rm.get("table", "Person")
+        uid = rm.get("uid")
+        if uid is None:
+            for k, kind in [("player", "player"), ("person", "person"), ("club", "club"),
+                            ("comp", "comp"), ("stadium", "stadium")]:
+                if k in rm:
+                    uid = fm27_db_index.resolve_uid(kind, rm[k])
+                    table = {"player": "Person", "person": "Person", "club": "Club",
+                             "comp": "Competition", "stadium": "Stadium"}[k]
+                    break
+        pb.remove_record(table, uid, db_id=rm.get("db_id"))
+
+
+def build_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict:
+    pb = PatchBuilder(
+        title=spec["title"],
+        author=spec.get("author", "FM27AI"),
+        description=spec.get("description", spec["title"]),
+        edit_date=spec.get("edit_date"),
+    )
+    apply_spec_to_builder(pb, spec)
     magic, comp_mode = fmf_pack._parse_mode(mode)
     return pb.write_fmf(out_path, magic=magic, comp_mode=comp_mode)
+
+
+def pack_from_lossless_json(bundle: dict, out_path: str, mode: str = "afe0") -> dict:
+    """Repack a lossless JSON document produced by `export-json` back into a valid .fmf."""
+    dbc_bytes = encode_dbc(bundle["dbc"])
+    aom_bytes = encode_aom(bundle["aom"])
+    title_b = bundle.get("title", bundle["aom"].get("title", "FM27 Patch")).encode("utf-8")
+    now_ts = int(datetime.datetime.now().timestamp())
+    magic, comp_mode = fmf_pack._parse_mode(mode)
+    fmf_bytes = fmf_pack.build_fmf(
+        title=title_b,
+        top_entries=[(title_b, b".dbc", dbc_bytes, now_ts, now_ts)],
+        folder_entries=[(b"_data", [(b"details", b".aom", aom_bytes, now_ts, now_ts)])],
+        magic=magic,
+        comp_mode=comp_mode,
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(fmf_bytes)
+    return {"out_path": out_path, "fmf_size": len(fmf_bytes), "dbc_size": len(dbc_bytes), "aom_size": len(aom_bytes)}
 
 
 def extract_fmf_docs(fmf_path: str) -> dict:
@@ -1297,10 +1558,15 @@ def main():
     p_exp.add_argument("fmf")
     p_exp.add_argument("out_json")
 
+    p_imp = sub.add_parser("import-json", help="Pack a lossless JSON (from export-json) back into .fmf")
+    p_imp.add_argument("in_json")
+    p_imp.add_argument("out_fmf")
+    p_imp.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
+
     p_bld = sub.add_parser("build", help="Build a brand-new .fmf patch from a high-level JSON spec")
     p_bld.add_argument("spec_json")
     p_bld.add_argument("out_fmf")
-    p_bld.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0"])
+    p_bld.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
     p_bld.add_argument("--verify", action="store_true", help="Verify with FM27Simulator.exe")
 
     args = ap.parse_args()
@@ -1311,6 +1577,10 @@ def main():
         with open(args.out_json, "w", encoding="utf-8") as f:
             json.dump(bundle, f, ensure_ascii=False, indent=2)
         print(f"Exported {args.fmf} -> {args.out_json}")
+    elif args.cmd == "import-json":
+        bundle = json.load(open(args.in_json, encoding="utf-8"))
+        res = pack_from_lossless_json(bundle, args.out_fmf, mode=args.mode)
+        print(f"Packed {res['out_path']} ({res['fmf_size']}B, dbc={res['dbc_size']}B, aom={res['aom_size']}B)")
     elif args.cmd == "build":
         spec = json.load(open(args.spec_json, encoding="utf-8"))
         res = build_from_spec(spec, args.out_fmf, mode=args.mode)

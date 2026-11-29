@@ -638,6 +638,9 @@ class LeagueRuleBuilder:
                 tw_fields.append(_fld("WbDl", dbc_codec.TYPE_U8, 0))
             trwi.append(_litem(dbc_codec.TYPE_RECORD, tw_fields))
 
+        y_limit = int(self.discipline.get("yellow_limit", 5))
+        # Official DcSq enum IDs: 2->6 (2,4,6), 3->2 (3,6,9), 4->14 (4,8,12,16), 5->21 (4,7,10,13 fallback)
+        y_sequ = {2: 6, 3: 2, 4: 14}.get(y_limit, 21)
         nation_fields = [
             _fld("ftye", dbc_codec.TYPE_U8, 4),
             _cint("nati", self.nation_uid),
@@ -650,7 +653,7 @@ class LeagueRuleBuilder:
                     _fld("name", dbc_codec.TYPE_STRING, "default"),
                     _fld("accm", dbc_codec.TYPE_RECORD, [
                         _fld("type", dbc_codec.TYPE_U8, 0),
-                        _fld("sequ", dbc_codec.TYPE_U8, 21),
+                        _cint("sequ", y_sequ),
                         _fld("gmbl", dbc_codec.TYPE_LIST, [_litem(dbc_codec.TYPE_U8, self.discipline.get("yellow_ban", 1))]),
                     ]),
                     _fld("dsbi", dbc_codec.TYPE_RECORD, [
@@ -805,9 +808,10 @@ class LeagueRuleBuilder:
                             _fld("chcl", dbc_codec.TYPE_U8, 3),
                             _fld("mtdy", dbc_codec.TYPE_LIST, [
                                 _litem(dbc_codec.TYPE_RECORD, [
-                                    _fld("dyow", dbc_codec.TYPE_U8, 7),
-                                    _fld("time", dbc_codec.TYPE_U16, 1500),
-                                ]),
+                                    _fld("dyow", dbc_codec.TYPE_U8, md.get("day", 7)),
+                                    _fld("time", dbc_codec.TYPE_U16, md.get("time", 1500)),
+                                ])
+                                for md in div["match_days"]
                             ]),
                         ])
                     ]),
@@ -1431,6 +1435,7 @@ class LeagueRuleBuilder:
             "aom_size": len(aom_bytes),
             "divisions": len(self.divisions),
             "cups": len(self.cups),
+            "super_cups": len(self.super_cups),
             "changes": len(self.db_patch.changes),
             "dbc_bytes": dbc_bytes,
             "aom_bytes": aom_bytes,
@@ -1443,7 +1448,7 @@ class LeagueRuleBuilder:
 # ---------------------------------------------------------------------------
 
 BASIC_COMPS_DIR = os.path.join(REPO_ROOT, "work", "schema", "basic_comps")
-EDITOR_EXE_PATH = r"C:\Program Files (x86)\Steam\steamapps\common\Football Manager 27 Editor\editor.exe"
+EDITOR_EXE_PATH = os.path.join(fm27_db_index.detect_fm27_paths()["editor_root"], "editor.exe")
 
 
 def _rec_map(fields: list) -> dict:
@@ -1584,7 +1589,9 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
     if run_simulator:
         try:
             sim_res = fmf_pack.verify_with_simulator(fmf_path)
-            if sim_res.get("ok") and sim_res.get("fmf_open"):
+            if sim_res.get("skipped"):
+                _pass("FM27Simulator 原生校验", f"跳过（{sim_res.get('reason', '未安装可选模拟器')}）")
+            elif sim_res.get("ok") and sim_res.get("fmf_open"):
                 _pass("FM27Simulator 原生校验", f"exit={sim_res['exit_code']}, fmf_open=True, raw_len={sim_res['raw_len']}B")
             else:
                 _err("FM27Simulator 原生校验", f"原生引擎未接受 .fmf: {sim_res}")
@@ -1638,6 +1645,19 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
             _err("转会窗", f"trwi[{ti}] 日期非法或开始晚于结束: {sd} -> {ed}")
     if trwi:
         _pass("转会窗校验", f"共 {len(trwi)} 个转会窗日期有效")
+
+    # Ignored dates / winter break (ifdr)
+    ifdr_ranges = []
+    for ii, ig_it in enumerate(nat_rec.get("ifdr", {}).get("value", [])):
+        im = _rec_map(ig_it["value"])
+        isd = _parse_rel_date(im.get("stdt"))
+        ied = _parse_rel_date(im.get("endt"))
+        if not isd or not ied or isd > ied:
+            _err("停赛期/冬歇期", f"ifdr[{ii}] 日期非法: {isd} -> {ied}")
+        else:
+            ifdr_ranges.append((isd, ied, im.get("type", {}).get("value", 1)))
+    if ifdr_ranges:
+        _pass("冬歇期/停赛期校验", f"共 {len(ifdr_ranges)} 段停赛期日期有效")
 
     fxrl = nat_rec.get("fxrl", {}).get("value", [])
     for fi, fr_it in enumerate(fxrl):
@@ -1914,6 +1934,9 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                 fxds_dates[(mnsn, sbsn)] = fdt
                 if prev_fxd_dt and fdt < prev_fxd_dt:
                     _warn(cname, f"fxds[{fi}] 日期 {fdt} 早于上一轮日期 {prev_fxd_dt}")
+                for isd, ied, itype in ifdr_ranges:
+                    if itype in (0, 1, 3, 4, 6) and isd <= fdt <= ied:
+                        _warn(cname, f"杯赛比赛日 fxds[{fi}] ({fdt}) 落入停赛/冬歇期 [{isd}..{ied}]")
                 prev_fxd_dt = fdt
 
         cup_ok_stages = 0
@@ -2040,26 +2063,8 @@ def build_rules_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict
     for scup in spec.get("super_cups", []):
         rb.add_super_cup(**scup)
 
-    # Also allow bundled db_changes (club moves between divisions, prize edits, etc.)
-    for ed in spec.get("edits", []):
-        table = ed.get("table", "Club")
-        uid = ed.get("uid")
-        if uid is None:
-            for k in ("club", "comp", "player", "nation"):
-                if k in ed:
-                    uid = fm27_db_index.resolve_uid(k, ed[k])
-                    break
-        rb.db_patch.edit_field(
-            table=table,
-            uid=uid,
-            field_code=ed["field"],
-            value=ed.get("value"),
-            club_id=dbc_codec._opt_resolve("club", ed.get("club_id", ed.get("club_name"))),
-            nation_id=dbc_codec._opt_resolve("nation", ed.get("nation_id", ed.get("nation_name"))),
-            comp_id=dbc_codec._opt_resolve("comp", ed.get("comp_id", ed.get("comp_name"))),
-            date=ed.get("date"),
-            color=ed.get("color"),
-        )
+    # Bundle any DB changes (edits, transfers, create_players, create_staff, create_clubs, create_stadiums, remove_records)
+    dbc_codec.apply_spec_to_builder(rb.db_patch, spec)
     magic, comp_mode = fmf_pack._parse_mode(mode)
     return rb.write_fmf(out_path, magic=magic, comp_mode=comp_mode)
 
@@ -2082,7 +2087,7 @@ def main():
     p_b = sub.add_parser("build", help="Build a complex league/cup rules .fmf from a JSON spec")
     p_b.add_argument("spec_json")
     p_b.add_argument("out_fmf")
-    p_b.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0"])
+    p_b.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
     p_b.add_argument("--verify", action="store_true", help="Run native FM27Simulator + 11-point Rule Tester")
 
     p_t = sub.add_parser("test", help="Run integrated 11-point FM27 Rule Tester (+ native simulator check) on any .fmf")
@@ -2118,7 +2123,7 @@ def main():
             _print_test_report(res)
         if args.open_editor:
             import shutil, subprocess
-            ed_dir = os.path.expanduser(r"~\Documents\Sports Interactive\Football Manager 27\editor data")
+            ed_dir = fm27_db_index.detect_fm27_paths()["editor_data_dir"]
             os.makedirs(ed_dir, exist_ok=True)
             dst = os.path.join(ed_dir, os.path.basename(args.fmf))
             if os.path.abspath(args.fmf).lower() != os.path.abspath(dst).lower():
@@ -2135,7 +2140,8 @@ def main():
         res = build_rules_from_spec(spec, args.out_fmf, mode=args.mode)
         print(
             f"Built {res['out_path']} ({res['fmf_size']}B, dbc={res['dbc_size']}B, "
-            f"divisions={res['divisions']}, cups={res['cups']}, changes={res['changes']})"
+            f"divisions={res['divisions']}, cups={res['cups']}, "
+            f"super_cups={res['super_cups']}, changes={res['changes']})"
         )
         if args.verify:
             tres = test_rules(args.out_fmf, run_simulator=True)

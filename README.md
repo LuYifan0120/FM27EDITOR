@@ -4,23 +4,25 @@
 
 支持从结构化 JSON 直接生成可由官方 **FM27** 与 **Editor 27** 原生加载、并通过官方 `测试规则` 验证的 `.fmf` 补丁包。
 
-## 核心功能
+## 核心架构
 
-| 模块 | 说明 |
+| 文件 | 说明 |
 | --- | --- |
-| `tools/fmf_decrypt.py` | `.fmf` 归档解密与解包（支持 `afe.` 模式 `0x00`/`0x03` 与明文 `fmf.`、递归目录树） |
-| `tools/fmf_pack.py` | `.fmf` 重新打包器（每条目独立随机 AES-128-CTR key/IV，支持 `afe0` / `afe3` / `fmf0`） |
+| `fm27.py` | **统一 CLI 入口**（`doctor` / `init` / `find` / `schema` / `build` / `test` / `inspect`），自动探测 Steam 库路径、一键初始化并支持 `--install` 直接安装到 `editor data/` |
+| `tools/fmf_decrypt.py` | `.fmf` 归档解密与解包（支持 `afe.` 模式 `0x00`/`0x03` 与明文 `fmf.`，完整保留递归目录树，可选 `--flat`） |
+| `tools/fmf_pack.py` | `.fmf` 打包与校验器（每条目独立随机 AES-128-CTR key/IV，支持 `afe0` / `afe3` / `fmf0` / `fmf3`，可选 `FM27Simulator.exe` 原生校验） |
 | `tools/fm27_schema.py` | 从本机官方 Editor 27 提取并索引全部 22 张数据库表、33 组枚举与 2187 个字段 FourCC |
-| `tools/fm27_db_index.py` | 从本机 FM27 `2700_fm` 数据库构建离线中英文实体名 → UID SQLite 索引（俱乐部/赛事/国家/城市/球场/奖项/人员） |
-| `tools/dbc_codec.py` | `.dbc` TLV 与 `_data/details.aom` 100% 无损编解码器 + 高层数据库补丁/转会/完整新建球员生成器 |
-| `tools/fm27_rules.py` | 复杂联赛与杯赛高级规则引擎（多级联赛、争冠/保级分组、升降级、跨年赛制、冬歇期、超级杯、足协杯、外援/U21/注册窗、预备队）+ 内置 **11 项规则测试器** |
+| `tools/fm27_db_index.py` | 从本机 FM27 `2700_fm` 数据库构建离线中英文实体名 → UID SQLite 索引（俱乐部/赛事/国家/城市/球场/奖项/人员，支持 `--club` 同名消歧） |
+| `tools/dbc_codec.py` | `.dbc` TLV 与 `_data/details.aom` 100% 无损编解码器（支持 `export-json` ↔ `import-json`）+ 数据库编辑/转会/删除（`REMR`）/新建完整球员（含青训归属 `Phgc`/`Phgn`、第二国籍、自动补全 36 项外场属性与 8 性格 5 隐藏、习惯表现）/新建职员/新建俱乐部/新建球场 |
+| `tools/fm27_rules.py` | 复杂联赛与杯赛高级规则引擎（多级联赛、争冠/保级分组、升降级、跨年赛制、冬歇期 `ifdr`、超级杯、足协杯、外援/U21/注册窗、预备队、真实红黄牌 `DcSq` 序列，并支持同文件打包 DB 变更）+ 内置 **11 项规则测试器** |
+| `tests/test_all.py` | 端到端自动化单元测试套件（容器四模式、有符号整数边界、闰年日期、无损 round-trip、新建全实体、联赛规则正负向测试） |
 
 ## 内置成品示例 (`examples/`)
 
 以下成品均已通过官方 **Editor 27** 实机加载 / `测试规则` 与内置校验器验证：
 
 - **`examples/csl_cross_year.fmf`**（配置：`examples/csl_cross_year_spec.json`）  
-  **中超跨年赛制完整版（2026–27）**：8 月–次年 5 月跨年赛制，含 7 周冬歇期（12/20–2/10 避开严寒与春节）、夏/冬双转会窗与注册窗、中超 16 队双循环（5 外援 + 2 U21 + 官方交锋排序 + 阶梯奖金）、中甲 16 队双循环（3 外援 + 2 U21 + 升 2 降 2）、非激活中乙承接、U21 跨年梯队联赛、32 队跨年中国足协杯（两回合半决赛）与 8 月中国超级杯揭幕战。
+  **中超跨年赛制完整版（2026–27）**：8 月–次年 5 月跨年赛制，含 7 周冬歇期（12/20–2/10 避开严寒与春节）、夏/冬双转会窗与注册窗、中超 16 队双循环（5 外援 + 2 U21 + 官方交锋排序 + 4 黄停赛 + 阶梯奖金）、中甲 16 队双循环（3 外援 + 2 U21 + 升 2 降 2）、非激活中乙承接、U21 跨年梯队联赛、32 队跨年中国足协杯（两回合半决赛）与 8 月中国超级杯揭幕战。
 - **`examples/ai_league_rules.fmf`**（配置：`examples/ai_league_rules_spec.json`）  
   **中超争冠/保级分组赛制**：16 队常规赛 → 前 8 争冠组 / 后 8 保级组（带分进入）+ 中甲 16 队 + 非激活中乙 + 32 队足协杯 + 外援/U21 规则。
 - **`examples/test_all_db_features.fmf`**（配置：`examples/test_all_db_features.json`）  
@@ -34,47 +36,50 @@
 pip install -r requirements.txt
 ```
 
-### 2. 首次本机初始化索引（读取你本机已安装的 FM27 与 Editor 27）
+### 2. 环境自检与一键初始化（自动探测 Steam 安装路径）
 
 ```bash
-# 提取官方 Editor 27 数据库与规则 Schema（写入本地 work/schema/，不会修改游戏目录）
-python tools/fmf_decrypt.py "<FM27 Editor 目录>/shared/data/editor.fmf" work/schema/editor
-python tools/fmf_decrypt.py "<FM27 Editor 目录>/data/format.fmf" work/schema/format
-python tools/fmf_decrypt.py "<FM27 Editor 目录>/data/basic comps.fmf" work/schema/basic_comps
-python tools/fm27_schema.py build
-python tools/fm27_rules.py build-schema
+# 检查依赖、游戏/编辑器路径与本地索引状态
+python fm27.py doctor
 
-# 构建离线中英文实体名 → UID 索引（写入本地 work/db/fm27_entities.sqlite）
-python tools/fm27_db_index.py build
+# 自动解包官方 Editor 27 Schema 并构建离线中英文 UID 索引（只读，绝不修改游戏目录）
+python fm27.py init
 ```
 
-### 3. 常用命令
+### 3. 常用命令（统一 CLI `fm27.py`）
 
 ```bash
-# 查询中英文实体 UID
-python tools/fm27_db_index.py find player "Lamine Yamal"
-python tools/fm27_db_index.py find club "曼联"
-python tools/fm27_db_index.py find comp "中超"
+# 中英文查实体 UID（支持 --club 过滤同名球员）
+python fm27.py find player "Lamine Yamal"
+python fm27.py find club "曼联"
+python fm27.py find comp "中超"
 
-# 查询官方字段 FourCC
-python tools/fm27_schema.py search "facilities" --entity club
-python tools/fm27_rules.py search "foreign"
+# 查询官方数据库字段与规则 FourCC
+python fm27.py schema "facilities" --entity club
+python fm27.py schema "foreign" --scope rules
 
-# 生成数据库 / 转会 / 新建球员补丁 .fmf
-python tools/dbc_codec.py build examples/test_all_db_features.json out_db.fmf --mode afe0
+# 一键构建并自动测试（自动识别 DB 补丁或联赛规则，加 --install 直接装入 editor data/）
+python fm27.py build examples/test_all_db_features.json out_db.fmf
+python fm27.py build examples/csl_cross_year_spec.json out_csl.fmf --install
 
-# 生成复杂联赛 / 跨年赛制 .fmf 并运行内置规则测试
-python tools/fm27_rules.py build examples/csl_cross_year_spec.json out_csl.fmf --mode afe0
-python tools/fm27_rules.py test out_csl.fmf --no-sim
+# 测试任意 .fmf（DB 无损校验或 11 项联赛规则测试器；--open-editor 可一键拉起官方 Editor 27）
+python fm27.py test examples/csl_cross_year.fmf
+python fm27.py inspect examples/test_all_db_features.fmf --limit 30
 
-# 检查任意现有 .fmf 内的变更或规则树
-python tools/dbc_codec.py inspect examples/test_all_db_features.fmf --limit 30
-python tools/fm27_rules.py inspect examples/csl_cross_year.fmf --depth 3
+# 100% 无损 JSON 导出与回打包
+python tools/dbc_codec.py export-json examples/test_all_db_features.fmf dump.json
+python tools/dbc_codec.py import-json dump.json repacked.fmf --mode afe0
 ```
 
-### 4. 使用生成的 `.fmf`
+### 4. 运行自动化测试套件
 
-将生成的 `.fmf` 文件放入：
+```bash
+python -m unittest discover -s tests -v
+```
+
+### 5. 在游戏中使用生成的 `.fmf`
+
+使用 `--install` 或手动将 `.fmf` 放入：
 
 ```text
 Documents/Sports Interactive/Football Manager 27/editor data/

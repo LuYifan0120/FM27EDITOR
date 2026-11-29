@@ -177,7 +177,23 @@ def repack_fmf(in_path: str, out_path: str, replacements: dict = None,
 def verify_with_simulator(fmf_path: str, expected_raw: bytes = None,
                           expected_details: bytes = None,
                           sim_exe: str = DEFAULT_SIM_EXE) -> dict:
-    """Run FM27Simulator.exe on `fmf_path` and verify native acceptance and decryption."""
+    """Run FM27Simulator.exe on `fmf_path` and verify native acceptance and decryption.
+
+    If the optional external FM27Simulator.exe or local game install is unavailable,
+    returns `ok=True, skipped=True` so standalone repo users are never blocked.
+    """
+    if not sim_exe or not os.path.exists(sim_exe):
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": f"FM27Simulator.exe not found at {sim_exe}",
+        }
+    if not os.path.exists(DEFAULT_GAME_ROOT):
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": f"FM27 game root not found at {DEFAULT_GAME_ROOT}",
+        }
     with tempfile.TemporaryDirectory(prefix="fm27_verify_") as td:
         out_jsonl = os.path.join(td, "sim.jsonl")
         out_raw = os.path.join(td, "raw.bin")
@@ -202,19 +218,39 @@ def verify_with_simulator(fmf_path: str, expected_raw: bytes = None,
         )
         events = []
         if os.path.exists(out_jsonl):
-            for line in open(out_jsonl, encoding="utf-8", errors="replace"):
-                line = line.strip()
-                if line:
-                    try:
-                        events.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        pass
+            with open(out_jsonl, encoding="utf-8", errors="replace") as jf:
+                for line in jf:
+                    line = line.strip()
+                    if line:
+                        try:
+                            events.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            pass
+        fmf_events = [e for e in events if str(e.get("event", "")).startswith("native_fmf_")]
         fmf_open = any(
             e.get("event") == "native_fmf_archive_open" and e.get("folder") is True
             for e in events
         )
-        raw_bytes = open(out_raw, "rb").read() if os.path.exists(out_raw) else None
-        det_bytes = open(out_det, "rb").read() if os.path.exists(out_det) else None
+        steam_no_pipe = any(
+            e.get("event") == "steam_session_cleanup" and e.get("pipe_before") == 0 and e.get("user_before") == 0
+            for e in events
+        )
+        if proc.returncode == 82 and not fmf_events and steam_no_pipe:
+            return {
+                "ok": True,
+                "skipped": True,
+                "exit_code": 82,
+                "reason": "Steam client is not running (FM27Simulator exit 82 before opening .fmf)",
+            }
+
+        raw_bytes = None
+        if os.path.exists(out_raw):
+            with open(out_raw, "rb") as rf:
+                raw_bytes = rf.read()
+        det_bytes = None
+        if os.path.exists(out_det):
+            with open(out_det, "rb") as df:
+                det_bytes = df.read()
 
         ok = fmf_open and proc.returncode != 87
         if expected_raw is not None:
@@ -230,7 +266,7 @@ def verify_with_simulator(fmf_path: str, expected_raw: bytes = None,
             "det_len": len(det_bytes) if det_bytes is not None else None,
             "raw_match": (raw_bytes == expected_raw) if expected_raw is not None else None,
             "det_match": (det_bytes == expected_details) if expected_details is not None else None,
-            "fmf_events": [e for e in events if str(e.get("event", "")).startswith("native_fmf_")],
+            "fmf_events": fmf_events,
         }
 
 
@@ -239,6 +275,7 @@ def _parse_mode(mode_str: str):
         "afe0": (b"afe.", 0),
         "afe3": (b"afe.", 3),
         "fmf0": (b"fmf.", 0),
+        "fmf3": (b"fmf.", 3),
     }
     if mode_str not in mapping:
         raise ValueError(f"unknown mode {mode_str!r}, choose from {list(mapping)}")

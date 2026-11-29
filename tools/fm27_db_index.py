@@ -18,7 +18,74 @@ import zstandard as z
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fmf_decrypt
 
-DEFAULT_DB_DIR = r"C:\Program Files (x86)\Steam\steamapps\common\Football Manager 27\shared\data\database\db\2700\2700_fm"
+import re
+
+
+def detect_steam_libraries() -> list:
+    """Discover Steam library folders across drives via libraryfolders.vdf + common defaults."""
+    candidates = []
+    for env_k in ("STEAM_DIR", "ProgramFiles(x86)", "ProgramFiles"):
+        base = os.environ.get(env_k)
+        if base:
+            candidates.append(os.path.join(base, "Steam") if env_k != "STEAM_DIR" else base)
+    for drive in ("C:", "D:", "E:", "F:", "G:"):
+        candidates.extend([
+            os.path.join(drive + os.sep, "Steam"),
+            os.path.join(drive + os.sep, "SteamLibrary"),
+            os.path.join(drive + os.sep, "Program Files (x86)", "Steam"),
+        ])
+    libs = []
+    seen = set()
+
+    def _add(p):
+        ap = os.path.abspath(p)
+        if ap.lower() not in seen and os.path.isdir(ap):
+            seen.add(ap.lower())
+            libs.append(ap)
+
+    for c in candidates:
+        _add(c)
+        vdf = os.path.join(c, "steamapps", "libraryfolders.vdf")
+        if os.path.isfile(vdf):
+            try:
+                txt = open(vdf, encoding="utf-8", errors="ignore").read()
+                for m in re.finditer(r'"path"\s+"([^"]+)"', txt):
+                    _add(m.group(1).replace("\\\\", "\\"))
+            except OSError:
+                pass
+    return libs
+
+
+def detect_fm27_paths() -> dict:
+    """Auto-detect local Football Manager 27 game root, 2700_fm database dir, and Editor 27 root."""
+    game_root = os.environ.get("FM27_GAME_ROOT")
+    editor_root = os.environ.get("FM27_EDITOR_ROOT")
+    libs = detect_steam_libraries()
+    if not game_root or not os.path.isdir(game_root):
+        for lib in libs:
+            cand = os.path.join(lib, "steamapps", "common", "Football Manager 27")
+            if os.path.isdir(cand):
+                game_root = cand
+                break
+    if not editor_root or not os.path.isdir(editor_root):
+        for lib in libs:
+            cand = os.path.join(lib, "steamapps", "common", "Football Manager 27 Editor")
+            if os.path.isdir(cand):
+                editor_root = cand
+                break
+    game_root = game_root or r"C:\Program Files (x86)\Steam\steamapps\common\Football Manager 27"
+    editor_root = editor_root or r"C:\Program Files (x86)\Steam\steamapps\common\Football Manager 27 Editor"
+    db_dir = os.path.join(game_root, "shared", "data", "database", "db", "2700", "2700_fm")
+    return {
+        "game_root": game_root,
+        "editor_root": editor_root,
+        "db_dir": db_dir,
+        "editor_data_dir": os.path.expanduser(r"~\Documents\Sports Interactive\Football Manager 27\editor data"),
+    }
+
+
+_DETECTED = detect_fm27_paths()
+DEFAULT_DB_DIR = _DETECTED["db_dir"]
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_SQLITE_PATH = os.path.join(REPO_ROOT, "work", "db", "fm27_entities.sqlite")
 NULL_DATE = b"\x01\x00\x6c\x07"
@@ -418,13 +485,14 @@ def lookup_entity(kind: str, query: str, sqlite_path: str = DEFAULT_SQLITE_PATH,
         ]
 
 
-def resolve_uid(kind: str, name_or_id, sqlite_path: str = DEFAULT_SQLITE_PATH) -> int:
+def resolve_uid(kind: str, name_or_id, sqlite_path: str = DEFAULT_SQLITE_PATH,
+                club_uid: int = None) -> int:
     if isinstance(name_or_id, int):
         return name_or_id
     s = str(name_or_id).strip()
-    if s.isdigit():
+    if s.lstrip("-").isdigit():
         return int(s)
-    hits = lookup_entity(kind, s, sqlite_path=sqlite_path, limit=3)
+    hits = lookup_entity(kind, s, sqlite_path=sqlite_path, limit=3, club_uid=club_uid)
     if not hits:
         raise ValueError(f"Could not find FM27 {kind} matching {name_or_id!r}")
     return hits[0]["uid"]
@@ -438,17 +506,19 @@ def main():
     p_b.add_argument("--out", default=DEFAULT_SQLITE_PATH)
 
     p_f = sub.add_parser("find", help="Search entities by EN or ZH-CN name")
-    p_f.add_argument("kind", choices=["player", "person", "club", "nation", "comp", "city", "stadium", "award"])
+    p_f.add_argument("kind", choices=["player", "person", "staff", "club", "nation", "comp", "city", "stadium", "award"])
     p_f.add_argument("query")
+    p_f.add_argument("--club", default=None, help="Filter player/person search by club name or UID")
     p_f.add_argument("--limit", type=int, default=10)
 
     args = ap.parse_args()
     if args.cmd == "build":
         build_index(args.db_dir, args.out)
     elif args.cmd == "find":
-        hits = lookup_entity(args.kind, args.query, limit=args.limit)
+        club_uid = resolve_uid("club", args.club) if args.club else None
+        hits = lookup_entity(args.kind, args.query, limit=args.limit, club_uid=club_uid)
         for h in hits:
-            if args.kind in ("player", "person"):
+            if args.kind in ("player", "person", "staff"):
                 print(
                     f"  uid={h['uid']:10d} | {h['name']:24s} | CA={h['ca']:3d} PA={h['pa']:3d} "
                     f"| {h['birth_year']} | {h['club_en'] or h['club_zh'] or '-':20s} | {h['nation_zh'] or h['nation_en'] or '-'}"
