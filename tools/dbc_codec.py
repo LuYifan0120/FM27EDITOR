@@ -75,6 +75,7 @@ TYPE_ID32 = 0x15
 TYPE_U64 = 0x18
 TYPE_ID32_ALT = 0x19  # FM27 schema-4 rule groups: extra 32-bit id value
 TYPE_STRING = 0x1A
+TYPE_U24 = 0x52  # FM27 rule-group 24-bit id
 TYPE_DATE = 0x20
 
 
@@ -213,6 +214,8 @@ def _read_value(r: _Reader, t: int):
         return r.u32()
     if t == TYPE_ID32_ALT:
         return r.u32()
+    if t == TYPE_U24:
+        return int.from_bytes(r.raw(3), "little")
     if t == TYPE_U64:
         return r.u64()
     if t == TYPE_STRING:
@@ -282,6 +285,8 @@ def _write_value(out: bytearray, t: int, val):
         out += struct.pack("<I", val)
     elif t == TYPE_ID32_ALT:
         out += struct.pack("<I", val)
+    elif t == TYPE_U24:
+        out += val.to_bytes(3, "little")
     elif t == TYPE_U64:
         out += struct.pack("<Q", val)
     elif t == TYPE_STRING:

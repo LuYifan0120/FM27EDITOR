@@ -97,6 +97,17 @@ class TestDBCCodec(unittest.TestCase):
         parsed["title"] = "Changed"
         self.assertEqual(dbc_codec.encode_aom(parsed), raw)
 
+    def test_rule_group_extra_int_types(self):
+        fields = [
+            {"tag": "id32", "type": dbc_codec.TYPE_ID32_ALT, "flag": 1, "value": 0x12345678},
+            {"tag": "id24", "type": dbc_codec.TYPE_U24, "flag": 1, "value": 0x123456},
+        ]
+        doc = {"summary": fields, "meta": [], "changes": []}
+        raw = dbc_codec.encode_dbc_raw(doc)
+        parsed = dbc_codec.parse_dbc_raw(raw)
+        self.assertEqual([f["value"] for f in parsed["summary"]], [0x12345678, 0x123456])
+        self.assertEqual(dbc_codec.encode_dbc_raw(parsed), raw)
+
     def test_fm_date_roundtrip_leap_and_common_years(self):
         for iso in ("1900-01-01", "2000-02-29", "2009-08-08", "2024-12-31", "2026-07-01", "2027-05-29"):
             raw = dbc_codec.encode_fm_date(iso)
