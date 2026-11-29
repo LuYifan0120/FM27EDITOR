@@ -31,26 +31,48 @@ import fmf_pack
 def cmd_doctor(_args):
     paths = fm27_db_index.detect_fm27_paths()
     print("=== FM27EDITOR Environment Doctor ===")
-    for dep, mod in [("zstandard", "zstandard"), ("pycryptodome", "Crypto.Cipher.AES")]:
+    core_ok = True
+    for dep, mod, required in [
+        ("zstandard", "zstandard", True),
+        ("pycryptodome", "Crypto.Cipher.AES", True),
+        ("mcp (optional)", "mcp", False),
+    ]:
         try:
             __import__(mod)
             print(f"  [OK]   Dependency {dep}")
         except ImportError:
-            print(f"  [MISS] Dependency {dep} -> pip install -r requirements.txt")
+            if required:
+                core_ok = False
+                print(f"  [MISS] Dependency {dep} -> pip install -r requirements.txt")
+            else:
+                print(f"  [OPT ] Dependency {dep} -> not installed (only needed for mcp_server.py)")
 
-    for label, p in [
-        ("FM27 Game Root", paths["game_root"]),
-        ("FM27 2700_fm DB", paths["db_dir"]),
-        ("Editor 27 Root", paths["editor_root"]),
-        ("FM27 editor data/", paths["editor_data_dir"]),
-        ("DB Schema JSON", fm27_schema.SCHEMA_JSON_PATH),
-        ("Rules Schema JSON", fm27_rules.RULE_SCHEMA_JSON),
-        ("Entities SQLite", fm27_db_index.DEFAULT_SQLITE_PATH),
-        ("FM27Simulator (optional)", fmf_pack.DEFAULT_SIM_EXE),
+    index_ok = True
+    for label, p, required in [
+        ("FM27 Game Root", paths["game_root"], True),
+        ("FM27 2700_fm DB", paths["db_dir"], True),
+        ("Editor 27 Root", paths["editor_root"], True),
+        ("FM27 editor data/", paths["editor_data_dir"], False),
+        ("DB Schema JSON", fm27_schema.SCHEMA_JSON_PATH, True),
+        ("Rules Schema JSON", fm27_rules.RULE_SCHEMA_JSON, True),
+        ("Entities SQLite", fm27_db_index.DEFAULT_SQLITE_PATH, True),
+        ("FM27Simulator (optional)", fmf_pack.DEFAULT_SIM_EXE, False),
     ]:
         ok = os.path.exists(p)
-        tag = "[OK]  " if ok else "[MISS]"
-        print(f"  {tag} {label:26s}: {p}")
+        if ok:
+            print(f"  [OK]   {label:26s}: {p}")
+        elif required:
+            index_ok = False
+            print(f"  [MISS] {label:26s}: {p}")
+        else:
+            print(f"  [OPT ] {label:26s}: not present (optional, auto-skipped)")
+
+    if core_ok and index_ok:
+        print("Status: READY (离线核心工具链与本地索引已全部就绪)")
+    elif core_ok:
+        print("Status: PARTIAL (核心依赖已就绪；若缺少 Schema/SQLite，请运行 `python fm27.py init`)")
+    else:
+        print("Status: MISSING DEPS (请先运行 `pip install -r requirements.txt`)")
 
 
 def cmd_init(args):
