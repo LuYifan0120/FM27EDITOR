@@ -825,6 +825,254 @@ class PatchBuilder:
             out[k] = v
         return out
 
+    def _emit_list_add_item(self, dtty: int, db_id: int, uid: int, list_tag: str,
+                            field_updates: list, initial_olvl: list):
+        """Emit FM27 lsop=0 (append row) + one lsop=1 change per field on the newly added item.
+
+        `field_updates`: list of (field_fourcc, valu_type, valu_val)
+        `initial_olvl`:  list of default _fld(...) representing the freshly appended empty item
+        """
+        self.add_raw_change(
+            dtty, db_id, uid, list_tag, TYPE_RECORD,
+            [_fld("lsop", TYPE_U8, 0)],
+        )
+        cur_state = [dict(f) for f in initial_olvl]
+        for fcode, vtype, vval in field_updates:
+            self.add_raw_change(
+                dtty, db_id, uid, list_tag, TYPE_RECORD,
+                [
+                    _fld("id  ", TYPE_U32, fourcc_to_u32(fcode)),
+                    _fld("valu", vtype, vval),
+                    _fld("lsop", TYPE_U8, 1),
+                    _fld("olvl", TYPE_RECORD, [dict(f) for f in cur_state]),
+                ],
+            )
+            # Update rolling olvl snapshot so subsequent field edits match the current item
+            replaced = False
+            for f in cur_state:
+                if f["tag"] == fcode:
+                    f["type"] = vtype
+                    f["value"] = vval
+                    replaced = True
+                    break
+            if not replaced:
+                cur_state.append(_fld(fcode, vtype, vval))
+
+    def loan_player(self, person_uid: int, loaning_club_id=None,
+                    start_date: str = None, end_date: str = None,
+                    fee_to_buy: int = None, monthly_fee: int = None,
+                    wage_pct: int = None, wage_paid: int = None,
+                    can_recall: bool = None, can_play_cup: bool = None,
+                    can_play_against_parent: bool = None, squad_number: int = None,
+                    db_id: int = None):
+        """Configure (or cancel when loaning_club_id=None) a player loan with full clauses."""
+        if loaning_club_id is None:
+            self.edit_field("Person", person_uid, "Pion", value=False, db_id=db_id)
+            self.edit_field("Person", person_uid, "PLcl", value=None, db_id=db_id)
+            return
+        self.edit_field("Person", person_uid, "Pion", value=True, db_id=db_id)
+        self.edit_field("Person", person_uid, "PLcl", club_id=loaning_club_id, db_id=db_id)
+        if start_date:
+            self.edit_field("Person", person_uid, "PLsd", date=start_date, db_id=db_id)
+        if end_date:
+            self.edit_field("Person", person_uid, "PLed", date=end_date, db_id=db_id)
+        if fee_to_buy is not None:
+            self.edit_field("Person", person_uid, "PLfb", value=fee_to_buy, db_id=db_id)
+        if monthly_fee is not None:
+            self.edit_field("Person", person_uid, "PLmf", value=monthly_fee, db_id=db_id)
+        if wage_pct is not None:
+            self.edit_field("Person", person_uid, "PLwc", value=wage_pct, db_id=db_id)
+        if wage_paid is not None:
+            self.edit_field("Person", person_uid, "PLwg", value=wage_paid, db_id=db_id)
+        if can_recall is not None:
+            self.edit_field("Person", person_uid, "PLbr", value=bool(can_recall), db_id=db_id)
+        if can_play_cup is not None:
+            self.edit_field("Person", person_uid, "PLic", value=bool(can_play_cup), db_id=db_id)
+        if can_play_against_parent is not None:
+            self.edit_field("Person", person_uid, "PLoc", value=bool(can_play_against_parent), db_id=db_id)
+        if squad_number is not None:
+            self.edit_field("Person", person_uid, "PLsn", value=int(squad_number), db_id=db_id)
+
+    def add_future_transfer(self, person_uid: int, dest_club_id: int, transfer_date: str,
+                            fee: int = None, wage: int = None, contract_expiry: str = None,
+                            contract_type=None, next_sale_pct: int = None,
+                            release_clause: int = None, db_id: int = None):
+        """Schedule a future transfer (PFcl/PFdt/PFtf/PFwa/PFed/PFcs/PFns/PFfr)."""
+        self.edit_field("Person", person_uid, "PFcl", club_id=dest_club_id, db_id=db_id)
+        self.edit_field("Person", person_uid, "PFdt", date=transfer_date, db_id=db_id)
+        if fee is not None:
+            self.edit_field("Person", person_uid, "PFtf", value=int(fee), db_id=db_id)
+        if wage is not None:
+            self.edit_field("Person", person_uid, "PFwa", value=int(wage), db_id=db_id)
+        if contract_expiry:
+            self.edit_field("Person", person_uid, "PFed", date=contract_expiry, db_id=db_id)
+        if contract_type is not None:
+            ct_v = self._resolve_enum(contract_type, self._CONTRACT_TYPE_MAP, "contract_type")
+            self.edit_field("Person", person_uid, "PFcs", value=ct_v, db_id=db_id)
+        if next_sale_pct is not None:
+            self.edit_field("Person", person_uid, "PFns", value=int(next_sale_pct), db_id=db_id)
+        if release_clause is not None:
+            self.edit_field("Person", person_uid, "PFfr", value=int(release_clause), db_id=db_id)
+
+    def add_club_kit(self, club_uid: int, kit_slot: str = "home", part: str = "shirt",
+                     fg_color: str = "ffffffff", bg_color: str = "ff0000ff",
+                     outline_color: str = None, number_color: str = None,
+                     kit_style: int = 0, back_style: int = 0, alt_number: int = 1,
+                     db_id: int = None):
+        """Add/override a club kit item (`Tko1..3` outfield, `Tkg1..3` GK) per official team kit.xml."""
+        if db_id is None:
+            db_id = club_uid
+        slot_tag = {
+            "home": "Tko1", "主场": "Tko1", "1": "Tko1",
+            "away": "Tko2", "客场": "Tko2", "2": "Tko2",
+            "third": "Tko3", "第三": "Tko3", "3": "Tko3",
+            "gk_home": "Tkg1", "门将主场": "Tkg1",
+            "gk_away": "Tkg2", "门将客场": "Tkg2",
+            "gk_third": "Tkg3", "门将第三": "Tkg3",
+        }.get(str(kit_slot).strip().lower(), kit_slot)
+        part_enum = {
+            "shirt": 1, "球衣": 1, "icon": 2, "图标": 2,
+            "text": 3, "文字": 3, "shorts": 4, "短裤": 4, "socks": 5, "球袜": 5,
+        }.get(str(part).strip().lower(), int(part) if str(part).isdigit() else 1)
+
+        def _hex8(c: str) -> str:
+            h = c.lstrip("#").lower()
+            return (h + "ff") if len(h) == 6 else h
+
+        updates = [
+            ("ktpr", TYPE_U8, part_enum),
+            ("kits", *compact_int_typed(int(kit_style))),
+            ("ksfg", TYPE_COLOR, _hex8(fg_color)),
+            ("ksbg", TYPE_COLOR, _hex8(bg_color)),
+        ]
+        if outline_color:
+            updates.append(("ksou", TYPE_COLOR, _hex8(outline_color)))
+        if number_color and part_enum not in (3, 5):
+            updates.append(("nmcl", TYPE_COLOR, _hex8(number_color)))
+        if part_enum == 1 and back_style:
+            updates.append(("bost", TYPE_U8, int(back_style)))
+        if alt_number:
+            updates.append(("ktal", TYPE_U8, int(alt_number)))
+
+        self._emit_list_add_item(
+            3, db_id, club_uid, slot_tag, updates,
+            initial_olvl=[_fld("ktpr", TYPE_U8, 1), _fld("kits", TYPE_U8, 0)],
+        )
+
+    def add_club_affiliation(self, club_uid: int, affiliated_club_id: int,
+                             aff_type: int = 1, is_main_club: bool = True,
+                             yearly_fee: int = 0, players_on_loan: bool = True,
+                             first_option: bool = False, play_friendlies: bool = True,
+                             financial_help: bool = False, shared_scouting: bool = False,
+                             cannot_same_div: bool = False, start_date: str = None,
+                             db_id: int = None):
+        """Add an affiliation relationship (`Cafl`) to a club (official CAfT enum)."""
+        if db_id is None:
+            db_id = club_uid
+        type_map = {
+            "normal": 1, "sub_team": 2, "feeder": 3, "卫星": 3,
+            "b_club": 4, "c_club": 5, "good_relations": 16,
+            "shared_youth": 18, "regional_academy": 22,
+        }
+        t_val = aff_type if isinstance(aff_type, int) else type_map.get(str(aff_type).lower(), 1)
+        updates = [
+            ("affl", TYPE_RECORD, _ref_record("Ttea", affiliated_club_id)["value"]),
+            ("ismc", TYPE_BOOL, bool(is_main_club)),
+            ("type", TYPE_U8, t_val),
+            ("golo", TYPE_BOOL, bool(players_on_loan)),
+            ("fotb", TYPE_BOOL, bool(first_option)),
+            ("plfr", TYPE_BOOL, bool(play_friendlies)),
+            ("fnhl", TYPE_BOOL, bool(financial_help)),
+            ("scks", TYPE_BOOL, bool(shared_scouting)),
+            ("cpsd", TYPE_BOOL, bool(cannot_same_div)),
+        ]
+        if yearly_fee:
+            updates.append(("yfee", *compact_int_typed(int(yearly_fee))))
+        if start_date:
+            updates.append(("stdt", TYPE_DATE, {"iso": start_date, "extra": 0}))
+        self._emit_list_add_item(
+            3, db_id, club_uid, "Cafl", updates,
+            initial_olvl=[_fld("affl", TYPE_NULL, None), _fld("type", TYPE_U8, 1)],
+        )
+
+    def add_club_rival(self, club_uid: int, rival_club_id: int, level: int = 80,
+                       no_transfers: bool = False, db_id: int = None):
+        """Add a rival club entry (`Crvc`) to a club."""
+        if db_id is None:
+            db_id = club_uid
+        updates = [
+            ("club", TYPE_RECORD, _ref_record("Ttea", rival_club_id)["value"]),
+            ("leve", *compact_int_typed(max(1, min(100, int(level))))),
+        ]
+        if no_transfers:
+            updates.append(("rcdt", TYPE_BOOL, True))
+        self._emit_list_add_item(
+            3, db_id, club_uid, "Crvc", updates,
+            initial_olvl=[_fld("club", TYPE_NULL, None), _fld("leve", TYPE_U8, 50)],
+        )
+
+    def add_person_relation(self, person_uid: int, kind: str, target_uid: int,
+                            level: int = 80, permanent: bool = False, db_id: int = None):
+        """Add Favourite/Disliked Club or Person (`Pfvc`/`Pdsc`/`Pfvp`/`Pdsp`) to a person."""
+        if db_id is None:
+            db_id = person_uid
+        cfg = {
+            "favourite_club": ("Pfvc", "club", "Ttea"),
+            "disliked_club": ("Pdsc", "club", "Ttea"),
+            "favourite_person": ("Pfvp", "pers", "Pers"),
+            "disliked_person": ("Pdsp", "pers", "Pers"),
+        }
+        if kind not in cfg:
+            raise ValueError(f"Unknown relation kind {kind!r}, choose from {list(cfg)}")
+        list_tag, field_name, ref_tag = cfg[kind]
+        updates = [
+            (field_name, TYPE_RECORD, _ref_record(ref_tag, target_uid)["value"]),
+            ("leve", *compact_int_typed(max(1, min(100, int(level))))),
+        ]
+        if permanent and list_tag in ("Pfvp", "Pdsp"):
+            updates.append(("perm", TYPE_BOOL, True))
+        self._emit_list_add_item(
+            1, db_id, person_uid, list_tag, updates,
+            initial_olvl=[_fld(field_name, TYPE_NULL, None), _fld("leve", TYPE_U8, 50)],
+        )
+
+    def add_playing_history(self, person_uid: int, year: int, club_id: int,
+                            comp_id: int = None, apps: int = 0, goals: int = 0,
+                            on_loan: bool = False, transfer_fee: int = None, db_id: int = None):
+        """Add a career season row (`Plhs`) to a player's playing history."""
+        if db_id is None:
+            db_id = person_uid
+        updates = [
+            ("year", *compact_int_typed(int(year))),
+            ("clid", TYPE_RECORD, _ref_record("Ttea", club_id)["value"]),
+            ("apps", *compact_int_typed(int(apps))),
+            ("gols", *compact_int_typed(int(goals))),
+        ]
+        if comp_id is not None:
+            updates.append(("divi", TYPE_RECORD, _ref_record("comp", comp_id)["value"]))
+        if on_loan:
+            updates.append(("onln", TYPE_BOOL, True))
+        if transfer_fee is not None:
+            updates.append(("cash", *compact_int_typed(int(transfer_fee))))
+        self._emit_list_add_item(
+            1, db_id, person_uid, "Plhs", updates,
+            initial_olvl=[_fld("year", TYPE_U16, 2000), _fld("clid", TYPE_NULL, None)],
+        )
+
+    def add_person_language(self, person_uid: int, lang_id: int, proficiency: int = 10,
+                            db_id: int = None):
+        """Add an additional spoken language (`PElg`) with proficiency 1..10."""
+        if db_id is None:
+            db_id = person_uid
+        updates = [
+            ("lang", TYPE_RECORD, _ref_record("lang", lang_id)["value"]),
+            ("prof", TYPE_U8, max(0, min(10, int(proficiency)))),
+        ]
+        self._emit_list_add_item(
+            1, db_id, person_uid, "PElg", updates,
+            initial_olvl=[_fld("lang", TYPE_NULL, None), _fld("prof", TYPE_U8, 0)],
+        )
+
     def _emit_list_add_ref(self, dtty: int, db_id: int, uid: int, list_tag: str,
                            item_field: str, ref_tag: str, target_id: int,
                            default_olvl_fields: list):
@@ -1385,6 +1633,107 @@ def apply_spec_to_builder(pb: PatchBuilder, spec: dict):
         ]
         if hg_clubs or hg_nations:
             pb.add_player_home_grown(db_id, uid, home_grown_clubs=hg_clubs, home_grown_nations=hg_nations)
+        for fc in (cp.get("favourite_clubs") or []):
+            cid = _opt_resolve("club", fc["club"] if isinstance(fc, dict) else fc)
+            pb.add_person_relation(uid, "favourite_club", cid,
+                                   level=fc.get("level", 85) if isinstance(fc, dict) else 85, db_id=db_id)
+        for dc in (cp.get("disliked_clubs") or []):
+            cid = _opt_resolve("club", dc["club"] if isinstance(dc, dict) else dc)
+            pb.add_person_relation(uid, "disliked_club", cid,
+                                   level=dc.get("level", 85) if isinstance(dc, dict) else 85, db_id=db_id)
+        for ph in (cp.get("playing_history") or []):
+            pb.add_playing_history(
+                uid, year=ph["year"],
+                club_id=_opt_resolve("club", ph.get("club_id", ph.get("club"))),
+                comp_id=_opt_resolve("comp", ph.get("comp_id", ph.get("comp"))),
+                apps=ph.get("apps", 0), goals=ph.get("goals", 0),
+                on_loan=ph.get("on_loan", False), transfer_fee=ph.get("transfer_fee"),
+                db_id=db_id,
+            )
+    for ln in spec.get("loans", []):
+        c_hint = _opt_resolve("club", ln.get("from_club"))
+        p_uid = ln["uid"] if "uid" in ln else fm27_db_index.resolve_uid("player", ln["player"], club_uid=c_hint)
+        pb.loan_player(
+            person_uid=p_uid,
+            loaning_club_id=_opt_resolve("club", ln.get("club_id", ln.get("club"))),
+            start_date=ln.get("start_date"),
+            end_date=ln.get("end_date"),
+            fee_to_buy=ln.get("fee_to_buy"),
+            monthly_fee=ln.get("monthly_fee"),
+            wage_pct=ln.get("wage_pct"),
+            wage_paid=ln.get("wage_paid"),
+            can_recall=ln.get("can_recall"),
+            can_play_cup=ln.get("can_play_cup"),
+            can_play_against_parent=ln.get("can_play_against_parent"),
+            squad_number=ln.get("squad_number"),
+        )
+    for ft in spec.get("future_transfers", []):
+        c_hint = _opt_resolve("club", ft.get("from_club"))
+        p_uid = ft["uid"] if "uid" in ft else fm27_db_index.resolve_uid("player", ft["player"], club_uid=c_hint)
+        pb.add_future_transfer(
+            person_uid=p_uid,
+            dest_club_id=_opt_resolve("club", ft.get("club_id", ft.get("club"))),
+            transfer_date=ft["transfer_date"],
+            fee=ft.get("fee"),
+            wage=ft.get("wage"),
+            contract_expiry=ft.get("contract_expiry"),
+            contract_type=ft.get("contract_type"),
+            next_sale_pct=ft.get("next_sale_pct"),
+            release_clause=ft.get("release_clause"),
+        )
+    for kt in spec.get("club_kits", []):
+        pb.add_club_kit(
+            club_uid=_opt_resolve("club", kt.get("club_id", kt.get("club"))),
+            kit_slot=kt.get("kit_slot", "home"),
+            part=kt.get("part", "shirt"),
+            fg_color=kt.get("fg_color", "ffffffff"),
+            bg_color=kt.get("bg_color", "ff0000ff"),
+            outline_color=kt.get("outline_color"),
+            number_color=kt.get("number_color"),
+            kit_style=kt.get("kit_style", 0),
+            back_style=kt.get("back_style", 0),
+            alt_number=kt.get("alt_number", 1),
+        )
+    for af in spec.get("club_affiliations", []):
+        pb.add_club_affiliation(
+            club_uid=_opt_resolve("club", af.get("club_id", af.get("club"))),
+            affiliated_club_id=_opt_resolve("club", af.get("affiliated_club_id", af.get("affiliated_club"))),
+            aff_type=af.get("type", 1),
+            is_main_club=af.get("is_main_club", True),
+            yearly_fee=af.get("yearly_fee", 0),
+            players_on_loan=af.get("players_on_loan", True),
+            first_option=af.get("first_option", False),
+            play_friendlies=af.get("play_friendlies", True),
+            financial_help=af.get("financial_help", False),
+            shared_scouting=af.get("shared_scouting", False),
+            cannot_same_div=af.get("cannot_same_div", False),
+            start_date=af.get("start_date"),
+        )
+    for rv in spec.get("club_rivals", []):
+        pb.add_club_rival(
+            club_uid=_opt_resolve("club", rv.get("club_id", rv.get("club"))),
+            rival_club_id=_opt_resolve("club", rv.get("rival_club_id", rv.get("rival_club"))),
+            level=rv.get("level", 80),
+            no_transfers=rv.get("no_transfers", False),
+        )
+    for pr in spec.get("person_relations", []):
+        p_uid = pr["uid"] if "uid" in pr else fm27_db_index.resolve_uid("person", pr["person"])
+        kind = pr["kind"]
+        tgt_kind = "club" if "club" in kind else "person"
+        t_uid = _opt_resolve(tgt_kind, pr.get("target_id", pr.get("target")))
+        pb.add_person_relation(p_uid, kind, t_uid, level=pr.get("level", 80), permanent=pr.get("permanent", False))
+    for ph in spec.get("playing_history", []):
+        p_uid = ph["uid"] if "uid" in ph else fm27_db_index.resolve_uid("player", ph["player"])
+        pb.add_playing_history(
+            p_uid, year=ph["year"],
+            club_id=_opt_resolve("club", ph.get("club_id", ph.get("club"))),
+            comp_id=_opt_resolve("comp", ph.get("comp_id", ph.get("comp"))),
+            apps=ph.get("apps", 0), goals=ph.get("goals", 0),
+            on_loan=ph.get("on_loan", False), transfer_fee=ph.get("transfer_fee"),
+        )
+    for lg in spec.get("person_languages", []):
+        p_uid = lg["uid"] if "uid" in lg else fm27_db_index.resolve_uid("person", lg["person"])
+        pb.add_person_language(p_uid, lang_id=int(lg["lang_id"]), proficiency=lg.get("proficiency", 10))
     for cs in spec.get("create_staff", []):
         pb.create_staff(
             first_name=cs["first_name"],

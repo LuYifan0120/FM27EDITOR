@@ -252,23 +252,186 @@ def _to_base2000(dt: datetime.date, season_start_dt: datetime.date) -> tuple:
     return dt.day, dt.month, y
 
 
+CONTINENT_UIDS = {
+    "africa": 1, "caf": 1, "非洲": 1,
+    "asia": 2, "afc": 2, "亚洲": 2,
+    "europe": 3, "uefa": 3, "欧洲": 3,
+    "north america": 4, "concacaf": 4, "北美洲": 4, "北美": 4, "中北美": 4,
+    "oceania": 5, "ofc": 5, "大洋洲": 5,
+    "south america": 6, "conmebol": 6, "南美洲": 6, "南美": 6,
+}
+
+CONTINENT_NAMES = {
+    1: "非洲 / Africa (1)",
+    2: "亚洲 / Asia (2)",
+    3: "欧洲 / Europe (3)",
+    4: "北美洲 / North America (4)",
+    5: "大洋洲 / Oceania (5)",
+    6: "南美洲 / South America (6)",
+}
+
+
+def _resolve_continent_uid(val) -> int:
+    if isinstance(val, int):
+        return val
+    s = str(val).strip()
+    if s.isdigit():
+        return int(s)
+    key = s.lower()
+    if key in CONTINENT_UIDS:
+        return CONTINENT_UIDS[key]
+    raise ValueError(f"无法解析大洲标识: {val!r}（支持 Africa/Asia/Europe/North America/Oceania/South America 或 1..6）")
+
+
+def _build_knockout_rounds_and_fxds(teams: int, start_dt: datetime.date, end_dt: datetime.date,
+                                    season_start_dt: datetime.date, subs_rule_enum: int = 67,
+                                    two_legged_semis: bool = False, two_legged_all_except_final: bool = False,
+                                    extra_time_penalties: bool = True, round_dates: list = None,
+                                    final_neutral: bool = True) -> tuple:
+    """Build standard FM27 knockout `rnds` and companion `fxds` list for power-of-2 brackets (2..128)."""
+    rem_list = []
+    rem = int(teams)
+    while rem >= 2:
+        rem_list.append(rem)
+        rem //= 2
+    stgn_by_rem = {2: 20, 4: 18, 8: 17, 16: 16, 32: 6, 64: 5, 128: 4}
+    num_r = len(rem_list)
+    custom_rd = round_dates or []
+    mtrl_dec = 3 if extra_time_penalties else 2
+
+    rounds = []
+    fxds = []
+    prev_stgn = None
+    for r_idx, r_teams in enumerate(rem_list):
+        stgn_id = stgn_by_rem.get(r_teams, 6 + r_idx)
+        is_final = (r_teams == 2)
+        legs = 2 if (not is_final and (two_legged_all_except_final or (two_legged_semis and r_teams == 4))) else 1
+
+        if r_idx < len(custom_rd):
+            entry = custom_rd[r_idx]
+            if isinstance(entry, list) and len(entry) >= 2:
+                r1_dt = datetime.date.fromisoformat(entry[0])
+                r_dt = datetime.date.fromisoformat(entry[1])
+            else:
+                r_dt = datetime.date.fromisoformat(entry if isinstance(entry, str) else entry[0])
+                r1_dt = r_dt - datetime.timedelta(days=7)
+        else:
+            frac = (r_idx + 1) / (num_r + 0.35)
+            r_dt = _interpolate_date(start_dt, end_dt, frac)
+            gap = max(3, min(7, max(1, (end_dt - start_dt).days // max(1, num_r * 2))))
+            r1_dt = r_dt - datetime.timedelta(days=gap)
+        rd_d, rd_m, rd_y = _to_base2000(r_dt, season_start_dt)
+
+        if prev_stgn is None:
+            draw_dt = (r1_dt if legs == 2 else r_dt) - datetime.timedelta(days=3)
+            dd_d, dd_m, dd_y = _to_base2000(draw_dt, season_start_dt)
+            drdt = [
+                _fld("time", dbc_codec.TYPE_U16, 1200),
+                _fld("dyow", dbc_codec.TYPE_U8, 4),
+                _fld("dyom", dbc_codec.TYPE_U8, dd_d),
+                _fld("mont", dbc_codec.TYPE_U8, dd_m),
+                _fld("year", dbc_codec.TYPE_U16, dd_y),
+            ]
+        else:
+            drdt = [
+                _fld("pvrn", dbc_codec.TYPE_RECORD, _stgn_ref(prev_stgn)),
+                _fld("dyof", dbc_codec.TYPE_U8, 1),
+                _fld("time", dbc_codec.TYPE_U16, 1200),
+            ]
+
+        if legs == 2:
+            date_rec = [
+                _fld("mtrl", dbc_codec.TYPE_U8, 0),
+                _cint("mnsn", stgn_id),
+                _fld("sbsn", dbc_codec.TYPE_U8, 3),
+            ]
+            dat2_rec = [
+                _fld("mtrl", dbc_codec.TYPE_U8, mtrl_dec),
+                _cint("mnsn", stgn_id),
+                _fld("sbsn", dbc_codec.TYPE_U8, 4),
+            ]
+            r1_d, r1_m, r1_y = _to_base2000(r1_dt, season_start_dt)
+            fxds.append(_litem(dbc_codec.TYPE_RECORD, [
+                _fld("time", dbc_codec.TYPE_U16, 1900),
+                _fld("strl", dbc_codec.TYPE_U8, 1),
+                _fld("hidl", dbc_codec.TYPE_U8, 100),
+                _fld("lwdl", dbc_codec.TYPE_U8, 100),
+                _fld("dyow", dbc_codec.TYPE_U8, 4),
+                _fld("dyom", dbc_codec.TYPE_U8, r1_d),
+                _fld("mont", dbc_codec.TYPE_U8, r1_m),
+                _fld("year", dbc_codec.TYPE_U16, r1_y),
+                _cint("mnsn", stgn_id),
+                _fld("sbsn", dbc_codec.TYPE_U8, 3),
+            ]))
+            fxds.append(_litem(dbc_codec.TYPE_RECORD, [
+                _fld("time", dbc_codec.TYPE_U16, 1900),
+                _fld("strl", dbc_codec.TYPE_U8, 1),
+                _fld("hidl", dbc_codec.TYPE_U8, 100),
+                _fld("lwdl", dbc_codec.TYPE_U8, 100),
+                _fld("dyow", dbc_codec.TYPE_U8, 4),
+                _fld("dyom", dbc_codec.TYPE_U8, rd_d),
+                _fld("mont", dbc_codec.TYPE_U8, rd_m),
+                _fld("year", dbc_codec.TYPE_U16, rd_y),
+                _cint("mnsn", stgn_id),
+                _fld("sbsn", dbc_codec.TYPE_U8, 4),
+            ]))
+        else:
+            date_rec = [
+                _fld("mtrl", dbc_codec.TYPE_U8, mtrl_dec),
+                _cint("mnsn", stgn_id),
+            ]
+            dat2_rec = None
+            fxds.append(_litem(dbc_codec.TYPE_RECORD, [
+                _fld("time", dbc_codec.TYPE_U16, 1900),
+                _fld("strl", dbc_codec.TYPE_U8, 1),
+                _fld("hidl", dbc_codec.TYPE_U8, 100),
+                _fld("lwdl", dbc_codec.TYPE_U8, 100),
+                _cint("mnsn", stgn_id),
+                _fld("dyow", dbc_codec.TYPE_U8, 1 if is_final else 4),
+                _fld("dyom", dbc_codec.TYPE_U8, rd_d),
+                _fld("mont", dbc_codec.TYPE_U8, rd_m),
+                _fld("year", dbc_codec.TYPE_U16, rd_y),
+            ]))
+
+        rnd_fields = [
+            _fld("stnm", dbc_codec.TYPE_RECORD, _stgn_ref(stgn_id)),
+            _cint("ntms", r_teams),
+            _cint("nmmt", r_teams // 2),
+            _fld("drdt", dbc_codec.TYPE_RECORD, drdt),
+            _fld("date", dbc_codec.TYPE_RECORD, date_rec),
+            _cint("nmxt", int(teams) if r_idx == 0 else 0),
+            _cint("nmlg", legs),
+            _fld("strl", dbc_codec.TYPE_U8, 2 if (is_final and final_neutral) else 1),
+            _cint("subr", subs_rule_enum),
+            _fld("nmrp", dbc_codec.TYPE_U8, 0),
+        ]
+        if dat2_rec is not None:
+            rnd_fields.append(_fld("dat2", dbc_codec.TYPE_RECORD, dat2_rec))
+        rounds.append(_litem(dbc_codec.TYPE_RECORD, rnd_fields))
+        prev_stgn = stgn_id
+    return rounds, fxds, (stgn_by_rem.get(rem_list[0], 6) if rem_list else 20)
+
+
 class LeagueRuleBuilder:
-    """Build FM27 Nation League & Cup Rules (verified Cyprus/India Advanced `fles` + `rlgr` layout).
+    """Build FM27 Nation League & Cup Rules (verified Cyprus/India/Greece Advanced `fles` + `rlgr` layout).
 
     Supports:
       - Multi-tier pyramid leagues (with team counts, rounds, promotion/relegation,
-        championship/relegation split groups carrying points over, tiebreakers, prize money)
-      - Domestic knockout cups (auto-wired to active divisions, power-of-2 rounds,
+        championship/relegation split groups carrying points over, promotion playoffs,
+        playable regional sub-divisions `chdc`, tiebreakers, prize money)
+      - Domestic knockout cups & Super Cups (auto-wired to active divisions, power-of-2 rounds,
         1- or 2-legged semifinals, extra time & penalties, concrete fixture dates `fxds`)
       - Fixture & Squad rules (`sqsr` / `snrp`: max foreign match/starting11/squad,
         min U21 match/starting11, min homegrown, max registered squad size)
-      - Transfer windows (`trwi`) and discipline rules (`dsrl`)
+      - Transfer windows (`trwi`), winter breaks (`ifdr`), reserve leagues (`rsvl`), discipline (`dsrl`)
       - Calendar-year (e.g. China Mar-Nov) AND cross-year (e.g. Europe Aug-May) seasons
     """
 
     STAGE_ID_LEAG = 0x6C656167  # 'leag' = 1818583399
     STAGE_ID_PLUP = 0x706C7570  # 'plup' = 1886548076
     STAGE_ID_PLDN = 0x706C646E  # 'pldn' = 1919709292
+    STAGE_ID_CHPL = 0x6368706C  # 'chpl' = 1667788908
+    STAGE_ID_GRPU = 0x67727075  # 'grpu' = 1735553141
     STAGE_ID_CUP  = 0x63757020  # 'cup ' = 1668640800
 
     def __init__(self, title: str, nation, author: str = "FM27AI", description: str = "",
@@ -344,7 +507,9 @@ class LeagueRuleBuilder:
     def add_division(self, comp, level: int, teams: int, rounds: int = 2,
                      promotion_places: int = 0, relegation_places: int = 0,
                      promotion_playoff_teams: int = 0, relegation_playoff_teams: int = 0,
+                     playoff_two_legged_semis: bool = True,
                      split_groups: list = None,
+                     sub_divisions: list = None,
                      points_win: int = 3, points_draw: int = 1,
                      tiebreakers: list = None,
                      prize_money: list = None,
@@ -355,6 +520,21 @@ class LeagueRuleBuilder:
                      match_days: list = None):
         comp_uid = fm27_db_index.resolve_uid("comp", comp)
         lower_uid = fm27_db_index.resolve_uid("comp", lower_comp) if lower_comp is not None else None
+        norm_subs = []
+        for sd in (sub_divisions or []):
+            sd_uid = fm27_db_index.resolve_uid("comp", sd["comp"])
+            sd_lower = fm27_db_index.resolve_uid("comp", sd["lower_comp"]) if sd.get("lower_comp") is not None else lower_uid
+            norm_subs.append({
+                "comp_uid": sd_uid,
+                "teams": int(sd.get("teams", max(2, teams // max(1, len(sub_divisions))))),
+                "rounds": int(sd.get("rounds", rounds)),
+                "promotion_places": sd.get("promotion_places"),
+                "relegation_places": sd.get("relegation_places"),
+                "lower_comp_uid": sd_lower,
+                "start_date": sd.get("start_date") or start_date or self.season_start,
+                "end_date": sd.get("end_date") or end_date or self.season_end,
+                "match_days": sd.get("match_days") or match_days or [{"day": 7, "time": 1500}],
+            })
         self.divisions.append({
             "comp_uid": comp_uid,
             "level": level,
@@ -364,7 +544,9 @@ class LeagueRuleBuilder:
             "relegation_places": relegation_places,
             "promotion_playoff_teams": promotion_playoff_teams,
             "relegation_playoff_teams": relegation_playoff_teams,
+            "playoff_two_legged_semis": playoff_two_legged_semis,
             "split_groups": split_groups or [],
+            "sub_divisions": norm_subs,
             "points_win": points_win,
             "points_draw": points_draw,
             "tiebreakers": tiebreakers or [3, 0, 1],  # H2H, GD, GF
@@ -590,17 +772,33 @@ class LeagueRuleBuilder:
             cmps.append(_litem(dbc_codec.TYPE_RECORD, [
                 _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(div["comp_uid"])),
             ]))
-            retm.append(_litem(dbc_codec.TYPE_RECORD, [
-                _cint("mntm", div["teams"]),
-                _cint("mxtm", div["teams"]),
-                _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(div["comp_uid"])),
-                _fld("igmt", dbc_codec.TYPE_BOOL, False),
-                _fld("umox", dbc_codec.TYPE_BOOL, False),
-                _fld("nxss", dbc_codec.TYPE_BOOL, False),
-            ]))
             fr = self.fixture_rules[min(div["fixture_rule_index"], len(self.fixture_rules) - 1)]
             div_fxri[div["comp_uid"]] = len(fxrl)
             fxrl.append(_litem(dbc_codec.TYPE_RECORD, self._build_fxrl_entry(fr, div["comp_uid"], level=div["level"])))
+
+            if div["sub_divisions"]:
+                for sd in div["sub_divisions"]:
+                    cmps.append(_litem(dbc_codec.TYPE_RECORD, [
+                        _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(sd["comp_uid"])),
+                    ]))
+                    retm.append(_litem(dbc_codec.TYPE_RECORD, [
+                        _cint("mntm", sd["teams"]),
+                        _cint("mxtm", sd["teams"]),
+                        _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(sd["comp_uid"])),
+                        _fld("igmt", dbc_codec.TYPE_BOOL, False),
+                        _fld("umox", dbc_codec.TYPE_BOOL, False),
+                        _fld("nxss", dbc_codec.TYPE_BOOL, False),
+                    ]))
+                    div_fxri[sd["comp_uid"]] = div_fxri[div["comp_uid"]]
+            else:
+                retm.append(_litem(dbc_codec.TYPE_RECORD, [
+                    _cint("mntm", div["teams"]),
+                    _cint("mxtm", div["teams"]),
+                    _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(div["comp_uid"])),
+                    _fld("igmt", dbc_codec.TYPE_BOOL, False),
+                    _fld("umox", dbc_codec.TYPE_BOOL, False),
+                    _fld("nxss", dbc_codec.TYPE_BOOL, False),
+                ]))
 
         for cup in self.cups:
             cmps.append(_litem(dbc_codec.TYPE_RECORD, [
@@ -765,7 +963,127 @@ class LeagueRuleBuilder:
             ]
 
             stages = []
+            comp_fxds = []
             has_split = len(div["split_groups"]) >= 2
+            has_subs = len(div["sub_divisions"]) > 0
+
+            if has_subs:
+                # Parent division with playable regional sub-divisions (aligned with Greece fles[14] chdc)
+                chdc_items = [
+                    _litem(dbc_codec.TYPE_RECORD, [
+                        _fld("comp", dbc_codec.TYPE_UID_PAIR, [sd["comp_uid"], sd["comp_uid"]]),
+                    ])
+                    for sd in div["sub_divisions"]
+                ]
+                parent_rec = [
+                    _fld("ftye", dbc_codec.TYPE_U8, 1),
+                    _fld("vers", dbc_codec.TYPE_U16, 999),
+                    _fld("type", dbc_codec.TYPE_U8, 1),
+                    _cint("levl", div["level"]),
+                    _fld("year", dbc_codec.TYPE_U16, 2000),
+                    _fld("ygap", dbc_codec.TYPE_U8, 1),
+                    _fld("bsyr", dbc_codec.TYPE_U16, 2000),
+                    _fld("dcin", dbc_codec.TYPE_U8, 0),
+                    _fld("dtrn", dbc_codec.TYPE_RECORD, dtrn),
+                    _cint("fxri", div_fxri.get(div["comp_uid"], 0)),
+                    _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(div["comp_uid"])),
+                    _fld("chdc", dbc_codec.TYPE_LIST, chdc_items),
+                    _fld("stgs", dbc_codec.TYPE_LIST, []),
+                    _fld("Bran", dbc_codec.TYPE_U8, 0),
+                    _fld("inac", dbc_codec.TYPE_BOOL, False),
+                    _fld("ilgf", dbc_codec.TYPE_BOOL, False),
+                ]
+                fles.append(_litem(dbc_codec.TYPE_RECORD, parent_rec))
+
+                n_subs = len(div["sub_divisions"])
+                for s_i, sd in enumerate(div["sub_divisions"]):
+                    sd_start = datetime.date.fromisoformat(sd["start_date"])
+                    sd_end = datetime.date.fromisoformat(sd["end_date"])
+                    sds_d, sds_m, sds_y = _to_base2000(sd_start, self.start_dt)
+                    sde_d, sde_m, sde_y = _to_base2000(sd_end, self.start_dt)
+                    sd_promo = (
+                        sd["promotion_places"]
+                        if sd["promotion_places"] is not None
+                        else (div["promotion_places"] // n_subs + (1 if s_i < (div["promotion_places"] % n_subs) else 0))
+                    )
+                    sd_releg = (
+                        sd["relegation_places"]
+                        if sd["relegation_places"] is not None
+                        else (div["relegation_places"] // n_subs + (1 if s_i < (div["relegation_places"] % n_subs) else 0))
+                    )
+                    sd_lower = sd["lower_comp_uid"]
+                    if idx + 1 == len(divs_sorted) and sd_lower and sd_releg > 0:
+                        if (sd_lower, div["level"] + 1) not in inactive_needed:
+                            inactive_needed.append((sd_lower, div["level"] + 1))
+
+                    sd_s0 = [
+                        _fld("id  ", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                        _fld("indx", dbc_codec.TYPE_U8, 0),
+                        _fld("type", dbc_codec.TYPE_U8, 1),
+                        _cint("nrds", sd["rounds"]),
+                        _fld("sort", dbc_codec.TYPE_LIST, sort_list),
+                        _fld("prio", dbc_codec.TYPE_U8, 2),
+                        _cint("subr", div["subs_rule_enum"]),
+                        _fld("fxor", dbc_codec.TYPE_U8, 1),
+                        _fld("edtv", dbc_codec.TYPE_U8, 1),
+                        _cint("ntms", sd["teams"]),
+                        _fld("tems", dbc_codec.TYPE_LIST, [
+                            _litem(dbc_codec.TYPE_RECORD, [_fld("id  ", dbc_codec.TYPE_U8, 1)]),
+                        ]),
+                        _fld("sche", dbc_codec.TYPE_LIST, [
+                            _litem(dbc_codec.TYPE_RECORD, [
+                                _fld("stdt", dbc_codec.TYPE_RECORD, _rel_date_rec(sds_d, sds_m, sds_y)),
+                                _fld("endt", dbc_codec.TYPE_RECORD, _rel_date_rec(sde_d, sde_m, sde_y)),
+                                _fld("chcl", dbc_codec.TYPE_U8, 3),
+                                _fld("mtdy", dbc_codec.TYPE_LIST, [
+                                    _litem(dbc_codec.TYPE_RECORD, [
+                                        _fld("dyow", dbc_codec.TYPE_U8, md.get("day", 7)),
+                                        _fld("time", dbc_codec.TYPE_U16, md.get("time", 1500)),
+                                    ])
+                                    for md in sd["match_days"]
+                                ]),
+                            ])
+                        ]),
+                        _fld("strq", dbc_codec.TYPE_LIST, []),
+                        _fld("rank", dbc_codec.TYPE_LIST, [
+                            _litem(dbc_codec.TYPE_RECORD, [_cint("team", pos), _cint("crk ", pos)])
+                            for pos in range(sd["teams"])
+                        ]),
+                        _fld("tvty", dbc_codec.TYPE_U8, 2),
+                        _fld("ttac", dbc_codec.TYPE_BOOL, True),
+                    ]
+                    if upper_uid and sd_promo > 0:
+                        sd_s0.append(_fld("prmr", dbc_codec.TYPE_RECORD, [
+                            _cint("nrpl", sd_promo),
+                            _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(upper_uid)),
+                            _cint("mnpl", sd_promo),
+                            _cint("mxpl", sd_promo),
+                        ]))
+                    if sd_lower and sd_releg > 0:
+                        sd_s0.append(_fld("relr", dbc_codec.TYPE_RECORD, [
+                            _cint("nrpl", sd_releg),
+                            _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(sd_lower)),
+                            _cint("mnpl", sd_releg),
+                            _cint("mxpl", sd_releg),
+                        ]))
+                    fles.append(_litem(dbc_codec.TYPE_RECORD, [
+                        _fld("ftye", dbc_codec.TYPE_U8, 1),
+                        _fld("vers", dbc_codec.TYPE_U16, 999),
+                        _fld("type", dbc_codec.TYPE_U8, 1),
+                        _cint("levl", div["level"]),
+                        _fld("year", dbc_codec.TYPE_U16, 2000),
+                        _fld("ygap", dbc_codec.TYPE_U8, 1),
+                        _fld("bsyr", dbc_codec.TYPE_U16, 2000),
+                        _fld("dcin", dbc_codec.TYPE_U8, 0),
+                        _fld("dtrn", dbc_codec.TYPE_RECORD, dtrn),
+                        _cint("fxri", div_fxri.get(sd["comp_uid"], 0)),
+                        _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(sd["comp_uid"])),
+                        _fld("stgs", dbc_codec.TYPE_LIST, [_litem(dbc_codec.TYPE_RECORD, sd_s0)]),
+                        _fld("Bran", dbc_codec.TYPE_U8, 0),
+                        _fld("inac", dbc_codec.TYPE_BOOL, False),
+                        _fld("ilgf", dbc_codec.TYPE_BOOL, False),
+                    ]))
+                continue
 
             if has_split:
                 sg_top, sg_bot = div["split_groups"][0], div["split_groups"][1]
@@ -1003,9 +1321,22 @@ class LeagueRuleBuilder:
                 stages.append(_litem(dbc_codec.TYPE_RECORD, s2))
 
             else:
-                # Single-stage league (no split)
+                # Single-stage league (with optional Promotion Playoff Stage 1 'chpl')
+                playoff_n = int(div.get("promotion_playoff_teams") or 0)
+                has_promo_playoff = (playoff_n >= 2 and upper_uid is not None)
+                if has_promo_playoff:
+                    # Snap playoff_n to power of 2 (2, 4, 8)
+                    p2 = 2
+                    while p2 * 2 <= playoff_n and p2 < 8:
+                        p2 *= 2
+                    playoff_n = p2
+                    reg_end_dt = d_end - datetime.timedelta(days=14)
+                    po_start_dt = reg_end_dt + datetime.timedelta(days=4)
+                else:
+                    reg_end_dt = d_end
+
                 ds_d, ds_m, ds_y = _to_base2000(d_start, self.start_dt)
-                de_d, de_m, de_y = _to_base2000(d_end, self.start_dt)
+                de_d, de_m, de_y = _to_base2000(reg_end_dt, self.start_dt)
                 s0 = [
                     _fld("id  ", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
                     _fld("indx", dbc_codec.TYPE_U8, 0),
@@ -1044,7 +1375,23 @@ class LeagueRuleBuilder:
                 ]
                 if przm:
                     s0.append(_fld("przm", dbc_codec.TYPE_LIST, przm))
-                if upper_uid and div["promotion_places"] > 0:
+                if has_promo_playoff:
+                    auto_p = int(div["promotion_places"])
+                    s0.append(_fld("qurl", dbc_codec.TYPE_LIST, [
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(117)),
+                            _cint("topp", auto_p),
+                            _cint("btpl", auto_p + playoff_n - 1),
+                            _fld("stag", dbc_codec.TYPE_U8, 1),
+                        ])
+                    ]))
+                    s0.append(_fld("prmr", dbc_codec.TYPE_RECORD, [
+                        _cint("nrpl", auto_p),
+                        _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(upper_uid)),
+                        _cint("mnpl", auto_p),
+                        _cint("mxpl", auto_p + 1),
+                    ]))
+                elif upper_uid and div["promotion_places"] > 0:
                     s0.append(_fld("prmr", dbc_codec.TYPE_RECORD, [
                         _cint("nrpl", div["promotion_places"]),
                         _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(upper_uid)),
@@ -1059,6 +1406,52 @@ class LeagueRuleBuilder:
                         _cint("mxpl", div["relegation_places"]),
                     ]))
                 stages.append(_litem(dbc_codec.TYPE_RECORD, s0))
+
+                if has_promo_playoff:
+                    po_rnds, po_fxds, _ = _build_knockout_rounds_and_fxds(
+                        teams=playoff_n,
+                        start_dt=po_start_dt,
+                        end_dt=d_end,
+                        season_start_dt=self.start_dt,
+                        subs_rule_enum=div["subs_rule_enum"],
+                        two_legged_semis=bool(div.get("playoff_two_legged_semis", True)),
+                        extra_time_penalties=True,
+                        final_neutral=True,
+                    )
+                    comp_fxds.extend(po_fxds)
+                    s1_po = [
+                        _fld("id  ", dbc_codec.TYPE_U32, self.STAGE_ID_CHPL),
+                        _fld("indx", dbc_codec.TYPE_U8, 1),
+                        _fld("type", dbc_codec.TYPE_U8, 0),  # Cup/Playoff knockout stage
+                        _fld("strq", dbc_codec.TYPE_LIST, [
+                            _litem(dbc_codec.TYPE_RECORD, [
+                                _fld("pref", dbc_codec.TYPE_BOOL, False),
+                                _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                            ])
+                        ]),
+                        _fld("tems", dbc_codec.TYPE_LIST, [
+                            _litem(dbc_codec.TYPE_RECORD, [
+                                _fld("id  ", dbc_codec.TYPE_U8, 2),
+                                _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                                _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(117)),
+                                _fld("rvtm", dbc_codec.TYPE_BOOL, False),
+                                _fld("semt", dbc_codec.TYPE_U8, 2),
+                            ])
+                        ]),
+                        _fld("stnm", dbc_codec.TYPE_RECORD, _stgn_ref(117)),
+                        _fld("srnd", dbc_codec.TYPE_RECORD, [
+                            _cint("subr", div["subs_rule_enum"]),
+                            _fld("prio", dbc_codec.TYPE_U8, 4),
+                        ]),
+                        _fld("rnds", dbc_codec.TYPE_LIST, po_rnds),
+                        _fld("ftac", dbc_codec.TYPE_LIST, []),
+                        _cint("ntms", playoff_n),
+                        _fld("prmr", dbc_codec.TYPE_RECORD, [
+                            _fld("nrpl", dbc_codec.TYPE_U8, 1),
+                            _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(upper_uid)),
+                        ]),
+                    ]
+                    stages.append(_litem(dbc_codec.TYPE_RECORD, s1_po))
 
             comp_rec = [
                 _fld("ftye", dbc_codec.TYPE_U8, 1),
@@ -1077,6 +1470,8 @@ class LeagueRuleBuilder:
                 _fld("inac", dbc_codec.TYPE_BOOL, False),
                 _fld("ilgf", dbc_codec.TYPE_BOOL, False),
             ]
+            if comp_fxds:
+                comp_rec.append(_fld("fxds", dbc_codec.TYPE_LIST, comp_fxds))
             if has_split:
                 comp_rec.append(_fld("sfal", dbc_codec.TYPE_LIST, [
                     _litem(dbc_codec.TYPE_RECORD, [
@@ -1442,6 +1837,406 @@ class LeagueRuleBuilder:
         }
 
 
+class TournamentRuleBuilder:
+    """Build FM27 Continental Club (`ftye=5`) & International (`ftye=6`) Tournament Rules.
+
+    Supports:
+      - Continental club competitions (`scope="continent"`, `type=12` club_finals), e.g. custom
+        Champions League / Asian Super Cup with group stage (`type=2`) + knockout (`type=0`) or pure knockout.
+      - International national-team tournaments (`scope="international"`, `type=6` international_finals
+        or `type=10` main_continental_international_finals), with configurable `year_interval` (`ygap`, e.g. 4 years).
+      - Companion DB edits via `self.db_patch` (same spec JSON format as `LeagueRuleBuilder`).
+    """
+
+    STAGE_ID_GRPU = 0x67727075  # 'grpu'
+    STAGE_ID_CUP  = 0x63757020  # 'cup '
+
+    def __init__(self, title: str, scope: str = "continent", continent=None,
+                 author: str = "FM27AI", description: str = "",
+                 season_start: str = "2026-09-01", season_end: str = "2027-05-30",
+                 edit_date: str = None, verified_versions: list = None):
+        if scope not in ("continent", "international"):
+            raise ValueError(f"TournamentRuleBuilder scope 仅支持 'continent' 或 'international'，实际为 {scope!r}")
+        self.title = title
+        self.scope = scope
+        self.continent_uid = _resolve_continent_uid(continent) if continent is not None else None
+        if scope == "continent" and self.continent_uid is None:
+            raise ValueError("scope='continent' 必须指定 continent（如 'Asia' / 'Europe' / 2 / 3）")
+        self.author = author
+        self.description = description or title
+        self.season_start = season_start
+        self.season_end = season_end
+        self.start_dt = datetime.date.fromisoformat(season_start)
+        self.end_dt = datetime.date.fromisoformat(season_end)
+        self.is_cross_year = self.end_dt.year > self.start_dt.year
+        self.edit_date = edit_date or datetime.date.today().isoformat()
+        self.verified_versions = verified_versions if verified_versions is not None else ["27.0.0"]
+        self.discipline = {"yellow_limit": 3, "yellow_ban": 1, "red_ban": 1}
+        self.tournaments = []
+        self.db_patch = dbc_codec.PatchBuilder(
+            title=title, author=author, description=self.description, edit_date=self.edit_date
+        )
+
+    def add_tournament(self, comp, teams: int = 32, groups: int = 8,
+                       group_rounds: int = 2, knockout_teams: int = 16,
+                       comp_type: int = None, year_interval: int = None,
+                       base_year: int = 2026,
+                       start_date: str = None, end_date: str = None,
+                       group_end_date: str = None,
+                       two_legged_knockout: bool = None,
+                       two_legged_semis: bool = False,
+                       extra_time_penalties: bool = True,
+                       subs_rule_enum: int = 67,
+                       tiebreakers: list = None,
+                       source_comps: list = None,
+                       team_source_id: int = None,
+                       continent=None,
+                       round_dates: list = None):
+        comp_uid = fm27_db_index.resolve_uid("comp", comp)
+        default_ctype = 12 if self.scope == "continent" else 6
+        default_ygap = 1 if self.scope == "continent" else 4
+        default_two_leg = (self.scope == "continent")
+        src_uids = [fm27_db_index.resolve_uid("comp", c) for c in (source_comps or [])]
+        cont_uid = _resolve_continent_uid(continent) if continent is not None else self.continent_uid
+        self.tournaments.append({
+            "comp_uid": comp_uid,
+            "teams": int(teams),
+            "groups": int(groups),
+            "group_rounds": int(group_rounds),
+            "knockout_teams": int(knockout_teams),
+            "comp_type": int(comp_type if comp_type is not None else default_ctype),
+            "year_interval": int(year_interval if year_interval is not None else default_ygap),
+            "base_year": int(base_year),
+            "start_date": start_date or self.season_start,
+            "end_date": end_date or self.season_end,
+            "group_end_date": group_end_date,
+            "two_legged_knockout": bool(default_two_leg if two_legged_knockout is None else two_legged_knockout),
+            "two_legged_semis": bool(two_legged_semis),
+            "extra_time_penalties": bool(extra_time_penalties),
+            "subs_rule_enum": int(subs_rule_enum),
+            "tiebreakers": tiebreakers or [3, 0, 1],
+            "source_comp_uids": src_uids,
+            "team_source_id": team_source_id,
+            "continent_uid": cont_uid,
+            "round_dates": round_dates or [],
+        })
+
+    def _build_tems(self, t: dict) -> list:
+        if t["source_comp_uids"]:
+            per_comp = max(1, t["teams"] // len(t["source_comp_uids"]))
+            out = []
+            for idx, suid in enumerate(t["source_comp_uids"]):
+                rec = [
+                    _cint("id  ", t["team_source_id"] if t["team_source_id"] is not None else 4),
+                    _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(suid)),
+                    _cint("mxtm", per_comp),
+                    _cint("seed", idx),
+                ]
+                out.append(_litem(dbc_codec.TYPE_RECORD, rec))
+            return out
+        if self.scope == "international":
+            rec = [
+                _cint("id  ", t["team_source_id"] if t["team_source_id"] is not None else 18),  # get_best_national_teams
+                _cint("mxtm", t["teams"]),
+            ]
+            if t["continent_uid"] is not None:
+                rec.append(_cint("cnti", t["continent_uid"]))
+            return [_litem(dbc_codec.TYPE_RECORD, rec)]
+        # Continental club fallback: get_continental_cup_qualifiers (34)
+        rec = [
+            _cint("id  ", t["team_source_id"] if t["team_source_id"] is not None else 34),
+            _cint("mxtm", t["teams"]),
+        ]
+        if t["continent_uid"] is not None:
+            rec.append(_cint("cnti", t["continent_uid"]))
+        return [_litem(dbc_codec.TYPE_RECORD, rec)]
+
+    def _build_advanced_fles(self) -> list:
+        cmps = [
+            _litem(dbc_codec.TYPE_RECORD, [_fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(t["comp_uid"]))])
+            for t in self.tournaments
+        ]
+        fxrl = [
+            _litem(dbc_codec.TYPE_RECORD, [
+                _fld("usqn", dbc_codec.TYPE_BOOL, True),
+                _fld("tcpf", dbc_codec.TYPE_BOOL, False),
+                _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(t["comp_uid"])),
+                _fld("sqsr", dbc_codec.TYPE_LIST, []),
+            ])
+            for t in self.tournaments
+        ]
+        y_limit = int(self.discipline.get("yellow_limit", 3))
+        y_sequ = {2: 6, 3: 2, 4: 14}.get(y_limit, 21)
+        dsrl = [
+            _litem(dbc_codec.TYPE_RECORD, [
+                _fld("name", dbc_codec.TYPE_STRING, "default"),
+                _fld("accm", dbc_codec.TYPE_RECORD, [
+                    _fld("type", dbc_codec.TYPE_U8, 0),
+                    _cint("sequ", y_sequ),
+                    _fld("gmbl", dbc_codec.TYPE_LIST, [_litem(dbc_codec.TYPE_U8, self.discipline.get("yellow_ban", 1))]),
+                ]),
+                _fld("dsbi", dbc_codec.TYPE_RECORD, [
+                    _fld("bnsc", dbc_codec.TYPE_U8, 3),
+                    _fld("stdt", dbc_codec.TYPE_U8, 0),
+                ]),
+                _fld("rdci", dbc_codec.TYPE_RECORD, [
+                    _cint("gmsb", self.discipline.get("red_ban", 1)),
+                    _fld("rdcr", dbc_codec.TYPE_U8, 0),
+                ]),
+                _fld("srci", dbc_codec.TYPE_RECORD, [
+                    _fld("decd", dbc_codec.TYPE_U8, 0),
+                    _fld("bnsc", dbc_codec.TYPE_U8, 3),
+                    _fld("sfsr", dbc_codec.TYPE_BOOL, False),
+                ]),
+            ])
+        ]
+
+        root_fields = [
+            _fld("ftye", dbc_codec.TYPE_U8, 5 if self.scope == "continent" else 6),
+        ]
+        if self.continent_uid is not None:
+            root_fields.append(_cint("cnti", self.continent_uid))
+        root_fields.extend([
+            _fld("PLgn", dbc_codec.TYPE_U8, 0),
+            _fld("cmps", dbc_codec.TYPE_LIST, cmps),
+            _fld("fxrl", dbc_codec.TYPE_LIST, fxrl),
+            _fld("dsrl", dbc_codec.TYPE_LIST, dsrl),
+            _fld("vers", dbc_codec.TYPE_U16, 999),
+            _fld("year", dbc_codec.TYPE_U16, 2000),
+            _fld("Bran", dbc_codec.TYPE_U8, 0),
+        ])
+        fles = [_litem(dbc_codec.TYPE_RECORD, root_fields)]
+
+        for t_idx, t in enumerate(self.tournaments):
+            t_start = datetime.date.fromisoformat(t["start_date"])
+            t_end = datetime.date.fromisoformat(t["end_date"])
+            dtrn = [
+                _fld("stmn", dbc_codec.TYPE_U8, t_start.month),
+                _fld("styo", dbc_codec.TYPE_U8, 0),
+                _fld("enmn", dbc_codec.TYPE_U8, t_end.month),
+                _fld("enyo", dbc_codec.TYPE_U8, 1 if t_end.year > t_start.year else 0),
+            ]
+            tems = self._build_tems(t)
+            sort_list = [_litem(dbc_codec.TYPE_U8, s) for s in t["tiebreakers"]]
+            stages = []
+            fxds = []
+
+            if t["groups"] >= 2:
+                ngps = t["groups"]
+                ko_n = t["knockout_teams"]
+                if ko_n < ngps or (ko_n % ngps) != 0:
+                    ko_n = ngps * 2
+                # Snap ko_n to power of 2
+                p2 = 2
+                while p2 * 2 <= ko_n:
+                    p2 *= 2
+                ko_n = p2
+                qual_per_grp = max(1, ko_n // ngps)
+                grp_size = max(2, t["teams"] // ngps)
+
+                if t["group_end_date"]:
+                    grp_end = datetime.date.fromisoformat(t["group_end_date"])
+                else:
+                    grp_end = _interpolate_date(t_start, t_end, 0.55)
+                ko_start = grp_end + datetime.timedelta(days=max(4, min(14, (t_end - grp_end).days // 6)))
+
+                ko_rnds, ko_fxds, first_ko_stgn = _build_knockout_rounds_and_fxds(
+                    teams=ko_n,
+                    start_dt=ko_start,
+                    end_dt=t_end,
+                    season_start_dt=t_start,
+                    subs_rule_enum=t["subs_rule_enum"],
+                    two_legged_semis=t["two_legged_semis"],
+                    two_legged_all_except_final=t["two_legged_knockout"],
+                    extra_time_penalties=t["extra_time_penalties"],
+                    round_dates=t["round_dates"],
+                    final_neutral=True,
+                )
+                fxds.extend(ko_fxds)
+
+                gs_d, gs_m, gs_y = _to_base2000(t_start, t_start)
+                ge_d, ge_m, ge_y = _to_base2000(grp_end, t_start)
+                s0_grp = [
+                    _fld("id  ", dbc_codec.TYPE_U32, self.STAGE_ID_GRPU),
+                    _fld("indx", dbc_codec.TYPE_U8, 0),
+                    _fld("type", dbc_codec.TYPE_U8, 2),  # Group stage
+                    _cint("ngps", ngps),
+                    _fld("gnty", dbc_codec.TYPE_U8, 0),
+                    _fld("grrl", dbc_codec.TYPE_U8, 0),
+                    _cint("ntms", t["teams"]),
+                    _cint("nrds", t["group_rounds"]),
+                    _fld("sort", dbc_codec.TYPE_LIST, sort_list),
+                    _cint("subr", t["subs_rule_enum"]),
+                    _fld("prio", dbc_codec.TYPE_U8, 3),
+                    _fld("tems", dbc_codec.TYPE_LIST, tems),
+                    _fld("strq", dbc_codec.TYPE_LIST, []),
+                    _fld("sche", dbc_codec.TYPE_LIST, [
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("stdt", dbc_codec.TYPE_RECORD, _rel_date_rec(gs_d, gs_m, gs_y)),
+                            _fld("endt", dbc_codec.TYPE_RECORD, _rel_date_rec(ge_d, ge_m, ge_y)),
+                            _fld("chcl", dbc_codec.TYPE_U8, 3),
+                            _fld("mtdy", dbc_codec.TYPE_LIST, [
+                                _litem(dbc_codec.TYPE_RECORD, [
+                                    _fld("dyow", dbc_codec.TYPE_U8, 4),
+                                    _fld("time", dbc_codec.TYPE_U16, 1945),
+                                ])
+                            ]),
+                        ])
+                    ]),
+                    _fld("rank", dbc_codec.TYPE_LIST, [
+                        _litem(dbc_codec.TYPE_RECORD, [_cint("team", pos), _cint("crk ", pos)])
+                        for pos in range(grp_size)
+                    ]),
+                    _fld("tppr", dbc_codec.TYPE_RECORD, [
+                        _cint("nrpl", qual_per_grp),
+                        _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(first_ko_stgn)),
+                    ]),
+                    _fld("ttac", dbc_codec.TYPE_BOOL, False),
+                ]
+                stages.append(_litem(dbc_codec.TYPE_RECORD, s0_grp))
+
+                s1_ko = [
+                    _fld("id  ", dbc_codec.TYPE_U32, self.STAGE_ID_CUP),
+                    _fld("indx", dbc_codec.TYPE_U8, 1),
+                    _fld("type", dbc_codec.TYPE_U8, 0),  # Knockout stage
+                    _fld("strq", dbc_codec.TYPE_LIST, [
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("pref", dbc_codec.TYPE_BOOL, False),
+                            _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_GRPU),
+                        ])
+                    ]),
+                    _fld("tems", dbc_codec.TYPE_LIST, [
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("id  ", dbc_codec.TYPE_U8, 2),
+                            _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_GRPU),
+                            _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(first_ko_stgn)),
+                            _fld("rvtm", dbc_codec.TYPE_BOOL, False),
+                            _fld("semt", dbc_codec.TYPE_U8, 2),
+                        ])
+                    ]),
+                    _fld("srnd", dbc_codec.TYPE_RECORD, [
+                        _cint("subr", t["subs_rule_enum"]),
+                        _fld("prio", dbc_codec.TYPE_U8, 4),
+                    ]),
+                    _fld("rnds", dbc_codec.TYPE_LIST, ko_rnds),
+                    _fld("ftac", dbc_codec.TYPE_LIST, []),
+                    _cint("ntms", ko_n),
+                ]
+                stages.append(_litem(dbc_codec.TYPE_RECORD, s1_ko))
+            else:
+                # Pure knockout tournament
+                ko_n = t["teams"]
+                ko_rnds, ko_fxds, _ = _build_knockout_rounds_and_fxds(
+                    teams=ko_n,
+                    start_dt=t_start,
+                    end_dt=t_end,
+                    season_start_dt=t_start,
+                    subs_rule_enum=t["subs_rule_enum"],
+                    two_legged_semis=t["two_legged_semis"],
+                    two_legged_all_except_final=t["two_legged_knockout"],
+                    extra_time_penalties=t["extra_time_penalties"],
+                    round_dates=t["round_dates"],
+                    final_neutral=True,
+                )
+                fxds.extend(ko_fxds)
+                stages.append(_litem(dbc_codec.TYPE_RECORD, [
+                    _fld("id  ", dbc_codec.TYPE_U32, self.STAGE_ID_CUP),
+                    _fld("indx", dbc_codec.TYPE_U8, 0),
+                    _fld("type", dbc_codec.TYPE_U8, 0),
+                    _fld("strq", dbc_codec.TYPE_LIST, []),
+                    _fld("tems", dbc_codec.TYPE_LIST, tems),
+                    _fld("srnd", dbc_codec.TYPE_RECORD, [
+                        _cint("subr", t["subs_rule_enum"]),
+                        _fld("prio", dbc_codec.TYPE_U8, 4),
+                    ]),
+                    _fld("rnds", dbc_codec.TYPE_LIST, ko_rnds),
+                    _fld("ftac", dbc_codec.TYPE_LIST, []),
+                    _cint("ntms", ko_n),
+                ]))
+
+            fles.append(_litem(dbc_codec.TYPE_RECORD, [
+                _fld("ftye", dbc_codec.TYPE_U8, 1),
+                _fld("Bran", dbc_codec.TYPE_U8, 0),
+                _fld("vers", dbc_codec.TYPE_U16, 999),
+                _fld("year", dbc_codec.TYPE_U16, 2000),
+                _cint("ygap", t["year_interval"]),
+                _cint("type", t["comp_type"]),
+                _fld("inac", dbc_codec.TYPE_BOOL, False),
+                _cint("bsyr", t["base_year"]),
+                _fld("dtrn", dbc_codec.TYPE_RECORD, dtrn),
+                _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(t["comp_uid"])),
+                _fld("stgs", dbc_codec.TYPE_LIST, stages),
+                _fld("fxds", dbc_codec.TYPE_LIST, fxds),
+                _cint("fxri", t_idx),
+                _fld("levl", dbc_codec.TYPE_U8, 0),
+                _fld("dcin", dbc_codec.TYPE_U8, 0),
+            ]))
+        return fles
+
+    def build_dbc_doc(self) -> dict:
+        verf_list = [_litem(dbc_codec.TYPE_STRING, v) for v in self.verified_versions]
+        summary = [
+            _fld("dchc", dbc_codec.TYPE_U64, len(self.db_patch.changes)),
+            _fld("desc", dbc_codec.TYPE_STRING, self.description),
+            _fld("auth", dbc_codec.TYPE_STRING, self.author),
+            _fld("vers", dbc_codec.TYPE_U16, dbc_codec.DEFAULT_VERS),
+            _fld("beta", dbc_codec.TYPE_BOOL, False),
+            _fld("verf", dbc_codec.TYPE_LIST, verf_list),
+        ]
+        meta = [
+            _fld("XSvC", dbc_codec.TYPE_U8, 1),
+            _fld("EdBr", dbc_codec.TYPE_STRING, dbc_codec.DEFAULT_ED_BRANCH),
+            _date_fld("EdDt", self.edit_date),
+            _fld("verf", dbc_codec.TYPE_LIST, verf_list),
+            _fld("desc", dbc_codec.TYPE_STRING, self.description),
+            _fld("fles", dbc_codec.TYPE_LIST, self._build_advanced_fles()),
+            _fld("auth", dbc_codec.TYPE_STRING, self.author),
+            _fld("orvs", dbc_codec.TYPE_NULL, None),
+            _fld("svvs", dbc_codec.TYPE_STRING, dbc_codec.DEFAULT_DB_VER),
+            _fld("EDvb", dbc_codec.TYPE_U8, 1),
+            _fld("EDfb", dbc_codec.TYPE_NULL, None),
+            _fld("vers", dbc_codec.TYPE_U16, dbc_codec.DEFAULT_VERS),
+            _fld("RGvs", dbc_codec.TYPE_U16, dbc_codec.DEFAULT_RGVS),
+            _fld("beta", dbc_codec.TYPE_BOOL, False),
+        ]
+        return {
+            "header_hex": dbc_codec.DBC_MAGIC.hex(),
+            "summary": summary,
+            "meta": meta,
+            "changes": self.db_patch.changes,
+        }
+
+    def write_fmf(self, out_path: str, magic: bytes = b"afe.", comp_mode: int = 0) -> dict:
+        dbc_bytes = dbc_codec.encode_dbc(self.build_dbc_doc())
+        aom_bytes = dbc_codec.encode_aom(self.db_patch.build_aom_doc())
+        title_b = self.title.encode("utf-8")
+        now_ts = int(datetime.datetime.now().timestamp())
+        fmf_bytes = fmf_pack.build_fmf(
+            title=title_b,
+            top_entries=[(title_b, b".dbc", dbc_bytes, now_ts, now_ts)],
+            folder_entries=[(b"_data", [(b"details", b".aom", aom_bytes, now_ts, now_ts)])],
+            magic=magic,
+            comp_mode=comp_mode,
+        )
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        with open(out_path, "wb") as f:
+            f.write(fmf_bytes)
+        return {
+            "out_path": out_path,
+            "fmf_size": len(fmf_bytes),
+            "dbc_size": len(dbc_bytes),
+            "aom_size": len(aom_bytes),
+            "scope": self.scope,
+            "divisions": 0,
+            "cups": len(self.tournaments),
+            "super_cups": 0,
+            "tournaments": len(self.tournaments),
+            "changes": len(self.db_patch.changes),
+            "dbc_bytes": dbc_bytes,
+            "aom_bytes": aom_bytes,
+        }
+
+
 # ---------------------------------------------------------------------------
 # Integrated Rule Tester (11-point FM27 Rule Engine Validator + Mini-Scheduler
 # + FM27Simulator native binary check + optional official Editor 27 launcher)
@@ -1456,20 +2251,23 @@ def _rec_map(fields: list) -> dict:
 
 
 def _extract_uid(field_obj) -> int:
-    """Extract numeric UID from either scalar ID32/I32/U32 or Record {comp/stgn: [id,id], DBID: id}."""
+    """Extract numeric UID from scalar ID32/I32/U32, UID_PAIR [id, id], or Record {comp/stgn: [id,id], DBID: id}."""
     if field_obj is None:
         return None
     val = field_obj.get("value") if isinstance(field_obj, dict) else field_obj
     if isinstance(val, int):
         return val
-    if isinstance(val, list):
-        m = _rec_map(val)
-        for k in ("comp", "stgn", "Nnat", "Ttea"):
-            if k in m:
-                v = m[k]["value"]
-                return v[0] if isinstance(v, list) else v
-        if "DBID" in m:
-            return m["DBID"]["value"]
+    if isinstance(val, list) and val:
+        if isinstance(val[0], int):
+            return val[0]
+        if isinstance(val[0], dict):
+            m = _rec_map(val)
+            for k in ("comp", "stgn", "Nnat", "Ttea"):
+                if k in m:
+                    v = m[k]["value"]
+                    return v[0] if isinstance(v, list) else v
+            if "DBID" in m:
+                return m["DBID"]["value"]
     return None
 
 
@@ -1613,74 +2411,89 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
         _err("规则结构", "文件既不包含高级规则 fles 也不包含基础规则 rlgr")
         return {"ok": False, "errors": errors, "warnings": warnings, "checks": checks, "simulator": sim_res}
 
-    # 4. Nation file (fles[0], ftye=4)
-    nat_rec = _rec_map(fles[0]["value"])
-    if nat_rec.get("ftye", {}).get("value") != 4:
-        _err("国家规则", f"fles[0].ftye 应为 4（国家规则），实际为 {nat_rec.get('ftye', {}).get('value')}")
-    nat_uid = _extract_uid(nat_rec.get("nati"))
-    nat_label = _lookup_entity_name("nation", nat_uid)
-    if not _entity_exists("nation", nat_uid):
-        _err("国家规则", f"国家 UID 无效: {nat_uid}")
-    else:
-        _pass("国家规则", f"国家={nat_label}")
-
-    updy = nat_rec.get("updy", {}).get("value")
-    if not updy:
-        _err("国家规则", "缺少赛季更新日 updy")
-    else:
-        um = _rec_map(updy)
-        d, m = um.get("dyom", {}).get("value"), um.get("mont", {}).get("value")
-        try:
-            datetime.date(2000, int(m), int(d))
-        except Exception:
-            _err("国家规则", f"赛季更新日 updy 日期非法: month={m}, day={d}")
-
-    # Transfer windows & fixture rules
-    trwi = nat_rec.get("trwi", {}).get("value", [])
-    for ti, tw_it in enumerate(trwi):
-        tm = _rec_map(tw_it["value"])
-        sd = _parse_rel_date(tm.get("stdt"))
-        ed = _parse_rel_date(tm.get("endt"))
-        if not sd or not ed or sd > ed:
-            _err("转会窗", f"trwi[{ti}] 日期非法或开始晚于结束: {sd} -> {ed}")
-    if trwi:
-        _pass("转会窗校验", f"共 {len(trwi)} 个转会窗日期有效")
-
-    # Ignored dates / winter break (ifdr)
+    # 4. Root file (fles[0]): ftye=4 (Nation), ftye=5 (Continent), or ftye=6 (International)
+    root_rec = _rec_map(fles[0]["value"])
+    root_ftye = root_rec.get("ftye", {}).get("value")
     ifdr_ranges = []
-    for ii, ig_it in enumerate(nat_rec.get("ifdr", {}).get("value", [])):
-        im = _rec_map(ig_it["value"])
-        isd = _parse_rel_date(im.get("stdt"))
-        ied = _parse_rel_date(im.get("endt"))
-        if not isd or not ied or isd > ied:
-            _err("停赛期/冬歇期", f"ifdr[{ii}] 日期非法: {isd} -> {ied}")
-        else:
-            ifdr_ranges.append((isd, ied, im.get("type", {}).get("value", 1)))
-    if ifdr_ranges:
-        _pass("冬歇期/停赛期校验", f"共 {len(ifdr_ranges)} 段停赛期日期有效")
-
-    fxrl = nat_rec.get("fxrl", {}).get("value", [])
-    for fi, fr_it in enumerate(fxrl):
-        fm = _rec_map(fr_it["value"])
-        snrp = fm.get("snrp", {}).get("value")
-        if isinstance(snrp, list):
-            snm = _rec_map(snrp)
-            for ri, reg in enumerate(snm.get("sdtr", {}).get("value", [])):
-                rm = _rec_map(reg["value"])
-                rsd = _parse_rel_date(rm.get("srsd"))
-                red = _parse_rel_date(rm.get("sred"))
-                if not rsd or not red or rsd > red:
-                    _err("报名规则", f"fxrl[{fi}].snrp.sdtr[{ri}] 日期非法: {rsd} -> {red}")
-
     retm_by_comp = {}
-    for it in nat_rec.get("retm", {}).get("value", []):
-        rm = _rec_map(it["value"])
-        cid = _extract_uid(rm.get("comp"))
-        if cid is not None:
-            retm_by_comp[cid] = (
-                rm.get("mntm", {}).get("value", 0),
-                rm.get("mxtm", {}).get("value", 0),
-            )
+    fxrl = root_rec.get("fxrl", {}).get("value", [])
+
+    if root_ftye == 4:
+        nat_uid = _extract_uid(root_rec.get("nati"))
+        nat_label = _lookup_entity_name("nation", nat_uid)
+        if not _entity_exists("nation", nat_uid):
+            _err("国家规则", f"国家 UID 无效: {nat_uid}")
+        else:
+            _pass("国家规则", f"国家={nat_label}")
+
+        updy = root_rec.get("updy", {}).get("value")
+        if not updy:
+            _err("国家规则", "缺少赛季更新日 updy")
+        else:
+            um = _rec_map(updy)
+            d, m = um.get("dyom", {}).get("value"), um.get("mont", {}).get("value")
+            try:
+                datetime.date(2000, int(m), int(d))
+            except Exception:
+                _err("国家规则", f"赛季更新日 updy 日期非法: month={m}, day={d}")
+
+        # Transfer windows & fixture rules
+        trwi = root_rec.get("trwi", {}).get("value", [])
+        for ti, tw_it in enumerate(trwi):
+            tm = _rec_map(tw_it["value"])
+            sd = _parse_rel_date(tm.get("stdt"))
+            ed = _parse_rel_date(tm.get("endt"))
+            if not sd or not ed or sd > ed:
+                _err("转会窗", f"trwi[{ti}] 日期非法或开始晚于结束: {sd} -> {ed}")
+        if trwi:
+            _pass("转会窗校验", f"共 {len(trwi)} 个转会窗日期有效")
+
+        # Ignored dates / winter break (ifdr)
+        for ii, ig_it in enumerate(root_rec.get("ifdr", {}).get("value", [])):
+            im = _rec_map(ig_it["value"])
+            isd = _parse_rel_date(im.get("stdt"))
+            ied = _parse_rel_date(im.get("endt"))
+            if not isd or not ied or isd > ied:
+                _err("停赛期/冬歇期", f"ifdr[{ii}] 日期非法: {isd} -> {ied}")
+            else:
+                ifdr_ranges.append((isd, ied, im.get("type", {}).get("value", 1)))
+        if ifdr_ranges:
+            _pass("冬歇期/停赛期校验", f"共 {len(ifdr_ranges)} 段停赛期日期有效")
+
+        for fi, fr_it in enumerate(fxrl):
+            fm = _rec_map(fr_it["value"])
+            snrp = fm.get("snrp", {}).get("value")
+            if isinstance(snrp, list):
+                snm = _rec_map(snrp)
+                for ri, reg in enumerate(snm.get("sdtr", {}).get("value", [])):
+                    rm = _rec_map(reg["value"])
+                    rsd = _parse_rel_date(rm.get("srsd"))
+                    red = _parse_rel_date(rm.get("sred"))
+                    if not rsd or not red or rsd > red:
+                        _err("报名规则", f"fxrl[{fi}].snrp.sdtr[{ri}] 日期非法: {rsd} -> {red}")
+
+        for it in root_rec.get("retm", {}).get("value", []):
+            rm = _rec_map(it["value"])
+            cid = _extract_uid(rm.get("comp"))
+            if cid is not None:
+                retm_by_comp[cid] = (
+                    rm.get("mntm", {}).get("value", 0),
+                    rm.get("mxtm", {}).get("value", 0),
+                )
+    elif root_ftye == 5:
+        cnti = _extract_uid(root_rec.get("cnti"))
+        if cnti not in CONTINENT_NAMES:
+            _err("洲际规则", f"fles[0].cnti 大洲 UID 无效: {cnti}（应为 1..6）")
+            nat_label = f"Continent({cnti})"
+        else:
+            nat_label = CONTINENT_NAMES[cnti]
+            _pass("洲际规则", f"大洲={nat_label}")
+    elif root_ftye == 6:
+        nat_label = "国际大赛 / International"
+        _pass("国际规则", "国际大赛根规则 (ftye=6)")
+    else:
+        nat_label = f"Unknown(ftye={root_ftye})"
+        _err("根规则", f"fles[0].ftye 应为 4（国家）/ 5（洲际）/ 6（国际），实际为 {root_ftye}")
 
     # Index all competitions in fles[1:]
     baselines = _load_basic_comp_baselines()
@@ -1688,6 +2501,8 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
     active_divs = []   # (level, year, cid, cname, cm)
     inactive_divs = set()
     cups_list = []     # (year, cid, cname, cm)
+    parent_to_children = {}
+    child_to_parent = {}
 
     for idx, comp_item in enumerate(fles[1:], start=1):
         cm = _rec_map(comp_item["value"])
@@ -1707,12 +2522,22 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
             _err(f"fles[{idx}]", f"赛事 UID 无效: {cid}")
             continue
         comps_by_uid[cid] = cm
+        chdc = cm.get("chdc", {}).get("value", [])
+        if chdc:
+            kids = []
+            for ch_it in chdc:
+                kid = _extract_uid(_rec_map(ch_it["value"]).get("comp"))
+                if kid is not None:
+                    kids.append(kid)
+                    child_to_parent[kid] = cid
+            if kids:
+                parent_to_children[cid] = kids
         if ctype == 1:
             if inac:
                 inactive_divs.add(cid)
             else:
                 active_divs.append((lvl if lvl is not None else idx, yr, cid, cname, cm))
-        elif ctype in (2, 3, 4, 5):
+        elif ctype in (2, 3, 4, 5, 6, 7, 10, 11, 12, 15):
             cups_list.append((yr, cid, cname, cm))
 
     # Deduplicate level check by unique competition UID (a comp may have multiple year versions)
@@ -1724,7 +2549,9 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
     if unique_levels and unique_levels != list(range(len(unique_levels))):
         _warn("联赛层级", f"活跃联赛级别序列 {unique_levels} 不是连续的 0..{len(unique_levels)-1}")
     else:
-        _pass("联赛层级结构", f"共 {len(unique_active_by_cid)} 级活跃联赛 + {len(inactive_divs)} 级非激活承接联赛 + {len(set(c[1] for c in cups_list))} 项杯赛")
+        n_sub_active = sum(1 for cid in unique_active_by_cid if cid in child_to_parent)
+        sub_note = f"（含 {n_sub_active} 个子分区）" if n_sub_active else ""
+        _pass("赛事层级结构", f"共 {len(unique_levels)} 级活跃联赛{sub_note} + {len(inactive_divs)} 级非激活承接联赛 + {len(set(c[1] for c in cups_list))} 项杯赛/大赛")
 
     # 5-8. Deep per-division stage / team / split / schedule / promo-releg validation
     div_teams_map = {}
@@ -1789,8 +2616,10 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                         _warn(f"{cname}/阶段0", f"阶段球队数 ntms={ntms} 超出 retm 范围 [{rmn}..{rmx}]")
                 if stype == 1 and cid in baselines:
                     bmn, bmx = baselines[cid]
-                    if bmn > 0 and ntms > (bmx if bmx > 0 else bmn) and len(dbc["changes"]) == 0:
-                        _warn(f"{cname}/阶段0", f"ntms={ntms} 大于官方原库默认队数 ({bmn}..{bmx})，请确保数据库中有足够球队")
+                    if bmx > 0 and ntms > bmx and len(dbc["changes"]) == 0:
+                        _warn(f"{cname}/阶段0", f"ntms={ntms} 大于官方原库默认队数上限 ({bmn}..{bmx})，请确保数据库中有足够球队")
+                    elif bmn > 0 and ntms < bmn and len(dbc["changes"]) == 0:
+                        _warn(f"{cname}/阶段0", f"ntms={ntms} 小于官方原库默认队数下限 ({bmn}..{bmx})")
                 # Track split targets emitted by Stage 0 (tppr / btpr / qurl)
                 emitted = {}
                 for pr_tag in ("tppr", "btpr"):
@@ -1860,6 +2689,32 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                                 if req_stag in stage_end_dates and sd < stage_end_dates[req_stag]:
                                     _err(f"{cname}/阶段{s_idx}", f"阶段开始日 {sd} 早于前置阶段结束日 {stage_end_dates[req_stag]}")
 
+            # Knockout playoff stage inside a division (e.g. Promotion Playoff Stage 1 'chpl')
+            if stype == 0:
+                po_rnds = sm.get("rnds", {}).get("value", [])
+                if not po_rnds:
+                    _err(f"{cname}/阶段{s_idx}", "附加赛阶段缺少轮次定义 rnds")
+                else:
+                    div_fxds = {}
+                    for fx_it in cm.get("fxds", {}).get("value", []):
+                        fm = _rec_map(fx_it["value"])
+                        div_fxds[(fm.get("mnsn", {}).get("value"), fm.get("sbsn", {}).get("value"))] = _parse_rel_date(fx_it)
+                    for ri, r_it in enumerate(po_rnds):
+                        rm = _rec_map(r_it["value"])
+                        r_ntms = rm.get("ntms", {}).get("value", 0)
+                        r_nmmt = rm.get("nmmt", {}).get("value", 0)
+                        r_nmlg = rm.get("nmlg", {}).get("value", 1)
+                        if r_ntms != r_nmmt * 2:
+                            _err(f"{cname}/附加赛/第{ri+1}轮", f"轮次队数 ntms={r_ntms} ≠ 2×场次 nmmt={r_nmmt}")
+                        for dtag in ("date", "dat2") if r_nmlg == 2 else ("date",):
+                            drec = rm.get(dtag, {}).get("value")
+                            if isinstance(drec, list) and cm.get("fxds"):
+                                dm = _rec_map(drec)
+                                mnsn = dm.get("mnsn", {}).get("value")
+                                sbsn = dm.get("sbsn", {}).get("value")
+                                if (mnsn, sbsn) not in div_fxds and (mnsn, None) not in div_fxds:
+                                    _err(f"{cname}/附加赛/第{ri+1}轮", f"{dtag} 引用了 (mnsn={mnsn}, sbsn={sbsn})，但 fxds 中无对应比赛日")
+
             # Final ranking coverage
             for rk in sm.get("rank", {}).get("value", []):
                 rkm = _rec_map(rk["value"])
@@ -1895,15 +2750,28 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
 
         _pass(f"联赛校验: {cname} (y={yr})", f"{len(stgs)} 阶段, {stage0_ntms} 队")
 
-    # 9. Pyramid promotion/relegation conservation (on latest version of each tier)
-    ordered_unique_divs = sorted(unique_active_by_cid.values(), key=lambda x: x[0])
-    for i in range(len(ordered_unique_divs) - 1):
-        _, _, upper_c, upper_n, _ = ordered_unique_divs[i]
-        _, _, lower_c, lower_n, _ = ordered_unique_divs[i + 1]
-        rel_down = releg_flows.get((upper_c, lower_c), 0)
-        pro_up = promo_flows.get((lower_c, upper_c), 0)
+    # 9. Pyramid promotion/relegation conservation (grouped by level, supporting parent + chdc sub-divisions)
+    by_level = {}
+    for lvl, yr, cid, cname, cm in unique_active_by_cid.values():
+        by_level.setdefault(lvl, []).append((cid, cname))
+    ordered_levels = sorted(by_level.keys())
+    for i in range(len(ordered_levels) - 1):
+        up_lvl, lo_lvl = ordered_levels[i], ordered_levels[i + 1]
+        up_cids = {c for c, _ in by_level[up_lvl]}
+        lo_cids = {c for c, _ in by_level[lo_lvl]}
+        # Include any parent/child relationships at the same tier
+        up_all = set(up_cids)
+        lo_all = set(lo_cids)
+        for c in list(up_cids):
+            up_all.update(parent_to_children.get(c, []))
+        for c in list(lo_cids):
+            lo_all.update(parent_to_children.get(c, []))
+        upper_n = " / ".join(n for c, n in by_level[up_lvl] if c not in child_to_parent) or by_level[up_lvl][0][1]
+        lower_n = " / ".join(n for c, n in by_level[lo_lvl] if c not in child_to_parent) or by_level[lo_lvl][0][1]
+
+        rel_down = sum(cnt for (fc, tc), cnt in releg_flows.items() if fc in up_all and tc in lo_all)
+        pro_up = sum(cnt for (fc, tc), cnt in promo_flows.items() if fc in lo_all and tc in up_all)
         if rel_down != pro_up:
-            # Note: dynamic promo/releg via playoffs or flexible mnpl/mxpl may differ in static nrpl
             if rel_down > 0 and pro_up > 0:
                 _warn("升降级守恒", f"{upper_n} 静态降级 {rel_down} 队 vs {lower_n} 静态升级 {pro_up} 队（若含附加赛或跨赛季扩军请复核）")
             else:
@@ -1915,11 +2783,11 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
         if to_c not in comps_by_uid:
             _warn("降级目标", f"{_lookup_entity_name('comp', from_c)} 降级 {cnt} 队至 {_lookup_entity_name('comp', to_c)}（未在 fles 中显式声明，将依赖原库非激活联赛）")
 
-    # 10. Cup bracket, team pool & fxds alignment
+    # 10. Cup / Continental / International bracket, group stage, team pool & fxds alignment
     for yr, cid, cname, cm in cups_list:
         stgs = cm.get("stgs", {}).get("value", [])
         if not stgs:
-            _err(cname, "杯赛没有任何阶段 (stgs 为空)")
+            _err(cname, "杯赛/大赛没有任何阶段 (stgs 为空)")
             continue
 
         # Collect fxds lookup
@@ -1940,14 +2808,43 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                 prev_fxd_dt = fdt
 
         cup_ok_stages = 0
+        cup_stage_refs = set()
         for s_idx, stg_item in enumerate(stgs):
             sm = _rec_map(stg_item["value"])
             stype = sm.get("type", {}).get("value")
+            sid = sm.get("id  ", {}).get("value")
             tems = sm.get("tems", {}).get("value", [])
+            strq = sm.get("strq", {}).get("value", [])
             if not tems:
-                _err(f"{cname}/阶段{s_idx}", "杯赛阶段缺少球队抓取规则 tems（找到 0 队）")
+                _err(f"{cname}/阶段{s_idx}", "杯赛/大赛阶段缺少球队抓取规则 tems（找到 0 队）")
+            for rq in strq:
+                req_stag = _rec_map(rq["value"]).get("stag", {}).get("value")
+                if req_stag is not None and req_stag not in cup_stage_refs:
+                    _err(f"{cname}/阶段{s_idx}", f"前置条件 strq 引用了不存在的阶段 ID: {req_stag}")
+            cup_stage_refs.add(s_idx)
+            if sid is not None:
+                cup_stage_refs.add(sid)
+
+            if stype in (2, 3):
+                # Group stage validation
+                ngps = sm.get("ngps", {}).get("value") or 0
+                g_ntms = sm.get("ntms", {}).get("value") or sm.get("mxtm", {}).get("value") or 0
+                if ngps < 1:
+                    _err(f"{cname}/阶段{s_idx}", f"小组赛阶段缺少有效分组数 ngps={ngps}")
+                if g_ntms > 0 and ngps > 0 and g_ntms < ngps * 2:
+                    _err(f"{cname}/阶段{s_idx}", f"小组赛队数 ntms={g_ntms} 少于 {ngps} 组最低要求 ({ngps*2})")
+                g_sche = sm.get("sche", {}).get("value", [])
+                if g_sche:
+                    sc0 = _rec_map(g_sche[0]["value"])
+                    gsd = _parse_rel_date(sc0.get("stdt"))
+                    ged = _parse_rel_date(sc0.get("endt"))
+                    if gsd and ged and gsd >= ged:
+                        _err(f"{cname}/阶段{s_idx}", f"小组赛日期非法: {gsd} -> {ged}")
+                cup_ok_stages += 1
+                continue
+
             if stype != 0:
-                # Group or League phase inside a multi-stage cup (e.g. Durand Cup / Greek Cup)
+                # League phase inside a multi-stage cup (e.g. Greek Cup)
                 cup_ok_stages += 1
                 continue
 
@@ -1994,17 +2891,17 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                         if cm.get("fxds") and (mnsn, sbsn) not in fxds_dates and (mnsn, None) not in fxds_dates:
                             _err(f"{cname}/阶段{s_idx}/第{ri+1}轮", f"{dtag} 引用了 (mnsn={mnsn}, sbsn={sbsn})，但 fxds 中无对应比赛日")
 
-            if is_single_stage_cup:
+            if is_single_stage_cup or s_idx == len(stgs) - 1:
                 if total_entering > 0 and total_entering != total_matches + 1:
                     _err(cname, f"淘汰赛守恒失败：总参赛队数 {total_entering} ≠ 总场次 {total_matches} + 1")
-                if pool > 0 and total_entering > pool:
-                    _err(cname, f"杯赛需要 {total_entering} 队，但来源联赛仅提供 {pool} 队")
+                if is_single_stage_cup and pool > 0 and total_entering > pool:
+                    _err(cname, f"杯赛需要 {total_entering} 队，但来源仅提供 {pool} 队")
                 last_ntms = _rec_map(rnds[-1]["value"]).get("ntms", {}).get("value", 0)
                 if last_ntms != 2:
                     _err(cname, f"决赛轮队数应为 2，实际为 {last_ntms}")
             cup_ok_stages += 1
 
-        _pass(f"杯赛校验: {cname}", f"{cup_ok_stages} 阶段, {len(fxds_dates)} 个比赛日")
+        _pass(f"杯赛/大赛校验: {cname}", f"{cup_ok_stages} 阶段, {len(fxds_dates)} 个比赛日")
 
     ok = len(errors) == 0
     return {
@@ -2033,6 +2930,29 @@ def _print_test_report(res: dict):
 
 
 def build_rules_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict:
+    scope = spec.get("scope", "nation")
+    if scope in ("continent", "international") or ("tournaments" in spec and "nation" not in spec):
+        if scope not in ("continent", "international"):
+            scope = "continent" if spec.get("continent") is not None else "international"
+        tb = TournamentRuleBuilder(
+            title=spec["title"],
+            scope=scope,
+            continent=spec.get("continent"),
+            author=spec.get("author", "FM27AI"),
+            description=spec.get("description", spec["title"]),
+            season_start=spec.get("season_start", "2026-09-01"),
+            season_end=spec.get("season_end", "2027-05-30"),
+            edit_date=spec.get("edit_date"),
+            verified_versions=spec.get("verified_versions", ["27.0.0"]),
+        )
+        if "discipline" in spec:
+            tb.discipline.update(spec["discipline"])
+        for t in spec.get("tournaments", []):
+            tb.add_tournament(**t)
+        dbc_codec.apply_spec_to_builder(tb.db_patch, spec)
+        magic, comp_mode = fmf_pack._parse_mode(mode)
+        return tb.write_fmf(out_path, magic=magic, comp_mode=comp_mode)
+
     rb = LeagueRuleBuilder(
         title=spec["title"],
         nation=spec["nation"],
@@ -2063,7 +2983,7 @@ def build_rules_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict
     for scup in spec.get("super_cups", []):
         rb.add_super_cup(**scup)
 
-    # Bundle any DB changes (edits, transfers, create_players, create_staff, create_clubs, create_stadiums, remove_records)
+    # Bundle any DB changes (edits, transfers, loans, future_transfers, kits, affiliations, rivals, relations, history, languages, creates, removes)
     dbc_codec.apply_spec_to_builder(rb.db_patch, spec)
     magic, comp_mode = fmf_pack._parse_mode(mode)
     return rb.write_fmf(out_path, magic=magic, comp_mode=comp_mode)

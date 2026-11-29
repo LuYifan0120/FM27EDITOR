@@ -116,8 +116,246 @@ class TestDBCCodec(unittest.TestCase):
             b2 = dbc_codec.extract_fmf_docs(out_fmf2)
             self.assertEqual(len(b2["dbc"]["changes"]), len(bundle["dbc"]["changes"]))
 
+    def test_loans_future_transfers_kits_affiliations_rivals_relations_history_languages(self):
+        spec = {
+            "title": "Unit Test Extended DB Features",
+            "author": "FM27Tester",
+            "loans": [
+                {
+                    "uid": 2000100001,
+                    "club_id": 680,
+                    "start_date": "2026-07-01",
+                    "end_date": "2027-06-30",
+                    "wage_pct": 60,
+                    "monthly_fee": 150000,
+                    "fee_to_buy": 25000000,
+                    "can_recall": True,
+                    "squad_number": 21,
+                },
+                {
+                    "uid": 2000100002,
+                    "club_id": None,  # Cancel existing loan
+                },
+            ],
+            "future_transfers": [
+                {
+                    "uid": 2000100003,
+                    "club_id": 1736,
+                    "transfer_date": "2027-01-01",
+                    "fee": 12000000,
+                    "wage": 85000,
+                    "contract_expiry": "2031-06-30",
+                    "next_sale_pct": 15,
+                }
+            ],
+            "club_kits": [
+                {
+                    "club_id": 1736,
+                    "kit_slot": "home",
+                    "part": "shirt",
+                    "kit_style": 12,
+                    "fg_color": "#CC0000",
+                    "bg_color": "#FFFFFF",
+                    "outline_color": "#FFD700",
+                    "number_color": "#FFFFFF",
+                },
+                {
+                    "club_id": 1736,
+                    "kit_slot": "gk_home",
+                    "part": "shirt",
+                    "kit_style": 4,
+                    "fg_color": "#00AA44",
+                    "bg_color": "#002211",
+                },
+            ],
+            "club_affiliations": [
+                {
+                    "club_id": 1736,
+                    "affiliated_club_id": 1737,
+                    "is_main_club": True,
+                    "type": 2,
+                    "yearly_fee": 250000,
+                    "players_on_loan": True,
+                    "first_option": True,
+                    "play_friendlies": True,
+                    "start_date": "2026-07-01",
+                }
+            ],
+            "club_rivals": [
+                {
+                    "club_id": 1736,
+                    "rival_club_id": 1738,
+                    "level": 95,
+                    "no_transfers": True,
+                }
+            ],
+            "person_relations": [
+                {"uid": 2000100001, "kind": "favourite_club", "target_id": 1736, "level": 90},
+                {"uid": 2000100001, "kind": "disliked_club", "target_id": 1738, "level": 80},
+                {"uid": 2000100001, "kind": "favourite_person", "target_id": 2000100003, "level": 85, "permanent": True},
+                {"uid": 2000100001, "kind": "disliked_person", "target_id": 2000100002, "level": 60},
+            ],
+            "playing_history": [
+                {
+                    "uid": 2000100001,
+                    "year": 2025,
+                    "club_id": 1736,
+                    "comp_id": 130930,
+                    "apps": 28,
+                    "goals": 14,
+                    "on_loan": False,
+                    "transfer_fee": 0,
+                },
+                {
+                    "uid": 2000100001,
+                    "year": 2024,
+                    "club_id": 1737,
+                    "comp_id": 130931,
+                    "apps": 22,
+                    "goals": 9,
+                    "on_loan": True,
+                },
+            ],
+            "person_languages": [
+                {"uid": 2000100001, "lang_id": 1000002, "proficiency": 20},
+                {"uid": 2000100001, "lang_id": 8, "proficiency": 15},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out_fmf = os.path.join(td, "extended_db.fmf")
+            res = dbc_codec.build_from_spec(spec, out_fmf)
+            self.assertGreaterEqual(res["changes"], 30)
+            bundle = dbc_codec.extract_fmf_docs(out_fmf)
+            # Check specific FourCCs were emitted
+            prtys = {
+                {f["tag"]: f["value"] for f in ch}.get("prty")
+                for ch in bundle["dbc"]["changes"]
+            }
+            for expected_prty in (
+                0x50696F6E,  # Pion
+                0x504C636C,  # PLcl
+                0x5046636C,  # PFcl
+                0x546B6F31,  # Tko1
+                0x546B6731,  # Tkg1
+                0x4361666C,  # Cafl
+                0x43727663,  # Crvc
+                0x50667663,  # Pfvc
+                0x50647363,  # Pdsc
+                0x50667670,  # Pfvp
+                0x50647370,  # Pdsp
+                0x506C6873,  # Plhs
+                0x50456C67,  # PElg
+            ):
+                self.assertIn(expected_prty, prtys, f"Missing expected prty 0x{expected_prty:08x}")
+            # Lossless roundtrip
+            raw1 = dbc_codec.encode_dbc_raw(bundle["dbc"])
+            raw2 = dbc_codec.encode_dbc_raw(dbc_codec.parse_dbc_raw(raw1))
+            self.assertEqual(raw1, raw2)
+
 
 class TestLeagueRulesAndValidator(unittest.TestCase):
+    def test_promotion_playoff_and_sub_divisions_rules(self):
+        # 3-tier pyramid:
+        #   Tier 0 (CSL 130930): 16 teams, relegates 3
+        #   Tier 1 (CL1 130931): 16 teams, auto-promotes 2 + 4-team playoff (+1 = 3!), relegates 2
+        #   Tier 2 (CL2 130932): parent chdc with playable North (1002872, 10t, promo 1) + South (1002873, 10t, promo 1)
+        spec = {
+            "title": "Unit Test Playoff and SubDivisions",
+            "nation": 110,
+            "season_start": "2026-08-08",
+            "season_end": "2027-05-29",
+            "season_update_day": "06-20",
+            "transfer_windows": [
+                {"start": "07-01", "end": "08-31", "deadline_day": True},
+                {"start": "01-01", "end": "01-31"},
+            ],
+            "fixture_rules": [{"max_foreign_starting11": 5, "max_squad_size": 30}],
+            "divisions": [
+                {
+                    "comp": 130930, "level": 0, "teams": 16, "rounds": 2,
+                    "relegation_places": 3,
+                },
+                {
+                    "comp": 130931, "level": 1, "teams": 16, "rounds": 2,
+                    "promotion_places": 2,
+                    "promotion_playoff_teams": 4,
+                    "playoff_two_legged_semis": True,
+                    "relegation_places": 2,
+                },
+                {
+                    "comp": 130932, "level": 2, "teams": 20, "rounds": 2,
+                    "promotion_places": 2,
+                    "sub_divisions": [
+                        {"comp": 1002872, "teams": 10, "rounds": 2, "promotion_places": 1},
+                        {"comp": 1002873, "teams": 10, "rounds": 2, "promotion_places": 1},
+                    ],
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out_fmf = os.path.join(td, "playoff_subdiv.fmf")
+            fm27_rules.build_rules_from_spec(spec, out_fmf)
+            tres = fm27_rules.test_rules(out_fmf, run_simulator=False)
+            self.assertTrue(tres["ok"], f"Playoff/SubDiv rule test failed: {tres['errors']}")
+            self.assertEqual(len(tres["errors"]), 0)
+            self.assertEqual(len(tres["warnings"]), 0, f"Unexpected warnings: {tres['warnings']}")
+            # Lossless roundtrip
+            bundle = dbc_codec.extract_fmf_docs(out_fmf)
+            raw1 = dbc_codec.encode_dbc_raw(bundle["dbc"])
+            raw2 = dbc_codec.encode_dbc_raw(dbc_codec.parse_dbc_raw(raw1))
+            self.assertEqual(raw1, raw2)
+
+    def test_continental_club_and_international_tournaments(self):
+        cont_spec = {
+            "title": "Unit Test Continental Club Cup",
+            "scope": "continent",
+            "continent": "Europe",
+            "season_start": "2026-09-15",
+            "season_end": "2027-05-29",
+            "tournaments": [
+                {
+                    "comp": 1301394,  # UEFA Champions League
+                    "teams": 32,
+                    "groups": 8,
+                    "group_rounds": 2,
+                    "knockout_teams": 16,
+                    "two_legged_knockout": True,
+                }
+            ],
+        }
+        intl_spec = {
+            "title": "Unit Test International World Cup",
+            "scope": "international",
+            "season_start": "2026-06-11",
+            "season_end": "2026-07-19",
+            "tournaments": [
+                {
+                    "comp": 1301385,  # FIFA World Cup
+                    "teams": 32,
+                    "groups": 8,
+                    "group_rounds": 1,
+                    "knockout_teams": 16,
+                    "year_interval": 4,
+                    "two_legged_knockout": False,
+                }
+            ],
+            "edits": [
+                {"table": "Competition", "uid": 1301385, "field": "Crpt", "value": 200, "type": "int"},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            for name, sp in (("cont.fmf", cont_spec), ("intl.fmf", intl_spec)):
+                out_fmf = os.path.join(td, name)
+                res = fm27_rules.build_rules_from_spec(sp, out_fmf)
+                self.assertEqual(res["tournaments"], 1)
+                tres = fm27_rules.test_rules(out_fmf, run_simulator=False)
+                self.assertTrue(tres["ok"], f"{name} failed rule test: {tres['errors']}")
+                self.assertEqual(len(tres["errors"]), 0)
+                self.assertEqual(len(tres["warnings"]), 0, f"{name} unexpected warnings: {tres['warnings']}")
+                bundle = dbc_codec.extract_fmf_docs(out_fmf)
+                raw1 = dbc_codec.encode_dbc_raw(bundle["dbc"])
+                raw2 = dbc_codec.encode_dbc_raw(dbc_codec.parse_dbc_raw(raw1))
+                self.assertEqual(raw1, raw2)
     def test_example_rule_files_pass_rule_tester(self):
         for fn in ("ai_league_rules.fmf", "csl_cross_year.fmf"):
             fp = os.path.join(EXAMPLES_DIR, fn)

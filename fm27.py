@@ -130,8 +130,9 @@ def cmd_schema(args):
 
 
 def cmd_build(args):
-    spec = json.load(open(args.spec_json, encoding="utf-8"))
-    is_rules = any(k in spec for k in ("divisions", "cups", "super_cups", "nation"))
+    with open(args.spec_json, encoding="utf-8") as f:
+        spec = json.load(f)
+    is_rules = any(k in spec for k in ("divisions", "cups", "super_cups", "nation", "scope", "continent", "tournaments"))
     if is_rules:
         res = fm27_rules.build_rules_from_spec(spec, args.out_fmf, mode=args.mode)
         print(

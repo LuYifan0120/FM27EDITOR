@@ -48,7 +48,8 @@ def detect_steam_libraries() -> list:
         vdf = os.path.join(c, "steamapps", "libraryfolders.vdf")
         if os.path.isfile(vdf):
             try:
-                txt = open(vdf, encoding="utf-8", errors="ignore").read()
+                with open(vdf, encoding="utf-8", errors="ignore") as vf:
+                    txt = vf.read()
                 for m in re.finditer(r'"path"\s+"([^"]+)"', txt):
                     _add(m.group(1).replace("\\\\", "\\"))
             except OSError:
