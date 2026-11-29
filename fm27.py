@@ -153,6 +153,15 @@ def cmd_schema(args):
             v for v in rsc["fields"].values()
             if q in v["code"].lower() or q in v["name"].lower() or q in v["source"].lower()
         ]
+        for enum_id, values in rsc.get("enums", {}).items():
+            for ev_code, ev_name in values.items():
+                if q in ev_code.lower() or q in ev_name.lower() or q in enum_id.lower():
+                    rhits.append({
+                        "code": ev_code,
+                        "name": ev_name,
+                        "type": "enum",
+                        "source": f"enums.xml#{enum_id}",
+                    })
         print(f"=== League Rule Fields ({len(rhits)} hits) ===")
         for h in rhits[:args.limit]:
             print(f"  {h['code']:8s} | {h['type']:12s} | {h['source']:36s} | {h['name']}")
