@@ -5,6 +5,7 @@ nation rule group (`rlgr` + `fles`).  This module clones a verified template and
 changes only the package metadata, preserving the template's binary rule data.
 """
 import argparse
+import copy
 import os
 import struct
 import sys
@@ -34,10 +35,62 @@ def _patch_aom_title(raw: bytes, title: str) -> bytes | None:
     return raw[:o - 4] + struct.pack("<I", len(new)) + new + raw[o + t_len:]
 
 
+def _fmap(fields):
+    return {f["tag"]: f for f in fields}
+
+
+def _uid(value):
+    if isinstance(value, dict):
+        value = value.get("value")
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, dict) and item.get("tag") == "comp":
+                val = item.get("value")
+                return val[0] if isinstance(val, list) else val
+        return value[0] if value and isinstance(value[0], int) else None
+    return value
+
+
+def _find_ucl_record(meta, comp_uid):
+    for item in meta["fles"]["value"]:
+        d = _fmap(item["value"])
+        if d.get("ftye", {}).get("value") == 1 and _uid(d.get("comp", {}).get("value")) == comp_uid:
+            return item
+    raise ValueError(f"template has no UCL comp record for uid {comp_uid}")
+
+
+def _rehost(bundle, host_path, comp_uid=1301394):
+    """Replace the template's host nation/leagues with another valid package."""
+    host = dbc_codec.extract_fmf_docs(host_path)
+    tm = _fmap(bundle["dbc"]["meta"])
+    hm = _fmap(host["dbc"]["meta"])
+    ts = _fmap(bundle["dbc"]["summary"])
+    hs = _fmap(host["dbc"]["summary"])
+    ucl = copy.deepcopy(_find_ucl_record(tm, comp_uid))
+    host_rlgr = copy.deepcopy(hm["rlgr"])
+    nation = next(x["value"] for x in host_rlgr["value"] if x["tag"] == "nati")
+    tm["rlgr"]["value"] = host_rlgr["value"]
+    tm["fles"]["value"] = copy.deepcopy(hm["fles"]["value"]) + [ucl]
+    if "rlgr" in ts and "rlgr" in hs:
+        ts["rlgr"]["value"] = copy.deepcopy(hs["rlgr"]["value"])
+    for change in bundle["dbc"]["changes"]:
+        fields = change.get("value", change) if isinstance(change, dict) else change
+        for field in fields:
+            if field.get("tag") != "nwvl":
+                continue
+            for part in field["value"]:
+                if part.get("tag") == "Nnat":
+                    part["value"] = [nation, nation]
+                elif part.get("tag") == "DBID":
+                    part["value"] = nation
+    return nation
+
+
 def build_from_template(template_path: str, out_path: str,
                         title: str, author: str = "FM27AI",
-                        description: str = None, mode: str = "afe0") -> dict:
-    """Clone a working UCL template and replace its package metadata."""
+                        description: str = None, mode: str = "afe0",
+                        host_package: str = None) -> dict:
+    """Clone a working UCL template and optionally rebind it to a host package."""
     bundle = dbc_codec.extract_fmf_docs(template_path)
     desc = description or title
     for f in bundle["dbc"]["summary"] + bundle["dbc"]["meta"]:
@@ -47,6 +100,11 @@ def build_from_template(template_path: str, out_path: str,
         elif f["tag"] == "auth":
             f["type"] = dbc_codec.TYPE_STRING
             f["value"] = author
+    host_nation = None
+    if host_package:
+        if not os.path.isfile(host_package):
+            raise FileNotFoundError(host_package)
+        host_nation = _rehost(bundle, host_package)
     bundle["title"] = title
     aom = bundle.get("aom") or {}
     raw = bytes.fromhex(aom["raw_hex"]) if aom.get("raw_hex") else None
@@ -57,7 +115,7 @@ def build_from_template(template_path: str, out_path: str,
         aom["author"] = author
     res = dbc_codec.pack_from_lossless_json(bundle, out_path, mode=mode)
     res.update({"title": title, "author": author, "description": desc,
-                "template": template_path})
+                "template": template_path, "host_nation": host_nation})
     return res
 
 
@@ -68,6 +126,8 @@ def main(argv=None):
     ap.add_argument("--title", required=True)
     ap.add_argument("--author", default="FM27AI")
     ap.add_argument("--description", default=None)
+    ap.add_argument("--host-package", default=None,
+                    help="package containing the host nation rlgr/fles (e.g. cn_pyramid.fmf)")
     ap.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
     args = ap.parse_args(argv)
     if not os.path.isfile(args.template):
@@ -75,7 +135,7 @@ def main(argv=None):
         return 1
     res = build_from_template(args.template, args.out, args.title,
                               author=args.author, description=args.description,
-                              mode=args.mode)
+                              mode=args.mode, host_package=args.host_package)
     print(f"Built {res['out_path']} ({res['fmf_size']}B, dbc={res['dbc_size']}B, aom={res['aom_size']}B)")
     return 0
 
