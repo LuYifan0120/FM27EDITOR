@@ -241,6 +241,14 @@ def _comp_ref(uid: int) -> list:
     ]
 
 
+def _nation_ref(uid: int) -> list:
+    return [
+        _fld("id  ", dbc_codec.TYPE_U32, 0x6E617469),  # 'nati'
+        _fld("Nnat", dbc_codec.TYPE_UID_PAIR, [uid, uid]),
+        _fld("DBID", dbc_codec.TYPE_U64, uid),
+    ]
+
+
 def _stgn_ref(stgn_id: int) -> list:
     db_t, db_v = dbc_codec.compact_int_typed(stgn_id)
     return [
@@ -1939,7 +1947,8 @@ class TournamentRuleBuilder:
                        source_comps: list = None,
                        team_source_id: int = None,
                        continent=None,
-                       round_dates: list = None):
+                       round_dates: list = None,
+                       host_nations: list = None):
         comp_uid = fm27_db_index.resolve_uid("comp", comp)
         default_ctype = 12 if self.scope == "continent" else 6
         default_ygap = 1 if self.scope == "continent" else 4
@@ -1967,6 +1976,7 @@ class TournamentRuleBuilder:
             "team_source_id": team_source_id,
             "continent_uid": cont_uid,
             "round_dates": round_dates or [],
+            "host_nations": [fm27_db_index.resolve_uid("nation", n) for n in (host_nations or [])],
         })
 
     def _build_tems(self, t: dict) -> list:
@@ -1977,7 +1987,8 @@ class TournamentRuleBuilder:
                 rec = [
                     _cint("id  ", t["team_source_id"] if t["team_source_id"] is not None else 4),
                     _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(suid)),
-                    _cint("mxtm", per_comp),
+                    _cint("ntms", per_comp),
+                    _cint("topp", 1),
                     _cint("seed", idx),
                 ]
                 out.append(_litem(dbc_codec.TYPE_RECORD, rec))
@@ -1999,7 +2010,8 @@ class TournamentRuleBuilder:
             rec.append(_cint("cnti", t["continent_uid"]))
         return [_litem(dbc_codec.TYPE_RECORD, rec)]
 
-    def _build_advanced_fles(self) -> list:
+    def _build_rule_lists(self):
+        """Shared `cmps` / `fxrl` / `dsrl` lists for fles and cnrl/inrl rule groups."""
         cmps = [
             _litem(dbc_codec.TYPE_RECORD, [_fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(t["comp_uid"]))])
             for t in self.tournaments
@@ -2038,6 +2050,10 @@ class TournamentRuleBuilder:
                 ]),
             ])
         ]
+        return cmps, fxrl, dsrl
+
+    def _build_advanced_fles(self) -> list:
+        cmps, fxrl, dsrl = self._build_rule_lists()
 
         root_fields = [
             _fld("ftye", dbc_codec.TYPE_U8, 5 if self.scope == "continent" else 6),
@@ -2210,9 +2226,12 @@ class TournamentRuleBuilder:
                 _cint("ygap", t["year_interval"]),
                 _cint("type", t["comp_type"]),
                 _fld("inac", dbc_codec.TYPE_BOOL, False),
-                _cint("bsyr", t["base_year"]),
+                _cint("bsyr", 2000),
                 _fld("dtrn", dbc_codec.TYPE_RECORD, dtrn),
                 _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(t["comp_uid"])),
+                _fld("Cdpc", dbc_codec.TYPE_LIST, []),
+                _fld("styr", dbc_codec.TYPE_U64, t["base_year"]),
+                *self._build_host_fields(t),
                 _fld("stgs", dbc_codec.TYPE_LIST, stages),
                 _fld("fxds", dbc_codec.TYPE_LIST, fxds),
                 _cint("fxri", t_idx),
@@ -2221,16 +2240,81 @@ class TournamentRuleBuilder:
             ]))
         return fles
 
+    
+    def _build_ctrl_record(self) -> list:
+        """Continent rule group (`ctrl`), matching working editor-data packages."""
+        uid = int(self.continent_uid)
+        return [
+            _fld("cnti", dbc_codec.TYPE_RECORD, [_fld("cont", dbc_codec.TYPE_U8, uid)]),
+            _fld("natl", dbc_codec.TYPE_LIST, []),
+            _fld("tems", dbc_codec.TYPE_LIST, []),
+            _fld("cpcs", dbc_codec.TYPE_LIST, []),
+            _fld("ocps", dbc_codec.TYPE_LIST, []),
+            _fld("updy", dbc_codec.TYPE_RECORD, _day_month_rec(20, 6)),
+            _fld("PLgn", dbc_codec.TYPE_U8, 0),
+            _fld("DRiH", dbc_codec.TYPE_BOOL, False),
+            _fld("USfy", dbc_codec.TYPE_BOOL, False),
+            _fld("SaEC", dbc_codec.TYPE_BOOL, False),
+            _fld("COwl", dbc_codec.TYPE_LIST, []),
+            _fld("InyL", dbc_codec.TYPE_LIST, []),
+            _fld("gpnl", dbc_codec.TYPE_LIST, []),
+        ]
+
+    def _build_host_fields(self, t: dict) -> list:
+        hosts = t.get("host_nations") or []
+        if not hosts:
+            return []
+        rec = [_fld("nati", dbc_codec.TYPE_RECORD, _nation_ref(hosts[0]))]
+        for idx, uid in enumerate(hosts[1:3], start=2):
+            rec.append(_fld(f"nat{idx}", dbc_codec.TYPE_RECORD, _nation_ref(uid)))
+        rec.extend([
+            _fld("year", dbc_codec.TYPE_U64, t["base_year"]),
+            _fld("Chsl", dbc_codec.TYPE_LIST, []),
+            _fld("natl", dbc_codec.TYPE_LIST, [
+                _litem(dbc_codec.TYPE_RECORD, [_fld("Nnat", dbc_codec.TYPE_UID_PAIR, [u, u])])
+                for u in hosts
+            ]),
+        ])
+        return [_fld("hstn", dbc_codec.TYPE_LIST, [_litem(dbc_codec.TYPE_RECORD, rec)])]
+
+    def _build_inrl_record(self) -> list:
+        """International rule group (`ftye=17`), matching official comps.dbc inrl records."""
+        _, fxrl, dsrl = self._build_rule_lists()
+        return [
+            _fld("ftye", dbc_codec.TYPE_U8, 17),
+            _fld("PLgn", dbc_codec.TYPE_U8, 0),
+            _fld("Bran", dbc_codec.TYPE_U8, 1),
+            _cint("vers", 1),
+            _fld("fxrl", dbc_codec.TYPE_LIST, fxrl),
+            _fld("dsrl", dbc_codec.TYPE_LIST, dsrl),
+            _cint("XSvC", 6),
+            _fld("EdBr", dbc_codec.TYPE_STRING, dbc_codec.DEFAULT_ED_BRANCH),
+            _date_fld("EdDt", self.edit_date),
+        ]
+
     def build_dbc_doc(self) -> dict:
         verf_list = [_litem(dbc_codec.TYPE_STRING, v) for v in self.verified_versions]
         summary = [
             _fld("dchc", dbc_codec.TYPE_U64, len(self.db_patch.changes)),
+        ]
+        if self.scope == "continent":
+            summary.append(_fld("ctrl", dbc_codec.TYPE_RECORD, [
+                _fld("cnti", dbc_codec.TYPE_RECORD,
+                     [_fld("cont", dbc_codec.TYPE_U8, self.continent_uid)]),
+            ]))
+            summary.append(_fld("PLgn", dbc_codec.TYPE_U8, 0))
+        else:
+            summary.append(_fld("inrl", dbc_codec.TYPE_RECORD, [
+                _fld("PLgn", dbc_codec.TYPE_U8, 0),
+                _fld("Bran", dbc_codec.TYPE_U8, 1),
+            ]))
+        summary.extend([
             _fld("desc", dbc_codec.TYPE_STRING, self.description),
             _fld("auth", dbc_codec.TYPE_STRING, self.author),
             _fld("vers", dbc_codec.TYPE_U16, dbc_codec.DEFAULT_VERS),
             _fld("beta", dbc_codec.TYPE_BOOL, False),
             _fld("verf", dbc_codec.TYPE_LIST, verf_list),
-        ]
+        ])
         meta = [
             _fld("XSvC", dbc_codec.TYPE_U8, 1),
             _fld("EdBr", dbc_codec.TYPE_STRING, dbc_codec.DEFAULT_ED_BRANCH),
@@ -2247,6 +2331,12 @@ class TournamentRuleBuilder:
             _fld("RGvs", dbc_codec.TYPE_U16, dbc_codec.DEFAULT_RGVS),
             _fld("beta", dbc_codec.TYPE_BOOL, False),
         ]
+        rule_group = (
+            _fld("ctrl", dbc_codec.TYPE_RECORD, self._build_ctrl_record())
+            if self.scope == "continent"
+            else _fld("inrl", dbc_codec.TYPE_RECORD, self._build_inrl_record())
+        )
+        meta.insert(next(i for i, m in enumerate(meta) if m["tag"] == "EDfb") + 1, rule_group)
         return {
             "header_hex": dbc_codec.DBC_MAGIC.hex(),
             "summary": summary,
@@ -2462,6 +2552,29 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
     # 4. Root file (fles[0]): ftye=4 (Nation), ftye=5 (Continent), or ftye=6 (International)
     root_rec = _rec_map(fles[0]["value"])
     root_ftye = root_rec.get("ftye", {}).get("value")
+
+    # Editor 27 enables "测试规则" only when the matching rule-group record exists.
+    if root_ftye == 5:
+        ctrl = _rec_map(meta.get("ctrl", {}).get("value", []))
+        if not ctrl:
+            _err("洲际规则组", "缺少 meta.ctrl")
+        else:
+            cnti_rec = _rec_map(ctrl.get("cnti", {}).get("value", []))
+            cnti = cnti_rec.get("cont", {}).get("value")
+            root_cnti = root_rec.get("cnti", {}).get("value")
+            if root_cnti is not None and cnti != root_cnti:
+                _err("洲际规则组", f"ctrl.cnti.cont={cnti} 与 fles root cnti={root_cnti} 不一致")
+            else:
+                _pass("洲际规则组", f"ctrl cnti.cont={cnti}")
+    elif root_ftye == 6:
+        inrl = _rec_map(meta.get("inrl", {}).get("value", []))
+        if not inrl:
+            _err("国际规则组", "缺少 meta.inrl（ftye=17）")
+        elif inrl.get("ftye", {}).get("value") != 17:
+            _err("国际规则组", f"inrl.ftye 应为 17，实际 {inrl.get('ftye', {}).get('value')}")
+        else:
+            _pass("国际规则组", "inrl ftye=17")
+
     ifdr_ranges = []
     retm_by_comp = {}
     fxrl = root_rec.get("fxrl", {}).get("value", [])

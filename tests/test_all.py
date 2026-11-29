@@ -58,13 +58,44 @@ class TestFMFContainer(unittest.TestCase):
 class TestDBCCodec(unittest.TestCase):
     def test_compact_signed_int_boundaries(self):
         # Editor 27 real-machine verified rule: 0x11 is SIGNED int8 (-128..127), 0x12 is SIGNED int16
-        self.assertEqual(dbc_codec.compact_int_typed(-95), (dbc_codec.TYPE_U8, (-95) & 0xFF))
-        self.assertEqual(dbc_codec.compact_int_typed(-1), (dbc_codec.TYPE_U8, 0xFF))
+        self.assertEqual(dbc_codec.compact_int_typed(-95), (dbc_codec.TYPE_U8, -95))
+        self.assertEqual(dbc_codec.compact_int_typed(-1), (dbc_codec.TYPE_U8, -1))
         self.assertEqual(dbc_codec.compact_int_typed(127), (dbc_codec.TYPE_U8, 127))
         self.assertEqual(dbc_codec.compact_int_typed(128), (dbc_codec.TYPE_U16, 128))
         self.assertEqual(dbc_codec.compact_int_typed(195), (dbc_codec.TYPE_U16, 195))
         self.assertEqual(dbc_codec.compact_int_typed(32767), (dbc_codec.TYPE_U16, 32767))
         self.assertEqual(dbc_codec.compact_int_typed(500000000), (dbc_codec.TYPE_I32, 500000000))
+
+    def test_u8_u16_are_decoded_signed(self):
+        fields = [
+            {"tag": "i8  ", "type": dbc_codec.TYPE_U8, "flag": 1, "value": -1},
+            {"tag": "i8b ", "type": dbc_codec.TYPE_U8, "flag": 1, "value": -128},
+            {"tag": "i16 ", "type": dbc_codec.TYPE_U16, "flag": 1, "value": -32768},
+            {"tag": "i16b", "type": dbc_codec.TYPE_U16, "flag": 1, "value": 32767},
+        ]
+        doc = {"summary": fields, "meta": [], "changes": []}
+        raw = dbc_codec.encode_dbc_raw(doc)
+        parsed = dbc_codec.parse_dbc_raw(raw)
+        self.assertEqual([f["value"] for f in parsed["summary"]], [-1, -128, -32768, 32767])
+        self.assertEqual(dbc_codec.encode_dbc_raw(parsed), raw)
+
+    def test_encode_dbc_rejects_non_9_byte_header(self):
+        doc = {"header_hex": "03016362642e0400", "summary": [], "meta": [], "changes": []}
+        with self.assertRaises(ValueError):
+            dbc_codec.encode_dbc(doc)
+
+    def test_aom_parse_preserves_raw_bytes(self):
+        raw = dbc_codec.encode_aom({
+            "header_hex": dbc_codec.AOM_MAGIC.hex(),
+            "handler": dbc_codec.DEFAULT_HANDLER,
+            "title": "AOM Test",
+            "mid26_hex": "00" * 26,
+            "author": "tester",
+            "tail_hex": "",
+        })
+        parsed = dbc_codec.parse_aom(raw)
+        parsed["title"] = "Changed"
+        self.assertEqual(dbc_codec.encode_aom(parsed), raw)
 
     def test_fm_date_roundtrip_leap_and_common_years(self):
         for iso in ("1900-01-01", "2000-02-29", "2009-08-08", "2024-12-31", "2026-07-01", "2027-05-29"):
@@ -396,6 +427,7 @@ class TestLeagueRulesAndValidator(unittest.TestCase):
                     "group_rounds": 1,
                     "knockout_teams": 16,
                     "year_interval": 4,
+                    "host_nations": [390, 364, 379],
                     "two_legged_knockout": False,
                 }
             ],
@@ -413,9 +445,33 @@ class TestLeagueRulesAndValidator(unittest.TestCase):
                 self.assertEqual(len(tres["errors"]), 0)
                 self.assertEqual(len(tres["warnings"]), 0, f"{name} unexpected warnings: {tres['warnings']}")
                 bundle = dbc_codec.extract_fmf_docs(out_fmf)
+                meta = {f["tag"]: f for f in bundle["dbc"]["meta"]}
+                summary = {f["tag"]: f for f in bundle["dbc"]["summary"]}
+                tour = {f["tag"]: f["value"] for f in meta["fles"]["value"][1]["value"]}
+                self.assertEqual(tour["bsyr"], 2000)
+                self.assertEqual(tour["Cdpc"], [])
+                self.assertEqual(tour["styr"], 2026)
+                if name == "cont.fmf":
+                    self.assertIn("ctrl", summary)
+                    ctrl = {f["tag"]: f["value"] for f in meta["ctrl"]["value"]}
+                    cnti = {f["tag"]: f["value"] for f in ctrl["cnti"]}
+                    self.assertEqual(cnti["cont"], 3)  # Europe
+                    self.assertEqual(ctrl["PLgn"], 0)
+                    self.assertEqual(ctrl["cpcs"], [])
+                else:
+                    self.assertIn("inrl", summary)
+                    inrl = {f["tag"]: f["value"] for f in meta["inrl"]["value"]}
+                    self.assertEqual(inrl["ftye"], 17)
+                    self.assertEqual(inrl["Bran"], 1)
+                    self.assertNotIn("file", inrl)
+                    host = {f["tag"]: f["value"] for f in tour["hstn"][0]["value"]}
+                    self.assertEqual(host["year"], 2026)
+                    self.assertEqual(len(host["natl"]), 3)
+                    self.assertEqual(host["nati"][1]["value"], [390, 390])
                 raw1 = dbc_codec.encode_dbc_raw(bundle["dbc"])
                 raw2 = dbc_codec.encode_dbc_raw(dbc_codec.parse_dbc_raw(raw1))
                 self.assertEqual(raw1, raw2)
+
     def test_example_rule_files_pass_rule_tester(self):
         for fn in ("ai_league_rules.fmf", "csl_cross_year.fmf"):
             fp = os.path.join(EXAMPLES_DIR, fn)

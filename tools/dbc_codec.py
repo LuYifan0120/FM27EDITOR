@@ -123,9 +123,9 @@ def compact_int_typed(v: int):
       - 0x01 is SIGNED int32
     """
     if -128 <= v <= 127:
-        return TYPE_U8, v & 0xFF
+        return TYPE_U8, v
     if -32768 <= v <= 32767:
-        return TYPE_U16, v & 0xFFFF
+        return TYPE_U16, v
     return TYPE_I32, v
 
 
@@ -201,9 +201,9 @@ def _read_value(r: _Reader, t: int):
     if t == TYPE_I8:
         return r.i8()
     if t == TYPE_U8:
-        return r.u8()
+        return r.i8()
     if t == TYPE_U16:
-        return r.u16()
+        return r.i16()
     if t == TYPE_I16:
         return r.i16()
     if t == TYPE_I64:
@@ -268,9 +268,9 @@ def _write_value(out: bytearray, t: int, val):
     elif t == TYPE_I8:
         out += struct.pack("<b", val)
     elif t == TYPE_U8:
-        out.append(val)
+        out.append(val & 0xFF)
     elif t == TYPE_U16:
-        out += struct.pack("<H", val)
+        out += struct.pack("<H", val & 0xFFFF)
     elif t == TYPE_I16:
         out += struct.pack("<h", val)
     elif t == TYPE_I64:
@@ -352,6 +352,8 @@ def parse_dbc(dbc_bytes: bytes) -> dict:
 def encode_dbc(doc: dict, zstd_level: int = 3) -> bytes:
     """Encode .dbc dict into 9-byte header + zstd-compressed bytes."""
     hdr9 = bytes.fromhex(doc["header_hex"]) if "header_hex" in doc else DBC_MAGIC
+    if len(hdr9) != 9:
+        raise ValueError(f".dbc header must be 9 bytes, got {len(hdr9)}")
     raw = encode_dbc_raw(doc)
     comp = z.ZstdCompressor(level=zstd_level, write_checksum=True).compress(raw)
     return hdr9 + comp
@@ -377,11 +379,14 @@ def parse_aom(aom_bytes: bytes) -> dict:
         "mid26_hex": mid26.hex(),
         "author": author,
         "tail_hex": tail.hex(),
+        "raw_hex": aom_bytes.hex(),
     }
 
 
 def encode_aom(aom_doc: dict) -> bytes:
     """Encode details.aom dict back to exact binary bytes."""
+    if aom_doc.get("raw_hex"):
+        return bytes.fromhex(aom_doc["raw_hex"])
     hdr = bytes.fromhex(aom_doc.get("header_hex", AOM_MAGIC.hex()))
     handler = aom_doc.get("handler", DEFAULT_HANDLER).encode("utf-8")
     title = aom_doc.get("title", "").encode("utf-8")

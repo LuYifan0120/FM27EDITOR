@@ -189,7 +189,8 @@
           "source_comps": { "type": "array", "items": { "type": ["string", "integer"] } },
           "team_source_id": { "type": "integer", "description": "StTy 抓队枚举（18=最佳国家队, 34=洲际杯赛资格队, 4=最佳联赛队）" },
           "continent": { "type": ["string", "integer"] },
-          "round_dates": { "type": "array" }
+          "round_dates": { "type": "array" },
+          "host_nations": { "type": "array", "items": { "type": ["string", "integer"] }, "description": "东道主国家 UID 列表（国际大赛，如 2026 世界杯 390/364/379）" }
         }
       }
     },

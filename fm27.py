@@ -314,15 +314,19 @@ def main():
     p_ins.add_argument("--items", type=int, default=4)
 
     args = ap.parse_args()
-    {
-        "doctor": cmd_doctor,
-        "init": cmd_init,
-        "find": cmd_find,
-        "schema": cmd_schema,
-        "build": cmd_build,
-        "test": cmd_test,
-        "inspect": cmd_inspect,
-    }[args.cmd](args)
+    try:
+        {
+            "doctor": cmd_doctor,
+            "init": cmd_init,
+            "find": cmd_find,
+            "schema": cmd_schema,
+            "build": cmd_build,
+            "test": cmd_test,
+            "inspect": cmd_inspect,
+        }[args.cmd](args)
+    except (FileNotFoundError, ValueError) as e:
+        print(f"fm27: error: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
