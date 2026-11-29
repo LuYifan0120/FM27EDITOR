@@ -299,8 +299,68 @@ class TestLeagueRulesAndValidator(unittest.TestCase):
             self.assertTrue(tres["ok"], f"Playoff/SubDiv rule test failed: {tres['errors']}")
             self.assertEqual(len(tres["errors"]), 0)
             self.assertEqual(len(tres["warnings"]), 0, f"Unexpected warnings: {tres['warnings']}")
-            # Lossless roundtrip
+            # Verify official Editor 27 promotion playoff layout:
+            # Stage 0 uses tppr + prmr(nrpl=2, mnpl=3, mxpl=3); Stage 1 (cup) has no prmr and uses ftac(type=52, lfte=1/6)
             bundle = dbc_codec.extract_fmf_docs(out_fmf)
+            fles = {f["tag"]: f for f in bundle["dbc"]["meta"]}["fles"]["value"]
+            cl1 = {f["tag"]: f for f in fles[2]["value"]}
+            s0 = {f["tag"]: f for f in cl1["stgs"]["value"][0]["value"]}
+            s1 = {f["tag"]: f for f in cl1["stgs"]["value"][1]["value"]}
+            s0_prmr = {f["tag"]: f["value"] for f in s0["prmr"]["value"]}
+            self.assertEqual((s0_prmr["nrpl"], s0_prmr["mnpl"], s0_prmr["mxpl"]), (2, 3, 3))
+            self.assertIn("tppr", s0)
+            self.assertNotIn("prmr", s1)
+            s1_ftac = [{f["tag"]: f["value"] for f in it["value"]} for it in s1["ftac"]["value"]]
+            self.assertTrue(any(fa.get("type") == 52 and fa.get("team") == 0 and fa.get("lfte") == 1 for fa in s1_ftac))
+            self.assertTrue(any(fa.get("type") == 52 and fa.get("team") == 1 and fa.get("lfte") == 6 for fa in s1_ftac))
+
+            # Parent/child sub-division layout required by Editor 27:
+            #   dvlv.nccc on parent, children absent from nation.cmps,
+            #   parent ftye=3 + chdc, child prmr.mnpc = total child promotions.
+            def _fd(rec):
+                return {f["tag"]: f["value"] for f in rec["value"]}
+
+            def _uid(v):
+                if isinstance(v, dict):
+                    v = v.get("value")
+                if isinstance(v, list):
+                    for item in v:
+                        if isinstance(item, dict) and item.get("tag") == "comp":
+                            val = item.get("value")
+                            return val[0] if isinstance(val, list) else val
+                    if v and isinstance(v[0], int):
+                        return v[0]
+                return v
+
+            root = _fd(fles[0])
+            dvlv = [_fd(it) for it in root["dvlv"]]
+            cl2_dvlv = next(d for d in dvlv if _uid(d.get("comp")) == 130932)
+            self.assertEqual(cl2_dvlv.get("nccc"), 2)
+            cmps_uids = {_uid(_fd(it).get("comp")) for it in root["cmps"]}
+            self.assertIn(130932, cmps_uids)
+            self.assertNotIn(1002872, cmps_uids)
+            self.assertNotIn(1002873, cmps_uids)
+
+            by_uid = {}
+            for f in fles[1:]:
+                d = _fd(f)
+                by_uid[_uid(d.get("comp"))] = d
+            parent = by_uid[130932]
+            self.assertEqual(parent.get("ftye"), 3)
+            self.assertEqual(
+                {_uid(_fd(x).get("comp")) for x in parent["chdc"]},
+                {1002872, 1002873},
+            )
+            for kid in (1002872, 1002873):
+                kid_s0 = _fd(by_uid[kid]["stgs"][0])
+                kid_prmr_raw = kid_s0["prmr"]
+                if isinstance(kid_prmr_raw, dict):
+                    kid_prmr_raw = kid_prmr_raw["value"]
+                kid_prmr = {f["tag"]: f["value"] for f in kid_prmr_raw}
+                self.assertEqual(kid_prmr.get("mnpc"), 2)
+                self.assertEqual((kid_prmr.get("nrpl"), kid_prmr.get("mnpl"), kid_prmr.get("mxpl")), (1, 1, 1))
+
+            # Lossless roundtrip
             raw1 = dbc_codec.encode_dbc_raw(bundle["dbc"])
             raw2 = dbc_codec.encode_dbc_raw(dbc_codec.parse_dbc_raw(raw1))
             self.assertEqual(raw1, raw2)

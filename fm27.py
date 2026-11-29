@@ -27,6 +27,13 @@ import fm27_schema
 import fmf_decrypt
 import fmf_pack
 
+# Windows 控制台常为 GBK；规则报告含箭头等字符，替换不可编码字符而不是崩溃。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 
 def cmd_doctor(_args):
     paths = fm27_db_index.detect_fm27_paths()

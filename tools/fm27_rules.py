@@ -782,10 +782,15 @@ class LeagueRuleBuilder:
         div_fxri = {}
 
         for i, div in enumerate(divs_sorted):
-            dvlv.append(_litem(dbc_codec.TYPE_RECORD, [
+            dvlv_fields = [
                 _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(div["comp_uid"])),
                 _fld("verf", dbc_codec.TYPE_LIST, verf_items),
-            ]))
+            ]
+            # nccc = number of child comps; Editor 27 needs it on the parent dvlv
+            # entry when the division is split into playable sub-divisions.
+            if div["sub_divisions"]:
+                dvlv_fields.append(_cint("nccc", len(div["sub_divisions"])))
+            dvlv.append(_litem(dbc_codec.TYPE_RECORD, dvlv_fields))
             cmps.append(_litem(dbc_codec.TYPE_RECORD, [
                 _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(div["comp_uid"])),
             ]))
@@ -795,9 +800,7 @@ class LeagueRuleBuilder:
 
             if div["sub_divisions"]:
                 for sd in div["sub_divisions"]:
-                    cmps.append(_litem(dbc_codec.TYPE_RECORD, [
-                        _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(sd["comp_uid"])),
-                    ]))
+                    # Child comps are declared via dvlv.nccc + ftye=3 chdc, not in nation.cmps.
                     retm.append(_litem(dbc_codec.TYPE_RECORD, [
                         _cint("mntm", sd["teams"]),
                         _cint("mxtm", sd["teams"]),
@@ -993,7 +996,8 @@ class LeagueRuleBuilder:
                     for sd in div["sub_divisions"]
                 ]
                 parent_rec = [
-                    _fld("ftye", dbc_codec.TYPE_U8, 1),
+                    # ftye=3 = parent_comp (official chn_second / eng north-south / Greece fle[14])
+                    _fld("ftye", dbc_codec.TYPE_U8, 3),
                     _fld("vers", dbc_codec.TYPE_U16, 999),
                     _fld("type", dbc_codec.TYPE_U8, 1),
                     _cint("levl", div["level"]),
@@ -1013,16 +1017,20 @@ class LeagueRuleBuilder:
                 fles.append(_litem(dbc_codec.TYPE_RECORD, parent_rec))
 
                 n_subs = len(div["sub_divisions"])
+                sd_promo_list = [
+                    sd["promotion_places"]
+                    if sd["promotion_places"] is not None
+                    else (div["promotion_places"] // n_subs + (1 if s_i < (div["promotion_places"] % n_subs) else 0))
+                    for s_i, sd in enumerate(div["sub_divisions"])
+                ]
+                # Total promotion slots the children declare to the parent comp.
+                total_parent_promo = sum(sd_promo_list)
                 for s_i, sd in enumerate(div["sub_divisions"]):
                     sd_start = datetime.date.fromisoformat(sd["start_date"])
                     sd_end = datetime.date.fromisoformat(sd["end_date"])
                     sds_d, sds_m, sds_y = _to_base2000(sd_start, self.start_dt)
                     sde_d, sde_m, sde_y = _to_base2000(sd_end, self.start_dt)
-                    sd_promo = (
-                        sd["promotion_places"]
-                        if sd["promotion_places"] is not None
-                        else (div["promotion_places"] // n_subs + (1 if s_i < (div["promotion_places"] % n_subs) else 0))
-                    )
+                    sd_promo = sd_promo_list[s_i]
                     sd_releg = (
                         sd["relegation_places"]
                         if sd["relegation_places"] is not None
@@ -1075,6 +1083,8 @@ class LeagueRuleBuilder:
                             _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(upper_uid)),
                             _cint("mnpl", sd_promo),
                             _cint("mxpl", sd_promo),
+                            # mnpc = min places for the parent comp (official order: after mxpl)
+                            _cint("mnpc", total_parent_promo),
                         ]))
                     if sd_lower and sd_releg > 0:
                         sd_s0.append(_fld("relr", dbc_codec.TYPE_RECORD, [
@@ -1394,19 +1404,17 @@ class LeagueRuleBuilder:
                     s0.append(_fld("przm", dbc_codec.TYPE_LIST, przm))
                 if has_promo_playoff:
                     auto_p = int(div["promotion_places"])
-                    s0.append(_fld("qurl", dbc_codec.TYPE_LIST, [
-                        _litem(dbc_codec.TYPE_RECORD, [
-                            _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(117)),
-                            _cint("topp", auto_p),
-                            _cint("btpl", auto_p + playoff_n - 1),
-                            _fld("stag", dbc_codec.TYPE_U8, 1),
-                        ])
+                    total_p = auto_p + 1
+                    s0.append(_fld("tppr", dbc_codec.TYPE_RECORD, [
+                        _cint("nrpl", playoff_n),
+                        _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(117)),
+                        _fld("stag", dbc_codec.TYPE_U8, 1),
                     ]))
                     s0.append(_fld("prmr", dbc_codec.TYPE_RECORD, [
                         _cint("nrpl", auto_p),
                         _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(upper_uid)),
-                        _cint("mnpl", auto_p),
-                        _cint("mxpl", auto_p + 1),
+                        _cint("mnpl", total_p),
+                        _cint("mxpl", total_p),
                     ]))
                 elif upper_uid and div["promotion_places"] > 0:
                     s0.append(_fld("prmr", dbc_codec.TYPE_RECORD, [
@@ -1436,6 +1444,33 @@ class LeagueRuleBuilder:
                         final_neutral=True,
                     )
                     comp_fxds.extend(po_fxds)
+                    # Cup stages (type=0) do NOT use prmr; official FM27 (EFL Championship/League One & AFpp)
+                    # promotes the playoff Final winner via ftac (type=52 set_league_fate, lfte=1 promoted)
+                    # and clears losing playoff teams' top_playoff fate (lfte=6 none) in Stage 0.
+                    po_ftac = [
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("type", dbc_codec.TYPE_U8, 52),  # set_league_fate
+                            _fld("stnm", dbc_codec.TYPE_RECORD, _stgn_ref(20)),  # Final
+                            _fld("team", dbc_codec.TYPE_U8, 0),   # Winning Team
+                            _fld("lfte", dbc_codec.TYPE_U8, 1),   # Promoted (lgft=1)
+                            _fld("srcc", dbc_codec.TYPE_BOOL, False),
+                            _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                        ])
+                    ]
+                    po_stgn_by_rem = {2: 20, 4: 18, 8: 17}
+                    rem_po = playoff_n
+                    while rem_po >= 2:
+                        r_stgn = po_stgn_by_rem.get(rem_po)
+                        if r_stgn is not None:
+                            po_ftac.append(_litem(dbc_codec.TYPE_RECORD, [
+                                _fld("type", dbc_codec.TYPE_U8, 52),  # set_league_fate
+                                _fld("stnm", dbc_codec.TYPE_RECORD, _stgn_ref(r_stgn)),
+                                _fld("team", dbc_codec.TYPE_U8, 1),   # Losing Team
+                                _fld("lfte", dbc_codec.TYPE_U8, 6),   # No Fate (lgft=6)
+                                _fld("srcc", dbc_codec.TYPE_BOOL, False),
+                                _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                            ]))
+                        rem_po //= 2
                     s1_po = [
                         _fld("id  ", dbc_codec.TYPE_U32, self.STAGE_ID_CHPL),
                         _fld("indx", dbc_codec.TYPE_U8, 1),
@@ -1461,12 +1496,8 @@ class LeagueRuleBuilder:
                             _fld("prio", dbc_codec.TYPE_U8, 4),
                         ]),
                         _fld("rnds", dbc_codec.TYPE_LIST, po_rnds),
-                        _fld("ftac", dbc_codec.TYPE_LIST, []),
+                        _fld("ftac", dbc_codec.TYPE_LIST, po_ftac),
                         _cint("ntms", playoff_n),
-                        _fld("prmr", dbc_codec.TYPE_RECORD, [
-                            _fld("nrpl", dbc_codec.TYPE_U8, 1),
-                            _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(upper_uid)),
-                        ]),
                     ]
                     stages.append(_litem(dbc_codec.TYPE_RECORD, s1_po))
 
@@ -2595,6 +2626,10 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
         stage_emitted_stgn = {}  # ref -> {stgn_id: count}
         stage0_ntms = 0
         stage0_has_both_splits = False
+        stage0_promo_comp = None
+        stage0_promo_nrpl = 0
+        stage0_promo_mnpl = None
+        playoff_ftac_promos = 0
         final_rank_slots = set()
         split_league_teams = 0
         all_dep_are_league_splits = True
@@ -2708,7 +2743,10 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
 
             # Knockout playoff stage inside a division (e.g. Promotion Playoff Stage 1 'chpl')
             if stype == 0:
+                if "prmr" in sm:
+                    _err(f"{cname}/阶段{s_idx}", "淘汰赛/附加赛阶段 (type=0) 不支持 prmr，官方 Editor 27 会忽略它；请改用 ftac(type=52, lfte=1)")
                 po_rnds = sm.get("rnds", {}).get("value", [])
+                po_nmmt_by_stgn = {}
                 if not po_rnds:
                     _err(f"{cname}/阶段{s_idx}", "附加赛阶段缺少轮次定义 rnds")
                 else:
@@ -2721,6 +2759,9 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                         r_ntms = rm.get("ntms", {}).get("value", 0)
                         r_nmmt = rm.get("nmmt", {}).get("value", 0)
                         r_nmlg = rm.get("nmlg", {}).get("value", 1)
+                        r_stgn = _extract_uid(rm.get("stnm"))
+                        if r_stgn is not None and r_nmmt > 0:
+                            po_nmmt_by_stgn[r_stgn] = r_nmmt
                         if r_ntms != r_nmmt * 2:
                             _err(f"{cname}/附加赛/第{ri+1}轮", f"轮次队数 ntms={r_ntms} ≠ 2×场次 nmmt={r_nmmt}")
                         for dtag in ("date", "dat2") if r_nmlg == 2 else ("date",):
@@ -2731,6 +2772,23 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                                 sbsn = dm.get("sbsn", {}).get("value")
                                 if (mnsn, sbsn) not in div_fxds and (mnsn, None) not in div_fxds:
                                     _err(f"{cname}/附加赛/第{ri+1}轮", f"{dtag} 引用了 (mnsn={mnsn}, sbsn={sbsn})，但 fxds 中无对应比赛日")
+                # Count playoff promotions awarded via Cup Fate Actions (type=52 set_league_fate, lfte=1 promoted)
+                if is_latest_ver:
+                    for fa_it in sm.get("ftac", {}).get("value", []):
+                        fam = _rec_map(fa_it["value"])
+                        if fam.get("type", {}).get("value") == 52 and fam.get("lfte", {}).get("value") == 1:
+                            fa_team = fam.get("team", {}).get("value", 0)
+                            if fa_team == 0:
+                                fa_stgn = _extract_uid(fam.get("stnm"))
+                                cnt = po_nmmt_by_stgn.get(fa_stgn, 1)
+                                to_c = (
+                                    _extract_uid(fam.get("Nxdv"))
+                                    or _extract_uid(fam.get("comp"))
+                                    or stage0_promo_comp
+                                )
+                                if to_c is not None and cnt > 0:
+                                    promo_flows[(cid, to_c)] = promo_flows.get((cid, to_c), 0) + cnt
+                                    playoff_ftac_promos += cnt
 
             # Final ranking coverage
             for rk in sm.get("rank", {}).get("value", []):
@@ -2739,12 +2797,16 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                     final_rank_slots.add(rkm["crk "]["value"])
 
             # Collect promotion / relegation flows from the latest version of each division
-            if is_latest_ver:
+            if is_latest_ver and stype != 0:
                 prmr = sm.get("prmr", {}).get("value")
                 if isinstance(prmr, list):
                     pm = _rec_map(prmr)
                     nrpl = pm.get("nrpl", {}).get("value", 0)
                     to_c = _extract_uid(pm.get("comp"))
+                    if s_idx == 0:
+                        stage0_promo_comp = to_c
+                        stage0_promo_nrpl = nrpl or 0
+                        stage0_promo_mnpl = pm.get("mnpl", {}).get("value")
                     if nrpl and nrpl > 0 and to_c is not None:
                         promo_flows[(cid, to_c)] = promo_flows.get((cid, to_c), 0) + nrpl
                 relr = sm.get("relr", {}).get("value")
@@ -2754,6 +2816,14 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                     to_c = _extract_uid(rm.get("comp"))
                     if nrpl and nrpl > 0 and to_c is not None:
                         releg_flows[(cid, to_c)] = releg_flows.get((cid, to_c), 0) + nrpl
+
+        if is_latest_ver and playoff_ftac_promos > 0 and stage0_promo_mnpl is not None:
+            total_expected = stage0_promo_nrpl + playoff_ftac_promos
+            if stage0_promo_mnpl < total_expected:
+                _err(
+                    cname,
+                    f"Stage 0 prmr.mnpl={stage0_promo_mnpl} 小于总升级名额 {total_expected}（自动 {stage0_promo_nrpl} + 附加赛 {playoff_ftac_promos}），官方 Editor 27 将报升降级数目不符",
+                )
 
         # Verify full-league split sum (when Stage 0 emits both tppr & btpr and dependent stages are leagues)
         if stage0_has_both_splits and all_dep_are_league_splits and split_league_teams > 0 and stage0_ntms > 0:
