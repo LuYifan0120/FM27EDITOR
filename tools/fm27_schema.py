@@ -7,8 +7,24 @@ import sys
 import xml.etree.ElementTree as ET
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCHEMA_XML_ROOT = os.path.join(REPO_ROOT, "work", "schema", "editor", "editor", "format")
 SCHEMA_JSON_PATH = os.path.join(REPO_ROOT, "work", "schema", "fm27_schema.json")
+
+
+def _resolve_xml_root() -> str:
+    """Locate the extracted editor XML root (archive layout varies by FM27 build)."""
+    candidates = [
+        os.path.join(REPO_ROOT, "work", "schema", "editor", "editor", "format"),
+        os.path.join(REPO_ROOT, "work", "schema", "editor", "format"),
+        os.path.join(REPO_ROOT, "work", "schema", "format", "format"),
+        os.path.join(REPO_ROOT, "work", "schema", "format"),
+    ]
+    for cand in candidates:
+        if os.path.isdir(os.path.join(cand, "database")):
+            return cand
+    return candidates[0]
+
+
+SCHEMA_XML_ROOT = _resolve_xml_root()
 
 
 def _clean_name(s: str) -> str:
@@ -36,7 +52,8 @@ def _parse_enum_list(list_el):
     return vals
 
 
-def build_schema(xml_root: str = SCHEMA_XML_ROOT, out_json: str = SCHEMA_JSON_PATH) -> dict:
+def build_schema(xml_root: str = None, out_json: str = SCHEMA_JSON_PATH) -> dict:
+    xml_root = xml_root or _resolve_xml_root()
     enums = {}
     tables = {}
     fields_by_code = {}

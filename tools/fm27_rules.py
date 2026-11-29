@@ -23,8 +23,24 @@ import fmf_pack
 import fm27_db_index
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RULE_XML_ROOT = os.path.join(REPO_ROOT, "work", "schema", "format", "format", "rule group")
 RULE_SCHEMA_JSON = os.path.join(REPO_ROOT, "work", "schema", "fm27_rules_schema.json")
+
+
+def _resolve_rule_xml_root() -> str:
+    """Locate the extracted rule-group XML root (archive layout varies by FM27 build)."""
+    candidates = [
+        os.path.join(REPO_ROOT, "work", "schema", "format", "format", "rule group"),
+        os.path.join(REPO_ROOT, "work", "schema", "format", "rule group"),
+        os.path.join(REPO_ROOT, "work", "schema", "editor", "editor", "format"),
+        os.path.join(REPO_ROOT, "work", "schema", "editor", "format"),
+    ]
+    for cand in candidates:
+        if os.path.isdir(cand):
+            return cand
+    return candidates[0]
+
+
+RULE_XML_ROOT = _resolve_rule_xml_root()
 
 
 def _clean(s: str) -> str:
@@ -52,7 +68,8 @@ def _parse_enum_list(lst):
     return out
 
 
-def build_rules_schema(xml_root: str = RULE_XML_ROOT, out_json: str = RULE_SCHEMA_JSON) -> dict:
+def build_rules_schema(xml_root: str = None, out_json: str = RULE_SCHEMA_JSON) -> dict:
+    xml_root = xml_root or _resolve_rule_xml_root()
     enums = {}
     fields = {}
     sections = {}
