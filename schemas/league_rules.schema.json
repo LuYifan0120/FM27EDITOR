@@ -1,0 +1,212 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/LuYifan0120/FM27EDITOR/schemas/league_rules.schema.json",
+  "title": "FM27 League, Cup, Continental & International Rules Spec",
+  "description": "FM27EDITOR 高级联赛/杯赛/洲际/国际大赛规则规格书。自动生成高级规则 fles 与配套 rlgr，支持同文件附带任意 DB 变更段落（见 db_patch.schema.json）。",
+  "type": "object",
+  "required": ["title"],
+  "properties": {
+    "title": { "type": "string", "description": "规则包标题" },
+    "author": { "type": "string", "default": "FM27AI" },
+    "description": { "type": "string" },
+    "edit_date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+    "verified_versions": { "type": "array", "items": { "type": "string" }, "default": ["27.0.0"] },
+    "scope": {
+      "type": "string",
+      "enum": ["nation", "continent", "international"],
+      "default": "nation",
+      "description": "规则作用域：nation(国家联赛/杯赛 ftye=4)、continent(洲际俱乐部赛事 ftye=5)、international(国家队大赛 ftye=6)"
+    },
+    "nation": { "type": ["string", "integer"], "description": "scope=nation 时必填：国家中英文名或 UID（如 '中国' / 110）" },
+    "continent": { "type": ["string", "integer"], "description": "scope=continent 时必填：大洲名或 UID（Africa=1, Asia=2, Europe=3, North America=4, Oceania=5, South America=6）" },
+    "season_start": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "default": "2026-08-10" },
+    "season_end": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "default": "2027-05-20" },
+    "season_update_day": { "type": "string", "pattern": "^\\d{2}-\\d{2}$", "default": "06-20", "description": "MM-DD 赛季更新日" },
+    "discipline": {
+      "type": "object",
+      "properties": {
+        "yellow_limit": { "type": "integer", "enum": [2, 3, 4, 5], "default": 5, "description": "累计黄牌停赛阈值（映射官方 DcSq 序列）" },
+        "yellow_ban": { "type": "integer", "default": 1 },
+        "red_ban": { "type": "integer", "default": 1 }
+      }
+    },
+    "transfer_windows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["start", "end"],
+        "properties": {
+          "start": { "type": "string", "pattern": "^\\d{2}-\\d{2}$" },
+          "end": { "type": "string", "pattern": "^\\d{2}-\\d{2}$" },
+          "deadline_day": { "type": "boolean", "default": false }
+        }
+      }
+    },
+    "ignored_dates": {
+      "type": "array",
+      "description": "停赛期/冬歇期（ifdr）；跨元旦请拆成 12-xx..12-31 与 01-01..02-xx 两段",
+      "items": {
+        "type": "object",
+        "required": ["start", "end"],
+        "properties": {
+          "start": { "type": "string", "pattern": "^\\d{2}-\\d{2}$" },
+          "end": { "type": "string", "pattern": "^\\d{2}-\\d{2}$" },
+          "type": { "type": "integer", "default": 1, "description": "1=国内正式比赛停赛（允许冬训热身赛），6=全部比赛停赛" }
+        }
+      }
+    },
+    "reserve_leagues": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "reserve_type": { "type": "integer", "default": 6, "description": "6=U21 预备队联赛" }
+      }
+    },
+    "game_start_dates": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" }
+    },
+    "fixture_rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "subs_used": { "type": "integer", "default": 5 },
+          "subs_bench": { "type": "integer", "default": 9 },
+          "max_foreign_starting11": { "type": "integer" },
+          "max_foreign_match": { "type": "integer" },
+          "max_foreign_squad": { "type": "integer" },
+          "min_u21_match": { "type": "integer" },
+          "min_u21_first11": { "type": "integer" },
+          "min_homegrown_squad": { "type": "integer" },
+          "max_squad_size": { "type": "integer" }
+        }
+      }
+    },
+    "divisions": {
+      "type": "array",
+      "description": "国内联赛金字塔（scope=nation）。上级降级总数必须等于下级（自动升级 + 附加赛冠军 + 各子分区升级）总数。",
+      "items": {
+        "type": "object",
+        "required": ["comp", "level", "teams"],
+        "properties": {
+          "comp": { "type": ["string", "integer"] },
+          "level": { "type": "integer", "minimum": 0, "description": "0=顶级联赛, 1=次级, 2=第三级..." },
+          "teams": { "type": "integer", "minimum": 2 },
+          "rounds": { "type": "integer", "default": 2 },
+          "promotion_places": { "type": "integer", "default": 0, "description": "自动升级名额（含附加赛时不含附加赛冠军的 1 个名额）" },
+          "relegation_places": { "type": "integer", "default": 0 },
+          "promotion_playoff_teams": { "type": "integer", "enum": [0, 2, 4, 8], "default": 0, "description": ">=2 时自动生成英冠式 Stage 1 升级附加赛（冠军升入上级）" },
+          "playoff_two_legged_semis": { "type": "boolean", "default": true },
+          "split_groups": {
+            "type": "array",
+            "description": "争冠组/保级组（长度>=2 启用，如 [{top_n:8, rounds:1, keep_points:true}, {bottom_n:8, rounds:1, keep_points:true}]）",
+            "items": { "type": "object" }
+          },
+          "sub_divisions": {
+            "type": "array",
+            "description": "多分区可玩子联赛（chdc，如中乙南北区 1002872 / 1002873）",
+            "items": {
+              "type": "object",
+              "required": ["comp"],
+              "properties": {
+                "comp": { "type": ["string", "integer"] },
+                "teams": { "type": "integer" },
+                "rounds": { "type": "integer" },
+                "promotion_places": { "type": "integer" },
+                "relegation_places": { "type": "integer" },
+                "lower_comp": { "type": ["string", "integer"] }
+              }
+            }
+          },
+          "lower_comp": { "type": ["string", "integer"], "description": "最底层活跃联赛降级承接的非激活联赛" },
+          "tiebreakers": { "type": "array", "items": { "type": "integer" }, "default": [3, 0, 1] },
+          "prize_money": { "type": "array", "items": { "type": "integer" } },
+          "fixture_rule_index": { "type": "integer", "default": 0 },
+          "start_date": { "type": "string" },
+          "end_date": { "type": "string" },
+          "subs_rule_enum": { "type": "integer", "default": 61 },
+          "match_days": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    "cups": {
+      "type": "array",
+      "description": "国内淘汰杯赛",
+      "items": {
+        "type": "object",
+        "required": ["comp"],
+        "properties": {
+          "comp": { "type": ["string", "integer"] },
+          "teams": { "type": "integer", "default": 32 },
+          "cup_type": { "type": "integer", "default": 2, "description": "2=Main Cup, 3=League Cup, 4=Cup" },
+          "two_legged_semis": { "type": "boolean", "default": false },
+          "extra_time_penalties": { "type": "boolean", "default": true },
+          "fixture_rule_index": { "type": "integer", "default": 0 },
+          "start_date": { "type": "string" },
+          "end_date": { "type": "string" },
+          "source_divisions": { "type": "array", "items": { "type": ["string", "integer"] } },
+          "round_dates": { "type": "array", "description": "每轮日期 ISO 字符串，两回合轮次传 [leg1_iso, leg2_iso]" }
+        }
+      }
+    },
+    "super_cups": {
+      "type": "array",
+      "description": "单场超级杯（自动抓联赛冠军 + 足协杯冠军 + 联赛亚军替补）",
+      "items": {
+        "type": "object",
+        "required": ["comp", "league_comp", "main_cup_comp"],
+        "properties": {
+          "comp": { "type": ["string", "integer"] },
+          "league_comp": { "type": ["string", "integer"] },
+          "main_cup_comp": { "type": ["string", "integer"] },
+          "date_mmdd": { "type": "string", "pattern": "^\\d{2}-\\d{2}$", "default": "08-01" },
+          "extra_time_penalties": { "type": "boolean", "default": true }
+        }
+      }
+    },
+    "tournaments": {
+      "type": "array",
+      "description": "洲际俱乐部杯赛（scope=continent）或国家队大赛（scope=international）",
+      "items": {
+        "type": "object",
+        "required": ["comp"],
+        "properties": {
+          "comp": { "type": ["string", "integer"] },
+          "teams": { "type": "integer", "default": 32 },
+          "groups": { "type": "integer", "default": 8, "description": "0=纯淘汰赛；>=2 为小组赛+淘汰赛" },
+          "group_rounds": { "type": "integer", "default": 2 },
+          "knockout_teams": { "type": "integer", "default": 16 },
+          "comp_type": { "type": "integer", "description": "12=club_finals, 6=international_finals, 10=main_continental_international_finals" },
+          "year_interval": { "type": "integer", "description": "ygap 届间隔（洲际俱乐部默认 1，国际大赛默认 4）" },
+          "base_year": { "type": "integer", "default": 2026 },
+          "start_date": { "type": "string" },
+          "end_date": { "type": "string" },
+          "group_end_date": { "type": "string" },
+          "two_legged_knockout": { "type": "boolean" },
+          "two_legged_semis": { "type": "boolean", "default": false },
+          "extra_time_penalties": { "type": "boolean", "default": true },
+          "source_comps": { "type": "array", "items": { "type": ["string", "integer"] } },
+          "team_source_id": { "type": "integer", "description": "StTy 抓队枚举（18=最佳国家队, 34=洲际杯赛资格队, 4=最佳联赛队）" },
+          "continent": { "type": ["string", "integer"] },
+          "round_dates": { "type": "array" }
+        }
+      }
+    },
+    "edits": { "$ref": "db_patch.schema.json#/properties/edits" },
+    "transfers": { "$ref": "db_patch.schema.json#/properties/transfers" },
+    "loans": { "$ref": "db_patch.schema.json#/properties/loans" },
+    "future_transfers": { "$ref": "db_patch.schema.json#/properties/future_transfers" },
+    "club_kits": { "$ref": "db_patch.schema.json#/properties/club_kits" },
+    "club_affiliations": { "$ref": "db_patch.schema.json#/properties/club_affiliations" },
+    "club_rivals": { "$ref": "db_patch.schema.json#/properties/club_rivals" },
+    "person_relations": { "$ref": "db_patch.schema.json#/properties/person_relations" },
+    "playing_history": { "$ref": "db_patch.schema.json#/properties/playing_history" },
+    "person_languages": { "$ref": "db_patch.schema.json#/properties/person_languages" },
+    "create_players": { "$ref": "db_patch.schema.json#/properties/create_players" },
+    "create_staff": { "$ref": "db_patch.schema.json#/properties/create_staff" },
+    "create_clubs": { "$ref": "db_patch.schema.json#/properties/create_clubs" },
+    "create_stadiums": { "$ref": "db_patch.schema.json#/properties/create_stadiums" },
+    "remove_records": { "$ref": "db_patch.schema.json#/properties/remove_records" }
+  }
+}

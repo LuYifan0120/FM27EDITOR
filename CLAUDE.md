@@ -1,0 +1,45 @@
+# CLAUDE.md — FM27EDITOR AI 开发者协作指南
+
+本文件面向接手、使用或二次开发本仓库的任意 AI Agent（Claude Code / Cursor / Codex / Antigravity / OpenCode 等），提供纯净的模块架构、核心不变量与改后必跑的自检命令。
+
+## 1. 仓库定位与架构地图
+
+FM27EDITOR 是面向 **Football Manager 27 (FM27)** 的纯 Python 离线 `.fmf` 数据库补丁与高级联赛规则工具链（Headless，无 GUI，支持 CLI、Skill 与 MCP Server 三种调用方式）：
+
+| 路径 | 职责 |
+| --- | --- |
+| `fm27.py` | 统一 CLI 入口（`doctor` / `init` / `find` / `schema` / `build` / `test` / `inspect`） |
+| `mcp_server.py` | 极薄 MCP Server（供无终端纯聊天客户端直接调用；核心逻辑为纯 Python 函数，未装 `mcp` 包也可导入单测） |
+| `skills/fm27-editor/SKILL.md` | 标准 Agent Skill，指导 AI 按 SOP 将自然语言需求编成经过验证的 `.fmf` |
+| `schemas/*.schema.json` | 数据库补丁与联赛/杯赛/洲际/国际规则的机器可读 JSON Schema |
+| `tools/fmf_decrypt.py` | `.fmf` 容器解析与解密（`afe.` 加密 `0x00`/`0x03` 与明文 `fmf.`，保留递归目录树） |
+| `tools/fmf_pack.py` | `.fmf` 打包（每条目随机 16B AES-128-CTR key/IV，支持 `afe0`/`afe3`/`fmf0`/`fmf3`）与可选 `FM27Simulator.exe` 校验 |
+| `tools/dbc_codec.py` | `.dbc` TLV 与 `_data/details.aom` 100% 无损编解码器 + `PatchBuilder` 数据库全功能高层 API |
+| `tools/fm27_rules.py` | `LeagueRuleBuilder`（国家联赛/分组/附加赛/子分区/杯赛/超级杯）、`TournamentRuleBuilder`（洲际 `ftye=5` / 国际 `ftye=6`）与 11 项规则测试器 `test_rules()` |
+| `tools/fm27_schema.py` | 从本机官方 Editor 27 提取并索引 22 张表、33 组枚举、2187 个数据库 FourCC |
+| `tools/fm27_db_index.py` | Steam 多库自动探测 + 解析本机 `2700_fm` 数据库为离线 SQLite 实体名 → UID 索引 |
+| `examples/` | 已验证的 JSON 规格与成品 `.fmf` 示例 |
+| `tests/test_all.py` | 全量自动化单元测试套件（不依赖游戏安装目录也能跑完核心测试） |
+
+## 2. 二进制协议核心不变量（严禁破坏）
+
+1. **`.fmf` 容器加密无隐藏 MAC**：`afe.` 条目布局严格为 `u32 key_len(16) + u32 iv_len(16) + 16B key + 16B IV + AES-128-CTR(ct)`，`span = 40 + len(ct)`。
+2. **`.dbc` 有符号整数编码红线（实机验证）**：
+   - `TYPE_U8 (0x11)` 在官方 Editor 27 中按 **有符号 `int8`（`-128..127`）** 解析！
+   - 凡 `128..32767` 的正整数（例如 `PCAB=195`、`PPAB=199`、`Phes=186`）**必须**使用 `TYPE_U16 (0x12)`（有符号 `int16`），否则会被 Editor 27 读成负数并截断为 `0`。始终使用 `dbc_codec.compact_int_typed()`。
+3. **100% 无损 round-trip**：修改 `dbc_codec.py` 后，必须保证 `examples/*.fmf` 的 `encode_dbc_raw(parse_dbc_raw(raw)) == raw` 逐字节一致。
+4. **规则测试器 0 误报**：修改 `fm27_rules.py` 时，必须保证 `examples/ai_league_rules.fmf`、`examples/csl_cross_year.fmf` 以及附加赛/子分区/洲际/国际测试全部 `ok=True, errors=0`，且能稳定拦截故意破坏的负向用例。
+5. **仓库纯净原则**：严禁把本机绝对路径、用户名、游戏本体文件、SQLite 索引或提取的版权 XML 提交到 Git（均由 `.gitignore` 排除）。
+
+## 3. 修改代码后的必跑自检
+
+每次改动后，运行以下命令并确保 **0 失败、0 ResourceWarning**：
+
+```bash
+python -W error::ResourceWarning -m unittest discover -s tests -v
+```
+
+新增功能建议同步补充：
+- 若新增 JSON 规格字段 → 同步更新 `schemas/db_patch.schema.json` 或 `schemas/league_rules.schema.json`；
+- 若新增高层 API 或规则模板 → 在 `tests/test_all.py` 中补充无外部依赖的单元测试；
+- 保持所有文件读写使用 `with open(...)` 以避免句柄泄漏。

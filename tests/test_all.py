@@ -407,5 +407,103 @@ class TestLeagueRulesAndValidator(unittest.TestCase):
                 self.assertTrue(tres["ok"], f"{spec_fn} failed rule test: {tres['errors']}")
 
 
+class TestAIIntegrationAndMCP(unittest.TestCase):
+    def test_json_schemas_and_skill_exist_and_cover_examples(self):
+        if REPO_ROOT not in sys.path:
+            sys.path.insert(0, REPO_ROOT)
+        import mcp_server
+
+        skill_md = os.path.join(REPO_ROOT, "skills", "fm27-editor", "SKILL.md")
+        self.assertTrue(os.path.isfile(skill_md))
+        self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, "CLAUDE.md")))
+
+        db_sc = mcp_server.tool_get_json_schema("db_patch")
+        rl_sc = mcp_server.tool_get_json_schema("league_rules")
+        self.assertTrue(db_sc["ok"] and rl_sc["ok"])
+        db_props = set(db_sc["schema"]["properties"].keys())
+        rl_props = set(rl_sc["schema"]["properties"].keys())
+
+        with open(os.path.join(EXAMPLES_DIR, "test_all_db_features.json"), encoding="utf-8") as f:
+            ex_db = json.load(f)
+        self.assertTrue(set(ex_db.keys()).issubset(db_props), f"Undocumented DB keys: {set(ex_db.keys()) - db_props}")
+
+        for fn in ("ai_league_rules_spec.json", "csl_cross_year_spec.json"):
+            with open(os.path.join(EXAMPLES_DIR, fn), encoding="utf-8") as f:
+                ex_rl = json.load(f)
+            self.assertTrue(set(ex_rl.keys()).issubset(rl_props), f"Undocumented rule keys in {fn}: {set(ex_rl.keys()) - rl_props}")
+
+    def test_mcp_tool_handlers_end_to_end(self):
+        if REPO_ROOT not in sys.path:
+            sys.path.insert(0, REPO_ROOT)
+        import mcp_server
+
+        doc = mcp_server.tool_doctor()
+        self.assertTrue(doc["ok"])
+        self.assertIn("dependencies", doc)
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Build DB patch via MCP handler
+            db_fmf = os.path.join(td, "mcp_db.fmf")
+            db_res = mcp_server.tool_build_fmf(
+                out_fmf=db_fmf,
+                spec={
+                    "title": "MCP Unit DB Patch",
+                    "edits": [{"table": "Club", "uid": 1736, "field": "Crep", "value": 9000}],
+                },
+                run_test=True,
+                run_simulator=False,
+            )
+            self.assertTrue(db_res["ok"])
+            self.assertEqual(db_res["build"]["kind"], "db_patch")
+            self.assertTrue(db_res["test"]["lossless_roundtrip"])
+
+            # 2. Inspect + roundtrip JSON export/import via MCP handlers
+            ins = mcp_server.tool_inspect_fmf(db_fmf)
+            self.assertTrue(ins["ok"])
+            self.assertEqual(ins["total_changes"], 1)
+
+            dump_json = os.path.join(td, "dump.json")
+            repacked_fmf = os.path.join(td, "repacked.fmf")
+            ex = mcp_server.tool_roundtrip_json("export", db_fmf, dump_json)
+            im = mcp_server.tool_roundtrip_json("import", dump_json, repacked_fmf)
+            self.assertTrue(ex["ok"] and im["ok"])
+            self.assertTrue(mcp_server.tool_test_fmf(repacked_fmf)["ok"])
+
+            # 3. Build International tournament via MCP handler
+            intl_fmf = os.path.join(td, "mcp_intl.fmf")
+            intl_res = mcp_server.tool_build_fmf(
+                out_fmf=intl_fmf,
+                spec={
+                    "title": "MCP International Cup",
+                    "scope": "international",
+                    "season_start": "2026-06-11",
+                    "season_end": "2026-07-19",
+                    "tournaments": [{"comp": 1301385, "teams": 16, "groups": 4, "group_rounds": 1, "knockout_teams": 8}],
+                },
+                run_test=True,
+                run_simulator=False,
+            )
+            self.assertTrue(intl_res["ok"])
+            self.assertEqual(intl_res["build"]["kind"], "rules")
+
+    @unittest.skipUnless(HAS_SQLITE, "Local SQLite entity index not built")
+    def test_mcp_find_and_schema_search(self):
+        if REPO_ROOT not in sys.path:
+            sys.path.insert(0, REPO_ROOT)
+        import mcp_server
+
+        f_res = mcp_server.tool_find("club", "曼联", limit=3)
+        self.assertTrue(f_res["ok"])
+        self.assertGreaterEqual(f_res["count"], 1)
+
+        s_res = mcp_server.tool_search_schema("foreign", scope="rules", limit=5)
+        self.assertTrue(s_res["ok"])
+        self.assertGreaterEqual(s_res["rule_total"] + s_res["rule_enum_total"], 1)
+
+        s_db = mcp_server.tool_search_schema("finishing", scope="db", entity="player", limit=5)
+        self.assertTrue(s_db["ok"])
+        self.assertGreaterEqual(s_db["db_total"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,13 +9,17 @@
 | 文件 | 说明 |
 | --- | --- |
 | `fm27.py` | **统一 CLI 入口**（`doctor` / `init` / `find` / `schema` / `build` / `test` / `inspect`），自动探测 Steam 库路径、一键初始化并支持 `--install` 直接安装到 `editor data/` |
+| `skills/fm27-editor/SKILL.md` | **标准 Agent Skill**（供 Claude Code / Cursor / Codex / Antigravity 等 Coding Agent 一键加载，按 5 步 SOP 自然语言生成并验证 `.fmf`） |
+| `mcp_server.py` | **极薄 MCP Server**（供 Claude Desktop / Cherry Studio 等无终端聊天客户端直接调用 8 个原子工具，按需 `pip install mcp`） |
+| `schemas/` | 机器可读 JSON Schema（`db_patch.schema.json` 与 `league_rules.schema.json`），让任意 AI 无需翻源码即可写出 100% 合法规格 |
+| `CLAUDE.md` | 面向外部 AI 开发者的公开版架构地图、二进制不变量红线与改后必跑自检清单 |
 | `tools/fmf_decrypt.py` | `.fmf` 归档解密与解包（支持 `afe.` 模式 `0x00`/`0x03` 与明文 `fmf.`，完整保留递归目录树，可选 `--flat`） |
 | `tools/fmf_pack.py` | `.fmf` 打包与校验器（每条目独立随机 AES-128-CTR key/IV，支持 `afe0` / `afe3` / `fmf0` / `fmf3`，可选 `FM27Simulator.exe` 原生校验） |
 | `tools/fm27_schema.py` | 从本机官方 Editor 27 提取并索引全部 22 张数据库表、33 组枚举与 2187 个字段 FourCC |
 | `tools/fm27_db_index.py` | 从本机 FM27 `2700_fm` 数据库构建离线中英文实体名 → UID SQLite 索引（俱乐部/赛事/国家/城市/球场/奖项/人员，支持 `--club` 同名消歧） |
 | `tools/dbc_codec.py` | `.dbc` TLV 与 `_data/details.aom` 100% 无损编解码器（支持 `export-json` ↔ `import-json`）+ 完整数据库高层 API：字段编辑、转会、**带条款租借/取消租借**（`Pion`/`PLcl`）、**未来转会**（`PFcl`）、**俱乐部球衣**（`Tko1..3`/`Tkg1..3`）、**附属俱乐部**（`Cafl`）、**死敌俱乐部**（`Crvc`）、**喜恶俱乐部与人物**（`Pfvc`/`Pdsc`/`Pfvp`/`Pdsp`）、**球员历史履历**（`Plhs`）、**额外语言**（`PElg`）、删除记录（`REMR`）、新建完整球员（青训归属 `Phgc`/`Phgn`、第二国籍、自动补全 36 项外场属性与 8 性格 5 隐藏、习惯表现）/新建职员/新建俱乐部/新建球场 |
 | `tools/fm27_rules.py` | 复杂联赛、杯赛与洲际/国际大赛高级规则引擎：多级联赛、争冠/保级分组、**英冠式升级附加赛**（`chpl` + `qurl`）、**多分区可玩子联赛**（`chdc`）、**洲际俱乐部杯赛**（`ftye=5` 小组赛+淘汰赛）与**国家队国际大赛**（`ftye=6` 届间隔 `ygap` 小组赛+淘汰赛）、跨年赛制、冬歇期 `ifdr`、超级杯、足协杯、外援/U21/注册窗、预备队、真实红黄牌 `DcSq` 序列，并支持同文件打包 DB 变更 + 内置 **11 项规则测试器** |
-| `tests/test_all.py` | 端到端自动化单元测试套件（11 项测试：容器四模式、有符号整数边界、闰年日期、无损 round-trip、新建全实体、租借/未来转会/球衣/附属/死敌/喜恶/履历/语言、附加赛与多分区子联赛、洲际与国际大赛、联赛规则正负向测试） |
+| `tests/test_all.py` | 端到端自动化单元测试套件（14 项测试：容器四模式、有符号整数边界、闰年日期、无损 round-trip、新建全实体、租借/未来转会/球衣/附属/死敌/喜恶/履历/语言、附加赛与多分区子联赛、洲际与国际大赛、联赛规则正负向测试、JSON Schema 与 MCP 工具链全测） |
 
 ## 内置成品示例 (`examples/`)
 
@@ -71,13 +75,36 @@ python tools/dbc_codec.py export-json examples/test_all_db_features.fmf dump.jso
 python tools/dbc_codec.py import-json dump.json repacked.fmf --mode afe0
 ```
 
-### 4. 运行自动化测试套件
+### 4. 让其他 AI 直接调用与修改
+
+本仓库原生支持 **Skill（首选，适合 Coding Agent）** 与 **MCP（适合无终端聊天客户端）** 两种接入方式：
+
+- **Coding Agent（Claude Code / Cursor / Codex / Antigravity 等）**：
+  - 直接加载技能文件 `skills/fm27-editor/SKILL.md` 与 `schemas/*.schema.json`，零额外依赖，AI 会自动通过 `fm27.py` 完成“查 UID → 写 JSON → 构建 → 11 项测试 → 安装”闭环。
+  - 二次开发与改源码请参考仓库根目录的 `CLAUDE.md`。
+- **纯聊天客户端（Claude Desktop / Cherry Studio 等，MCP 接入）**：
+  ```bash
+  pip install mcp
+  ```
+  在客户端 MCP 配置中加入：
+  ```json
+  {
+    "mcpServers": {
+      "fm27-editor": {
+        "command": "python",
+        "args": ["/path/to/FM27EDITOR/mcp_server.py"]
+      }
+    }
+  }
+  ```
+
+### 5. 运行自动化测试套件
 
 ```bash
-python -m unittest discover -s tests -v
+python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
-### 5. 在游戏中使用生成的 `.fmf`
+### 6. 在游戏中使用生成的 `.fmf`
 
 使用 `--install` 或手动将 `.fmf` 放入：
 

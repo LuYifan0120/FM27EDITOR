@@ -1,0 +1,352 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/LuYifan0120/FM27EDITOR/schemas/db_patch.schema.json",
+  "title": "FM27 Database Patch Spec",
+  "description": "FM27EDITOR 数据库补丁规格书。支持按 UID 或中英文实体名自动解析，生成可被官方 FM27 与 Editor 27 加载的 .fmf 补丁。",
+  "type": "object",
+  "required": ["title"],
+  "properties": {
+    "title": { "type": "string", "description": "补丁标题（同时用作 .dbc 主文件名与游戏内显示名称）" },
+    "author": { "type": "string", "default": "FM27AI", "description": "作者名（写入 _data/details.aom 与 .dbc 元数据）" },
+    "description": { "type": "string", "description": "补丁说明" },
+    "edit_date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "description": "编辑日期 YYYY-MM-DD" },
+    "edits": {
+      "type": "array",
+      "description": "修改现有实体字段（球员/职员/俱乐部/国家/赛事/城市/球场/奖项）",
+      "items": {
+        "type": "object",
+        "required": ["field"],
+        "properties": {
+          "table": { "type": "string", "description": "可选表名（Person/Club/Competition/Nation/National Team/City/Stadium/Award），按实体键自动推断" },
+          "uid": { "type": "integer", "description": "直接指定数据库 UID" },
+          "db_id": { "type": "integer", "description": "可选 db_id，默认等于 uid" },
+          "player": { "type": ["string", "integer"], "description": "球员中英文名或 UID" },
+          "person": { "type": ["string", "integer"], "description": "人物中英文名或 UID" },
+          "staff": { "type": ["string", "integer"], "description": "职员中英文名或 UID" },
+          "player_club": { "type": ["string", "integer"], "description": "同名球员消歧用的俱乐部名或 UID" },
+          "club": { "type": ["string", "integer"], "description": "俱乐部中英文名或 UID" },
+          "nation": { "type": ["string", "integer"], "description": "国家中英文名或 UID" },
+          "comp": { "type": ["string", "integer"], "description": "赛事中英文名或 UID" },
+          "city": { "type": ["string", "integer"], "description": "城市中英文名或 UID" },
+          "stadium": { "type": ["string", "integer"], "description": "球场中英文名或 UID" },
+          "award": { "type": ["string", "integer"], "description": "奖项中英文名或 UID" },
+          "field": { "type": "string", "description": "4 字节官方 FourCC 字段码（如 PCAB/PPAB/PDfn/Crep/Ccba/Ctlv/Scpy），可用 fm27.py schema 查询" },
+          "value": { "description": "新值（整数/浮点/布尔/字符串/null）" },
+          "value_type": { "type": "string", "enum": ["int", "u8", "u16", "i32", "float", "bool", "string", "date", "color", "null"] },
+          "club_id": { "type": ["string", "integer"] },
+          "nation_id": { "type": ["string", "integer"] },
+          "comp_id": { "type": ["string", "integer"] },
+          "cont_id": { "type": "integer" },
+          "city_id": { "type": ["string", "integer"] },
+          "stadium_id": { "type": ["string", "integer"] },
+          "award_id": { "type": ["string", "integer"] },
+          "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+          "color": { "type": "string", "description": "#RRGGBB 或 AARRGGBB" }
+        }
+      }
+    },
+    "transfers": {
+      "type": "array",
+      "description": "球员/职员永久转会或解约（club 设为 null 表示自由身解约）",
+      "items": {
+        "type": "object",
+        "properties": {
+          "uid": { "type": "integer" },
+          "player": { "type": ["string", "integer"] },
+          "from_club": { "type": ["string", "integer"], "description": "同名消歧" },
+          "club": { "type": ["string", "integer", "null"] },
+          "club_id": { "type": ["string", "integer", "null"] },
+          "join_date": { "type": "string" },
+          "contract_expiry": { "type": "string" },
+          "club_job": { "type": "integer", "description": "职位枚举（球员默认为 1）" }
+        }
+      }
+    },
+    "loans": {
+      "type": "array",
+      "description": "带条款租借球员（club/club_id 为 null 时取消现有租借）",
+      "items": {
+        "type": "object",
+        "properties": {
+          "uid": { "type": "integer" },
+          "player": { "type": ["string", "integer"] },
+          "from_club": { "type": ["string", "integer"] },
+          "club": { "type": ["string", "integer", "null"], "description": "租入俱乐部；null 表示取消租借" },
+          "club_id": { "type": ["string", "integer", "null"] },
+          "start_date": { "type": "string" },
+          "end_date": { "type": "string" },
+          "fee_to_buy": { "type": "integer", "description": "买断费" },
+          "monthly_fee": { "type": "integer", "description": "月租借费" },
+          "wage_pct": { "type": "integer", "minimum": 0, "maximum": 100, "description": "承担工资比例 %" },
+          "wage_paid": { "type": "integer" },
+          "can_recall": { "type": "boolean" },
+          "can_play_cup": { "type": "boolean" },
+          "can_play_against_parent": { "type": "boolean" },
+          "squad_number": { "type": "integer" }
+        }
+      }
+    },
+    "future_transfers": {
+      "type": "array",
+      "description": "带条款未来转会（PFcl/PFdt/PFtf 等）",
+      "items": {
+        "type": "object",
+        "required": ["transfer_date"],
+        "properties": {
+          "uid": { "type": "integer" },
+          "player": { "type": ["string", "integer"] },
+          "from_club": { "type": ["string", "integer"] },
+          "club": { "type": ["string", "integer"] },
+          "club_id": { "type": ["string", "integer"] },
+          "transfer_date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+          "fee": { "type": "integer" },
+          "wage": { "type": "integer" },
+          "contract_expiry": { "type": "string" },
+          "contract_type": { "type": "integer" },
+          "next_sale_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
+          "release_clause": { "type": "integer" }
+        }
+      }
+    },
+    "club_kits": {
+      "type": "array",
+      "description": "俱乐部球衣配色与样式（Tko1..3 / Tkg1..3）",
+      "items": {
+        "type": "object",
+        "properties": {
+          "club": { "type": ["string", "integer"] },
+          "club_id": { "type": ["string", "integer"] },
+          "kit_slot": { "type": "string", "enum": ["home", "away", "third", "gk_home", "gk_away", "gk_third"] },
+          "part": { "type": "string", "enum": ["shirt", "shorts", "socks", "icon", "text"], "default": "shirt" },
+          "fg_color": { "type": "string", "description": "主色 #RRGGBB 或 AARRGGBB" },
+          "bg_color": { "type": "string", "description": "辅色 #RRGGBB 或 AARRGGBB" },
+          "outline_color": { "type": "string" },
+          "number_color": { "type": "string" },
+          "kit_style": { "type": "integer", "default": 0 },
+          "back_style": { "type": "integer", "default": 0 },
+          "alt_number": { "type": "integer", "default": 1 }
+        }
+      }
+    },
+    "club_affiliations": {
+      "type": "array",
+      "description": "俱乐部附属/卫星关系（Cafl）",
+      "items": {
+        "type": "object",
+        "properties": {
+          "club": { "type": ["string", "integer"] },
+          "club_id": { "type": ["string", "integer"] },
+          "affiliated_club": { "type": ["string", "integer"] },
+          "affiliated_club_id": { "type": ["string", "integer"] },
+          "type": { "type": "integer", "default": 1 },
+          "is_main_club": { "type": "boolean", "default": true },
+          "yearly_fee": { "type": "integer", "default": 0 },
+          "players_on_loan": { "type": "boolean", "default": true },
+          "first_option": { "type": "boolean", "default": false },
+          "play_friendlies": { "type": "boolean", "default": true },
+          "financial_help": { "type": "boolean", "default": false },
+          "shared_scouting": { "type": "boolean", "default": false },
+          "cannot_same_div": { "type": "boolean", "default": false },
+          "start_date": { "type": "string" }
+        }
+      }
+    },
+    "club_rivals": {
+      "type": "array",
+      "description": "俱乐部死敌关系（Crvc）",
+      "items": {
+        "type": "object",
+        "properties": {
+          "club": { "type": ["string", "integer"] },
+          "club_id": { "type": ["string", "integer"] },
+          "rival_club": { "type": ["string", "integer"] },
+          "rival_club_id": { "type": ["string", "integer"] },
+          "level": { "type": "integer", "minimum": 1, "maximum": 100, "default": 80 },
+          "no_transfers": { "type": "boolean", "default": false }
+        }
+      }
+    },
+    "person_relations": {
+      "type": "array",
+      "description": "人物喜爱/厌恶的俱乐部与人物（Pfvc/Pdsc/Pfvp/Pdsp）",
+      "items": {
+        "type": "object",
+        "required": ["kind"],
+        "properties": {
+          "uid": { "type": "integer" },
+          "person": { "type": ["string", "integer"] },
+          "kind": { "type": "string", "enum": ["favourite_club", "disliked_club", "favourite_person", "disliked_person"] },
+          "target": { "type": ["string", "integer"] },
+          "target_id": { "type": ["string", "integer"] },
+          "level": { "type": "integer", "minimum": 1, "maximum": 100, "default": 80 },
+          "permanent": { "type": "boolean", "default": false }
+        }
+      }
+    },
+    "playing_history": {
+      "type": "array",
+      "description": "球员历史出场履历（Plhs）",
+      "items": {
+        "type": "object",
+        "required": ["year"],
+        "properties": {
+          "uid": { "type": "integer" },
+          "player": { "type": ["string", "integer"] },
+          "year": { "type": "integer" },
+          "club": { "type": ["string", "integer"] },
+          "club_id": { "type": ["string", "integer"] },
+          "comp": { "type": ["string", "integer"] },
+          "comp_id": { "type": ["string", "integer"] },
+          "apps": { "type": "integer", "default": 0 },
+          "goals": { "type": "integer", "default": 0 },
+          "on_loan": { "type": "boolean", "default": false },
+          "transfer_fee": { "type": "integer" }
+        }
+      }
+    },
+    "person_languages": {
+      "type": "array",
+      "description": "人物额外掌握语言（PElg，常见语言 ID：8=英语, 1000002=简体中文）",
+      "items": {
+        "type": "object",
+        "required": ["lang_id"],
+        "properties": {
+          "uid": { "type": "integer" },
+          "person": { "type": ["string", "integer"] },
+          "lang_id": { "type": "integer" },
+          "proficiency": { "type": "integer", "minimum": 1, "maximum": 20, "default": 10 }
+        }
+      }
+    },
+    "create_players": {
+      "type": "array",
+      "description": "新建完整球员（按 CA 与位置自动补全 36 项外场属性 + 8 性格 + 5 隐藏属性）",
+      "items": {
+        "type": "object",
+        "required": ["first_name", "second_name", "dob"],
+        "properties": {
+          "first_name": { "type": "string" },
+          "second_name": { "type": "string" },
+          "common_name": { "type": "string" },
+          "shirt_name": { "type": "string" },
+          "dob": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+          "gender": { "type": ["string", "integer"], "default": "男" },
+          "ethnicity": { "type": ["string", "integer"] },
+          "skin_tone": { "type": "integer", "minimum": 1, "maximum": 20 },
+          "hair_colour": { "type": ["string", "integer"] },
+          "hair_length": { "type": ["string", "integer"] },
+          "body_type": { "type": ["string", "integer"] },
+          "height": { "type": "integer", "description": "身高 cm" },
+          "birth_city": { "type": ["string", "integer"] },
+          "birth_city_id": { "type": ["string", "integer"] },
+          "nation": { "type": ["string", "integer"] },
+          "nation_id": { "type": ["string", "integer"] },
+          "nationality_info": { "type": ["string", "integer"] },
+          "second_nations": { "type": "array", "items": { "type": ["string", "integer"] } },
+          "club": { "type": ["string", "integer"] },
+          "club_id": { "type": ["string", "integer"] },
+          "contract_type": { "type": ["string", "integer"] },
+          "join_date": { "type": "string" },
+          "contract_signed": { "type": "string" },
+          "contract_expiry": { "type": "string" },
+          "wage": { "type": "integer" },
+          "squad_number": { "type": "integer" },
+          "preferred_squad_number": { "type": "integer" },
+          "squad_status": { "type": ["string", "integer"] },
+          "ca": { "type": "integer", "minimum": 1, "maximum": 200, "default": 120 },
+          "pa": { "type": "integer", "minimum": -100, "maximum": 200, "description": "正数 1..200 或随机潜力负数如 -85/-9/-95/-10" },
+          "left_foot": { "type": "integer", "minimum": 1, "maximum": 20 },
+          "right_foot": { "type": "integer", "minimum": 1, "maximum": 20 },
+          "positions": { "type": "object", "description": "位置键（GK/DR/DL/DC/WBR/WBL/DM/MR/ML/MC/AMR/AML/AMC/ST）-> 1..20" },
+          "attributes": { "type": "object", "description": "任意 PDxx/Pxxx 四字符属性覆盖 -> 1..20" },
+          "traits": { "type": "array", "items": { "type": "string" }, "description": "中英文习惯表现列表" },
+          "home_grown_clubs": { "type": "array", "items": { "type": "object" } },
+          "home_grown_nations": { "type": "array", "items": { "type": "object" } },
+          "favourite_clubs": { "type": "array", "items": { "type": "object" } },
+          "disliked_clubs": { "type": "array", "items": { "type": "object" } },
+          "playing_history": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    "create_staff": {
+      "type": "array",
+      "description": "新建教练/总监/球探/队医等职员",
+      "items": {
+        "type": "object",
+        "required": ["first_name", "second_name", "dob"],
+        "properties": {
+          "first_name": { "type": "string" },
+          "second_name": { "type": "string" },
+          "dob": { "type": "string" },
+          "nation": { "type": ["string", "integer"] },
+          "nation_id": { "type": ["string", "integer"] },
+          "club": { "type": ["string", "integer"] },
+          "club_id": { "type": ["string", "integer"] },
+          "role": { "type": "string", "description": "主教练/助理教练/总监/球探/青训主管等" },
+          "ca": { "type": "integer", "default": 130 },
+          "pa": { "type": "integer", "default": 150 },
+          "wage": { "type": "integer" },
+          "join_date": { "type": "string" },
+          "contract_expiry": { "type": "string" },
+          "attributes": { "type": "object" }
+        }
+      }
+    },
+    "create_clubs": {
+      "type": "array",
+      "description": "新建俱乐部",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string" },
+          "short_name": { "type": "string" },
+          "nation": { "type": ["string", "integer"] },
+          "nation_id": { "type": ["string", "integer"] },
+          "city": { "type": ["string", "integer"] },
+          "city_id": { "type": ["string", "integer"] },
+          "stadium": { "type": ["string", "integer"] },
+          "stadium_id": { "type": ["string", "integer"] },
+          "comp": { "type": ["string", "integer"] },
+          "comp_id": { "type": ["string", "integer"] },
+          "reputation": { "type": "integer", "default": 5000 },
+          "balance": { "type": "integer", "default": 10000000 },
+          "transfer_budget": { "type": "integer", "default": 5000000 },
+          "facilities": { "type": "object" }
+        }
+      }
+    },
+    "create_stadiums": {
+      "type": "array",
+      "description": "新建球场",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string" },
+          "city": { "type": ["string", "integer"] },
+          "city_id": { "type": ["string", "integer"] },
+          "capacity": { "type": "integer", "default": 30000 },
+          "seating": { "type": "integer" },
+          "expansion": { "type": "integer" }
+        }
+      }
+    },
+    "remove_records": {
+      "type": "array",
+      "description": "删除数据库记录（REMR）",
+      "items": {
+        "type": "object",
+        "properties": {
+          "table": { "type": "string", "default": "Person" },
+          "uid": { "type": "integer" },
+          "player": { "type": ["string", "integer"] },
+          "person": { "type": ["string", "integer"] },
+          "club": { "type": ["string", "integer"] },
+          "comp": { "type": ["string", "integer"] },
+          "stadium": { "type": ["string", "integer"] }
+        }
+      }
+    }
+  }
+}
