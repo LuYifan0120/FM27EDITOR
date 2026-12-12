@@ -15,7 +15,7 @@ FM27EDITOR 是面向 **Football Manager 27 (FM27)** 的纯 Python 离线 `.fmf` 
 | `tools/fmf_decrypt.py` | `.fmf` 容器解析与解密（`afe.` 加密 `0x00`/`0x03` 与明文 `fmf.`，保留递归目录树） |
 | `tools/fmf_pack.py` | `.fmf` 打包（每条目随机 16B AES-128-CTR key/IV，支持 `afe0`/`afe3`/`fmf0`/`fmf3`）与可选 `FM27Simulator.exe` 校验 |
 | `tools/dbc_codec.py` | `.dbc` TLV 与 `_data/details.aom` 100% 无损编解码器 + `PatchBuilder` 数据库全功能高层 API |
-| `tools/fm27_rules.py` | `LeagueRuleBuilder`（国家联赛/分组/升级附加赛/德甲式跨级升降级附加赛 `rele`/子分区/分轮次加入杯赛/三四名决赛/自定义积分与扣分/14+ 阵容与工资帽规则）、`TournamentRuleBuilder`（洲际 `ftye=5` / 国际 `ftye=6` / 36 队瑞士轮 `cftp` 联赛阶段）与综合规则测试器 `test_rules()` |
+| `tools/fm27_rules.py` | `LeagueRuleBuilder`（国家联赛/分组/升级附加赛/德甲式跨级升降级附加赛 `rele`/子分区/分轮次加入杯赛/三四名决赛/自定义积分与扣分/14+ 阵容与工资帽规则）、`TournamentRuleBuilder`（洲际 `ftye=5` / 国际 `ftye=6` / 36 队瑞士轮 `cftp` 联赛阶段）、`advanced_overrides`（按路径注入任意官方 4 字符 DBC 规则字段）与综合规则测试器 `test_rules()` |
 | `tools/fm27_editor_verify.py` | 官方 Editor 27 `sicomps/comps.dbc`（1,347 份赛事）解析器、`basic_comps` 国家基线查询、6 套即用高级规则预设生成器，以及防打扰 FM27 进程的 Editor 27 暂存/拉起验证桥 |
 | `tools/fm27_editor_re_verify.py` | 官方 Editor 27 纯逆向真机验证：Frida 进程内挂载 `.fmf`、触发 `Rules -> Test Rules`，零 GUI 自动化，输入始终用临时副本；`--verify-values` 通过官方 `Save Editor Data` 回写并按 `<fmf>.values.json` 逐字段比对意图值（标量/引用/日期/颜色/null/列表项/AOM/规则值） |
 | `tools/fm27_schema.py` | 从本机官方 Editor 27 提取并索引 22 张表、33 组枚举、2,199 个数据库 FourCC（内置核心表 ID 回退，无 Editor 27 也可正常构建） |

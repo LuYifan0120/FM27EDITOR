@@ -1879,6 +1879,34 @@ class TestAdvancedLeagueRulesAndPresets(unittest.TestCase):
             self.assertEqual(b_res["nation_uid"], 110)
 
 
+    def test_raw_rule_field_encoder_and_overrides(self):
+        import fm27_rules
+
+        f = fm27_rules.encode_raw_rule_field("OvSY", 2025)
+        self.assertEqual(f["value"], 2025)
+        self.assertTrue(fm27_rules.encode_raw_rule_field("vwon", True)["value"])
+        with self.assertRaises(ValueError):
+            fm27_rules.encode_raw_rule_field("end_date", "2026-01-01")
+
+        meta = [{"tag": "fles", "type": 11, "value": [
+            {"flag": 1, "type": 10, "value": [{"tag": "ftye", "type": 17, "value": 4}]}
+        ]}]
+        fm27_rules.apply_advanced_overrides(
+            meta, [{"path": "fles[0]", "tag": "OvSY", "value": 2025}]
+        )
+        rec = meta[0]["value"][0]["value"]
+        self.assertTrue(any(x.get("tag") == "OvSY" and x.get("value") == 2025 for x in rec))
+
+    def test_rules_coverage_report(self):
+        import fm27_rules
+
+        cov = fm27_rules.rules_coverage()
+        self.assertGreater(cov["feature_field_count"], 0)
+        self.assertGreater(cov["tag4_count"], 0)
+        self.assertIn("pyramid", cov["built"])
+        self.assertIsInstance(cov["missing_4char"], list)
+
+
 class TestEditorReVerifyModule(unittest.TestCase):
     """Offline & structural unit tests for pure-RE verifier tools/fm27_editor_re_verify.py."""
 

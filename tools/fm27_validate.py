@@ -15,6 +15,7 @@ import dbc_codec
 import fm27_db_catalog
 import fm27_db_index
 import fm27_schema
+import fm27_rules
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCHEMAS_DIR = os.path.join(REPO_ROOT, "schemas")
@@ -973,3 +974,31 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
             for dk in ("start_date", "end_date", "group_end_date"):
                 if t.get(dk) is not None and not _is_valid_iso_date(t[dk]):
                     _err(f"{p}.{dk}", f"Invalid ISO date: {t[dk]!r}")
+
+    def _check_raw_override(o, p):
+        if not isinstance(o, dict):
+            _err(p, "must be an object")
+            return
+        path = o.get("path")
+        tag = o.get("tag")
+        if not isinstance(path, str) or not path:
+            _err(f"{p}.path", "must be a non-empty string")
+        if not isinstance(tag, str) or len(tag) != 4:
+            _err(f"{p}.tag", "must be a 4-char DBC tag")
+            return
+        try:
+            fm27_rules.encode_raw_rule_field(
+                tag, o.get("value"),
+                value_type=o.get("value_type") or o.get("type"),
+                ref_tag=o.get("ref_tag"),
+            )
+        except Exception as e:
+            _err(p, str(e))
+
+    for i, o in enumerate(spec.get("advanced_overrides", []) or []):
+        _check_raw_override(o, f"$.advanced_overrides[{i}]")
+    for i, fr in enumerate(spec.get("fixture_rules", []) or []):
+        if not isinstance(fr, dict):
+            continue
+        for j, o in enumerate(fr.get("extra_fields", []) or []):
+            _check_raw_override(o, f"$.fixture_rules[{i}].extra_fields[{j}]")

@@ -502,6 +502,26 @@ def cmd_preset(args):
         print(txt)
 
 
+def cmd_rules_coverage(args):
+    res = fm27_rules.rules_coverage()
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    print(f"Built: {', '.join(res['built']) or '(none)'}")
+    if res["failed"]:
+        print(f"Failed: {len(res['failed'])}")
+    print(
+        f"Emitted tags: {res['emitted_tag_count']} / official feature fields: "
+        f"{res['feature_field_count']} (4-char DBC tags: {res['tag4_count']})"
+    )
+    print(f"Missing 4-char DBC fields: {res['missing_4char_count']}")
+    for src, cnt in res["missing_by_source"].items():
+        print(f"  {cnt:3d}  {src}")
+    for item in res["missing_4char"][:40]:
+        print(f"  {item['tag']:4s} {str(item['type']):22s} {str(item['name'])[:55]}  [{item['source']}]")
+    print(f"Long UI names (need explicit tag mapping): {res['long_ui_count']}")
+
+
 def cmd_inspect(args):
     dbc_codec.cmd_inspect(args.fmf, limit=args.limit)
     bundle = dbc_codec.extract_fmf_docs(args.fmf)
@@ -624,6 +644,8 @@ def main():
     p_off.add_argument("--limit", type=int, default=25)
     p_off.add_argument("--json", action="store_true")
 
+    p_cov = sub.add_parser("rules-coverage", help="Report official rule fields not yet emitted by presets/builders")
+    p_cov.add_argument("--json", action="store_true")
     p_pre = sub.add_parser("preset", help="List or scaffold guaranteed-valid League & Advanced Rules JSON presets")
     p_pre.add_argument("name", nargs="?", default=None, help="Preset name (pyramid/relegation_playoff/split/staggered_cup/ucl_swiss/world_cup)")
     p_pre.add_argument("--list", action="store_true", help="List available rule presets")
@@ -664,6 +686,7 @@ def main():
             "test": cmd_test,
             "official": cmd_official,
             "preset": cmd_preset,
+            "rules-coverage": cmd_rules_coverage,
             "inspect": cmd_inspect,
             "validate": cmd_validate,
             "export-json": cmd_export_json,

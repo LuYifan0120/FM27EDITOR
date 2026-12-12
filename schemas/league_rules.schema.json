@@ -276,6 +276,22 @@
     "create_staff": { "$ref": "db_patch.schema.json#/properties/create_staff" },
     "create_clubs": { "$ref": "db_patch.schema.json#/properties/create_clubs" },
     "create_stadiums": { "$ref": "db_patch.schema.json#/properties/create_stadiums" },
-    "remove_records": { "$ref": "db_patch.schema.json#/properties/remove_records" }
+    "remove_records": { "$ref": "db_patch.schema.json#/properties/remove_records" },
+    "advanced_overrides": {
+      "type": "array",
+      "description": "Raw official advanced-rule fields injected by 4-char DBC tag at a record path (e.g. path='fles[0]', tag='OvSY').",
+      "items": {
+        "type": "object",
+        "required": ["path", "tag"],
+        "properties": {
+          "path": { "type": "string", "description": "Dotted/indexed path to a record, e.g. fles[0] or fles[0].comps[0]" },
+          "tag": { "type": "string", "minLength": 4, "maxLength": 4, "description": "Official 4-char DBC tag from fm27_rules_schema.json" },
+          "value": {},
+          "value_type": { "type": "string", "description": "Optional explicit encoder type: int/bool/string/date/color/real/ref/record/list" },
+          "type": { "type": "string", "description": "Alias for value_type" },
+          "ref_tag": { "type": "string", "minLength": 4, "maxLength": 4, "description": "Nested 4-char UID-pair tag for database_record_unique_id fields" }
+        }
+      }
+    }
   }
 }

@@ -228,6 +228,148 @@ def _litem(t: int, val) -> dict:
     return {"flag": 1, "type": t, "value": val}
 
 
+_RAW_RULE_SCHEMA_FIELDS = None
+
+
+def _rule_schema_fields() -> dict:
+    global _RAW_RULE_SCHEMA_FIELDS
+    if _RAW_RULE_SCHEMA_FIELDS is None:
+        try:
+            _RAW_RULE_SCHEMA_FIELDS = (load_rules_schema() or {}).get("fields", {})
+        except Exception:
+            _RAW_RULE_SCHEMA_FIELDS = {}
+    return _RAW_RULE_SCHEMA_FIELDS
+
+
+def _raw_ref_record(ref_tag: str, uid: int) -> list:
+    db_t, db_v = dbc_codec.compact_int_typed(int(uid))
+    return [
+        _fld(ref_tag, dbc_codec.TYPE_UID_PAIR, [int(uid), int(uid)]),
+        _fld("DBID", db_t, db_v),
+    ]
+
+
+def encode_raw_rule_field(tag: str, value, value_type: str = None, ref_tag: str = None) -> dict:
+    """Encode any official rule field by its 4-char DBC tag.
+
+    The official rule-group XMLs use long UI names for many fields; only the
+    4-char DBC tags are directly encodable. Type inference and enum handling
+    come from ``work/schema/fm27_rules_schema.json``.
+    """
+    if not isinstance(tag, str) or len(tag) != 4:
+        raise ValueError(
+            f"Raw rule field {tag!r} must be a 4-char DBC tag; long UI names need an explicit mapping."
+        )
+    info = _rule_schema_fields().get(tag)
+    if info is None:
+        raise ValueError(f"Unknown official rule field {tag!r} (not in fm27_rules_schema.json).")
+
+    t = (value_type or info.get("type") or "").strip().lower()
+    if t in ("int", "integer", "month", "time", "cash"):
+        tt, vv = dbc_codec.compact_int_typed(int(value))
+        return _fld(tag, tt, vv)
+    if t in ("bool", "boolean"):
+        return _fld(tag, dbc_codec.TYPE_BOOL, bool(value))
+    if t in ("string", "str"):
+        return _fld(tag, dbc_codec.TYPE_STRING, str(value))
+    if t == "date":
+        return _fld(tag, dbc_codec.TYPE_DATE, {"iso": str(value), "extra": 0})
+    if t in ("real", "float", "f32"):
+        return _fld(tag, dbc_codec.TYPE_F32, float(value))
+    if t in ("color", "colour"):
+        return _fld(tag, dbc_codec.TYPE_COLOR, dbc_codec._normalize_color_hex(str(value)))
+    if t in ("ref", "database_record_unique_id"):
+        if isinstance(value, dict):
+            uid = value.get("uid", value.get("id"))
+            ref_tag = value.get("ref_tag") or ref_tag
+        else:
+            uid = value
+        ref_tag = ref_tag or tag
+        if len(ref_tag) != 4:
+            raise ValueError(
+                f"Reference field {tag!r} needs a 4-char ref_tag (e.g. 'Ttea', 'Nnat', 'comp', 'city')."
+            )
+        return _fld(tag, dbc_codec.TYPE_RECORD, _raw_ref_record(ref_tag, int(uid)))
+    if t == "record":
+        if not isinstance(value, list):
+            raise ValueError(f"Record field {tag!r} requires a list of TLV field dicts.")
+        return _fld(tag, dbc_codec.TYPE_RECORD, value)
+    if t in ("list", "database_record_list"):
+        if not isinstance(value, list):
+            raise ValueError(f"List field {tag!r} requires a list of TLV items.")
+        return _fld(tag, dbc_codec.TYPE_LIST, value)
+    if t in ("enum", "multiple_enum"):
+        if isinstance(value, str) and not value.lstrip("-").isdigit():
+            variants = list((info.get("enum_values") or {}).keys())
+            raise ValueError(
+                f"Enum field {tag!r} needs a numeric code; named variants {variants[:8]} are not mapped to DBC codes."
+            )
+        tt, vv = dbc_codec.compact_int_typed(int(value))
+        return _fld(tag, tt, vv)
+    raise ValueError(
+        f"Raw rule field {tag!r} has unsupported schema type {info.get('type')!r}; pass value_type explicitly."
+    )
+
+
+def _unwrap_rule_value(x):
+    """Unwrap list-item TLV dicts ({flag,type,value}) to their record/value."""
+    if isinstance(x, dict) and "tag" not in x and "type" in x and "value" in x:
+        return x.get("value")
+    return x
+
+
+def _resolve_meta_record(meta: list, path: str) -> list:
+    cur = meta
+    for seg in path.split("."):
+        m = re.match(r"^([^\[\]]+)?(?:\[(\d+)\])?$", seg)
+        if not m or not (m.group(1) or m.group(2) is not None):
+            raise ValueError(f"Invalid advanced_overrides path segment {seg!r} in {path!r}")
+        tag, idx = m.group(1), m.group(2)
+        if tag:
+            if isinstance(cur, dict):
+                if cur.get("tag") != tag:
+                    raise ValueError(f"Path {path!r}: expected field {tag!r}")
+                cur = cur.get("value")
+            elif isinstance(cur, list):
+                field = next(
+                    (f for f in cur if isinstance(f, dict) and f.get("tag") == tag), None
+                )
+                if field is None:
+                    raise ValueError(f"Path {path!r}: field {tag!r} not found")
+                cur = field.get("value")
+            else:
+                raise ValueError(f"Path {path!r}: cannot select {tag!r} from {type(cur).__name__}")
+            cur = _unwrap_rule_value(cur)
+        if idx is not None:
+            if not isinstance(cur, list):
+                raise ValueError(f"Path {path!r}: [{idx}] applied to non-list")
+            cur = _unwrap_rule_value(cur[int(idx)])
+    if not isinstance(cur, list):
+        raise ValueError(f"advanced_overrides path {path!r} must resolve to a record (list of fields).")
+    return cur
+
+
+def apply_advanced_overrides(meta: list, overrides: list) -> list:
+    """Apply raw official fields at dotted/indexed paths (e.g. ``fles[0].comps[0]``)."""
+    for o in overrides or []:
+        path = o.get("path")
+        if not isinstance(path, str) or not path:
+            raise ValueError(f"advanced_overrides entry needs a non-empty 'path': {o!r}")
+        tag = o.get("tag")
+        field = encode_raw_rule_field(
+            tag, o.get("value"), value_type=o.get("value_type") or o.get("type"),
+            ref_tag=o.get("ref_tag"),
+        )
+        rec = _resolve_meta_record(meta, path)
+        for i, existing in enumerate(rec):
+            if isinstance(existing, dict) and existing.get("tag") == field["tag"]:
+                rec[i] = field
+                break
+        else:
+            rec.append(field)
+    return meta
+
+
 def _cint(tag: str, v: int) -> dict:
     t, cv = dbc_codec.compact_int_typed(v)
     return _fld(tag, t, cv)
@@ -754,6 +896,7 @@ class LeagueRuleBuilder:
         self.reserve_leagues = None  # e.g. {"reserve_type": 6, "enabled": True}
         self.game_start_dates = []
         self.fixture_rules = []
+        self.advanced_overrides = []
         self.discipline = {"yellow_limit": 5, "yellow_ban": 1, "red_ban": 1}
         self.db_patch = dbc_codec.PatchBuilder(
             title=title, author=author, description=self.description, edit_date=self.edit_date
@@ -1040,6 +1183,14 @@ class LeagueRuleBuilder:
             _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(comp_uid)),
             _fld("sqsr", dbc_codec.TYPE_LIST, sqsr),
         ])
+
+        # Raw official fixture-rule fields from the spec
+        for item in fr.get("extra_fields") or []:
+            rec.append(encode_raw_rule_field(
+                item.get("tag"), item.get("value"),
+                value_type=item.get("value_type") or item.get("type"),
+                ref_tag=item.get("ref_tag"),
+            ))
 
         # Squad registration rules (snrp) when max_squad_size or any squad registration rule is set
         if level is not None and (fr.get("max_squad_size") is not None or reg_rules):
@@ -2353,6 +2504,8 @@ class LeagueRuleBuilder:
             _fld("RGvs", dbc_codec.TYPE_U16, dbc_codec.DEFAULT_RGVS),
             _fld("beta", dbc_codec.TYPE_BOOL, False),
         ]
+        if self.advanced_overrides:
+            meta = apply_advanced_overrides(meta, self.advanced_overrides)
         return {
             "header_hex": dbc_codec.DBC_MAGIC.hex(),
             "summary": summary,
@@ -2426,6 +2579,7 @@ class TournamentRuleBuilder:
         self.verified_versions = verified_versions if verified_versions is not None else ["27.0.0"]
         self.discipline = {"yellow_limit": 3, "yellow_ban": 1, "red_ban": 1}
         self.tournaments = []
+        self.advanced_overrides = []
         self.db_patch = dbc_codec.PatchBuilder(
             title=title, author=author, description=self.description, edit_date=self.edit_date
         )
@@ -3067,6 +3221,8 @@ class TournamentRuleBuilder:
             else _fld("inrl", dbc_codec.TYPE_RECORD, self._build_inrl_record())
         )
         meta.insert(next(i for i, m in enumerate(meta) if m["tag"] == "EDfb") + 1, rule_group)
+        if self.advanced_overrides:
+            meta = apply_advanced_overrides(meta, self.advanced_overrides)
         return {
             "header_hex": dbc_codec.DBC_MAGIC.hex(),
             "summary": summary,
@@ -3971,6 +4127,7 @@ def build_rules_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict
             edit_date=spec.get("edit_date"),
             verified_versions=spec.get("verified_versions", ["27.0.0"]),
         )
+        tb.advanced_overrides = list(spec.get("advanced_overrides", []))
         if "discipline" in spec:
             tb.discipline.update(spec["discipline"])
         for t in spec.get("tournaments", []):
@@ -3990,6 +4147,7 @@ def build_rules_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict
         edit_date=spec.get("edit_date"),
         verified_versions=spec.get("verified_versions", ["27.0.0"]),
     )
+    rb.advanced_overrides = list(spec.get("advanced_overrides", []))
     if "discipline" in spec:
         rb.discipline.update(spec["discipline"])
     for tw in spec.get("transfer_windows", []):
@@ -4013,6 +4171,85 @@ def build_rules_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict
     dbc_codec.apply_spec_to_builder(rb.db_patch, spec)
     magic, comp_mode = fmf_pack._parse_mode(mode)
     return rb.write_fmf(out_path, magic=magic, comp_mode=comp_mode)
+
+
+def rules_coverage() -> dict:
+    """Build all built-in presets/examples and report official rule fields not emitted."""
+    import tempfile
+    import collections
+    import fm27_editor_verify
+
+    emitted = set()
+    built = []
+    failed = []
+    specs = []
+    for name in ("pyramid", "relegation_playoff", "split", "staggered_cup", "ucl_swiss", "world_cup"):
+        try:
+            specs.append((name, fm27_editor_verify.generate_preset(name)))
+        except Exception as e:
+            failed.append({"name": name, "error": str(e)})
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for fn in ("csl_cross_year_spec.json", "ai_league_rules_spec.json"):
+        p = os.path.join(base, "examples", fn)
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    specs.append((fn, json.load(f)))
+            except Exception as e:
+                failed.append({"name": fn, "error": str(e)})
+
+    def _walk(x):
+        if isinstance(x, dict):
+            if isinstance(x.get("tag"), str):
+                emitted.add(x["tag"])
+            for v in x.values():
+                _walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                _walk(v)
+
+    with tempfile.TemporaryDirectory() as td:
+        for name, spec in specs:
+            try:
+                out = os.path.join(td, re.sub(r"[^A-Za-z0-9_.-]+", "_", name) + ".fmf")
+                build_rules_from_spec(spec, out, mode="afe0")
+                _walk(dbc_codec.extract_fmf_docs(out)["dbc"]["meta"])
+                built.append(name)
+            except Exception as e:
+                failed.append({"name": name, "error": str(e)})
+
+    schema = load_rules_schema() or {}
+    fields = schema.get("fields", {})
+    feature = []
+    for tag, info in fields.items():
+        src = info.get("source") or ""
+        if "database test" in src:
+            continue
+        if info.get("type") in ("button", "colours_example"):
+            continue
+        feature.append((tag, info))
+    tags4 = [(t, i) for t, i in feature if len(t) == 4]
+    long_ui = [(t, i) for t, i in feature if len(t) != 4]
+    missing4 = [(t, i) for t, i in tags4 if t not in emitted]
+    by_source = collections.Counter(i.get("source") for t, i in missing4)
+    return {
+        "built": built,
+        "failed": failed,
+        "emitted_tag_count": len(emitted),
+        "feature_field_count": len(feature),
+        "tag4_count": len(tags4),
+        "missing_4char_count": len(missing4),
+        "missing_4char": [
+            {"tag": t, "type": i.get("type"), "name": i.get("name"), "source": i.get("source")}
+            for t, i in sorted(missing4, key=lambda x: (x[1].get("source") or "", x[0]))
+        ],
+        "long_ui_count": len(long_ui),
+        "long_ui": [
+            {"name": t, "type": i.get("type"), "label": i.get("name"), "source": i.get("source")}
+            for t, i in long_ui
+        ],
+        "missing_by_source": dict(by_source.most_common()),
+    }
 
 
 def main():
