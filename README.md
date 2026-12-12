@@ -30,7 +30,7 @@
 | `tools/fm27_db_verify.py` | **11 项数据库补丁语义校验器**（无损往返、`dchc`/头部、有符号紧凑整型溢出、表-字段匹配、二进制值类型与引用标签、值域、`ADDR`/`REMR` 生命周期与 UID/`db_id` 一致性、`lsop` 列表结构、实库 SQLite UID 存在性、重复冲突编辑、跨字段一致性 `CA<=PA`/球场容量/日期先后） |
 | `tools/fm27_validate.py` | 零额外依赖的构建前 JSON 规格校验器（校验字段键名、FourCC、表类型、日期/颜色/CA-PA 范围、实库 UID/同名歧义、跨年冬歇期拆分与升降级守恒） |
 | `tools/fm27_ucl_template.py` | 基于已验证 `rlgr + fles` 模板的欧冠（UCL）规则包生成器，支持 `--host-package` 切换宿主国家与 AOM 元数据无损修补 |
-| `tests/test_all.py` | 端到端自动化单元测试套件（47 项测试：容器四模式与多/嵌套目录树打包、有符号整数边界与 U8/U16 负数解码、9 字节 dbc header 校验、AOM 原始字节保留、0x19/0x52 规则组值类型、字符串 `value_type` 与颜色规范化、内置字段目录与编译期类型/表/范围守卫、全套声明式 `edit_players`/`edit_clubs`/`edit_staff`/`edit_stadiums`/`edit_comps`/`edit_nations` 与 `bulk_squad_edits`、跨新建实体 `$ref` 联动、15+ 段全量 Spec 校验、11 项 DB 语义校验器含跨字段一致性正负向测试、重音折叠检索与中英文常用别名、`squad`/`info`/`merge --dedupe`/`diff`/`--dry-run`、无 Editor 27 回退、FM27 新旧版 `lang_db.dat` 国家表解析、UCL 模板宿主重绑、闰年日期、无损 round-trip、新建全实体、租借/未来转会/球衣/附属/死敌/喜恶/履历/语言、附加赛与多分区子联赛、洲际与国际大赛、联赛规则正负向测试、统一 CLI 与 MCP 工具链全测） |
+| `tests/test_all.py` | 端到端自动化单元测试套件（48 项测试：容器四模式与多/嵌套目录树打包、有符号整数边界与 U8/U16 负数解码、9 字节 dbc header 校验、AOM 原始字节保留、0x19/0x52 规则组值类型、字符串 `value_type` 与颜色规范化、内置字段目录与编译期类型/表/范围守卫、全套声明式 `edit_players`/`edit_clubs`/`edit_staff`/`edit_stadiums`/`edit_comps`/`edit_nations` 与 `bulk_squad_edits`、跨新建实体 `$ref` 联动、15+ 段全量 Spec 校验、11 项 DB 语义校验器含跨字段一致性正负向测试、重音折叠检索与中英文常用别名、`squad`/`info`/`merge --dedupe`/`diff`/`--dry-run`、无 Editor 27 回退、FM27 新旧版 `lang_db.dat` 国家表解析、UCL 模板宿主重绑、闰年日期、无损 round-trip、新建全实体、租借/未来转会/球衣/附属/死敌/喜恶/履历/语言、附加赛与多分区子联赛、洲际与国际大赛、联赛规则正负向测试、统一 CLI 与 MCP 工具链全测） |
 
 ## 内置成品示例 (`examples/`)
 
@@ -110,6 +110,11 @@ python fm27.py rules-coverage --json
 #     "overridden_start_year": 2025              # -> OvSY
 #     "fixture_rules": [{"max_subs": 7, "period": 2, "priority": 1, ...}]  # -> SBmx/perd/prio
 #     "divisions": [{"comp": "...", ..., "extra_fields": [{"tag": "colour", "value": "#FF0000"}]}]
+#   高级功能记录（挂在 competition/division 记录上）：
+#     "average_points":                  {"index": 0, "type": 0, "years": 2}          # AFav
+#     "promotion_playoffs":              {"index": 0, "number_promoted_teams": 2, ...} # AFpp
+#     "opening_closing":                 {"index": 0, "comp_1": "...", "comp_2": "...", ...} # AFoc
+#     "fixture_schedule_across_groups":  {"index": 0, "number_matches": 2, "groups": [...]}  # AFgf
 
 # 查询本机 Editor 27 官方 1,347 份赛事规则库（sicomps/comps.dbc）与国家队数基线（basic_comps）
 python fm27.py official --baseline chn

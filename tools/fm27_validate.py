@@ -851,6 +851,70 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
             for dk in ("start_date", "end_date"):
                 if d.get(dk) is not None and not _is_valid_iso_date(d[dk]):
                     _err(f"{p}.{dk}", f"Invalid ISO date: {d[dk]!r}")
+            ap = d.get("average_points")
+            if ap is not None:
+                if not isinstance(ap, dict):
+                    _err(f"{p}.average_points", "must be an object")
+                else:
+                    if not isinstance(ap.get("index", 0), int) or ap.get("index", 0) < 0:
+                        _err(f"{p}.average_points.index", "must be an integer >= 0")
+                    if ap.get("type", 0) not in (0, 1):
+                        _err(f"{p}.average_points.type", "must be 0 (Average Points) or 1 (Summed Points)")
+                    yrs = ap.get("years", 2)
+                    if not isinstance(yrs, int) or not 1 <= yrs <= 4:
+                        _err(f"{p}.average_points.years", f"must be an integer 1..4, got {yrs!r}")
+            pp = d.get("promotion_playoffs")
+            if pp is not None:
+                if not isinstance(pp, dict):
+                    _err(f"{p}.promotion_playoffs", "must be an object")
+                else:
+                    if not isinstance(pp.get("index", 0), int) or pp.get("index", 0) < 0:
+                        _err(f"{p}.promotion_playoffs.index", "must be an integer >= 0")
+                    if pp.get("end_date") is not None and not _is_valid_iso_date(pp["end_date"]):
+                        _err(f"{p}.promotion_playoffs.end_date", f"Invalid ISO date: {pp['end_date']!r}")
+                    nprt = pp.get("number_promoted_teams", 2)
+                    if not isinstance(nprt, int) or not 1 <= nprt <= 3:
+                        _err(f"{p}.promotion_playoffs.number_promoted_teams", f"must be 1..3, got {nprt!r}")
+                    for lk in ("semi_final_legs", "final_legs"):
+                        lv = pp.get(lk, 2 if lk == "semi_final_legs" else 1)
+                        if not isinstance(lv, int) or not 1 <= lv <= 2:
+                            _err(f"{p}.promotion_playoffs.{lk}", f"must be 1..2, got {lv!r}")
+            oc = d.get("opening_closing")
+            if oc is not None:
+                if not isinstance(oc, dict):
+                    _err(f"{p}.opening_closing", "must be an object")
+                else:
+                    for ck in ("comp_1", "comp_2"):
+                        if oc.get(ck) is None:
+                            _err(f"{p}.opening_closing.{ck}", "required")
+                    for dk in ("start_date", "end_date"):
+                        if oc.get(dk) is None:
+                            _err(f"{p}.opening_closing.{dk}", "required")
+                        elif not _is_valid_iso_date(oc[dk]):
+                            _err(f"{p}.opening_closing.{dk}", f"Invalid ISO date: {oc[dk]!r}")
+                    if (
+                        isinstance(oc.get("start_date"), str) and isinstance(oc.get("end_date"), str)
+                        and _is_valid_iso_date(oc["start_date"]) and _is_valid_iso_date(oc["end_date"])
+                        and oc["start_date"] >= oc["end_date"]
+                    ):
+                        _err(f"{p}.opening_closing", "start_date must be earlier than end_date")
+            fg = d.get("fixture_schedule_across_groups")
+            if fg is not None:
+                if not isinstance(fg, dict):
+                    _err(f"{p}.fixture_schedule_across_groups", "must be an object")
+                else:
+                    if not isinstance(fg.get("index", 0), int) or fg.get("index", 0) < 0:
+                        _err(f"{p}.fixture_schedule_across_groups.index", "must be an integer >= 0")
+                    if not isinstance(fg.get("number_matches", 0), int) or fg.get("number_matches", 0) < 0:
+                        _err(f"{p}.fixture_schedule_across_groups.number_matches", "must be an integer >= 0")
+                    for gi, g in enumerate(fg.get("groups") or []):
+                        gp = f"{p}.fixture_schedule_across_groups.groups[{gi}]"
+                        if not isinstance(g, dict):
+                            _err(gp, "must be an object")
+                            continue
+                        for k in ("group_index", "other_group_index", "number_teams", "number_rounds"):
+                            if not isinstance(g.get(k, 0), int) or g.get(k, 0) < 0:
+                                _err(f"{gp}.{k}", "must be an integer >= 0")
             if d.get("sub_divisions"):
                 for si, sd in enumerate(d["sub_divisions"]):
                     if not isinstance(sd, dict) or "comp" not in sd:

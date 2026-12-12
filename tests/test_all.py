@@ -1947,6 +1947,51 @@ class TestAdvancedLeagueRulesAndPresets(unittest.TestCase):
             self.assertTrue(fm27_rules.test_rules(out, run_simulator=False)["ok"])
 
 
+    def test_advanced_feature_records(self):
+        import tempfile
+        import fm27_editor_verify
+        import fm27_rules
+
+        spec = fm27_editor_verify.generate_preset("split")
+        d0 = spec["divisions"][0]
+        d0["average_points"] = {"index": 0, "type": 0, "years": 2}
+        d0["promotion_playoffs"] = {
+            "index": 0, "number_promoted_teams": 2,
+            "semi_final_legs": 2, "final_legs": 1,
+        }
+        d0["opening_closing"] = {
+            "index": 0,
+            "comp_1": spec["divisions"][0]["comp"],
+            "comp_2": spec["divisions"][1]["comp"],
+            "start_date": spec["season_start"],
+            "end_date": spec["season_end"],
+        }
+        d0["fixture_schedule_across_groups"] = {
+            "index": 0, "number_matches": 2,
+            "groups": [{"group_index": 0, "other_group_index": 1,
+                        "number_teams": 4, "number_rounds": 1}],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "advanced_features.fmf")
+            fm27_rules.build_rules_from_spec(spec, out, mode="afe0")
+            bundle = dbc_codec.extract_fmf_docs(out)
+            tags = set()
+
+            def walk(x):
+                if isinstance(x, dict):
+                    if isinstance(x.get("tag"), str):
+                        tags.add(x["tag"])
+                    for v in x.values():
+                        walk(v)
+                elif isinstance(x, list):
+                    for v in x:
+                        walk(v)
+
+            walk(bundle["dbc"]["meta"])
+            for tag in ("AFav", "AFpp", "AFoc", "AFgf", "indx", "gcfp", "gpid", "goid"):
+                self.assertIn(tag, tags)
+            self.assertTrue(fm27_rules.test_rules(out, run_simulator=False)["ok"])
+
 class TestEditorReVerifyModule(unittest.TestCase):
     """Offline & structural unit tests for pure-RE verifier tools/fm27_editor_re_verify.py."""
 

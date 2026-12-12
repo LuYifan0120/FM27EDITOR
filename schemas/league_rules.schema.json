@@ -179,7 +179,55 @@
           "end_date": { "type": "string" },
           "subs_rule_enum": { "type": "integer", "default": 61 },
           "match_days": { "type": "array", "items": { "type": "object" } },
-          "extra_fields": { "$ref": "#/$defs/extra_fields" }
+          "extra_fields": { "$ref": "#/$defs/extra_fields" },
+          "average_points": {
+            "type": "object",
+            "properties": {
+              "index": { "type": "integer", "default": 0 },
+              "type": { "type": "integer", "enum": [0, 1], "default": 0, "description": "0=Average Points, 1=Summed Points" },
+              "years": { "type": "integer", "minimum": 1, "maximum": 4, "default": 2 }
+            }
+          },
+          "promotion_playoffs": {
+            "type": "object",
+            "properties": {
+              "index": { "type": "integer", "default": 0 },
+              "end_date": { "type": "string" },
+              "number_promoted_teams": { "type": "integer", "minimum": 1, "maximum": 3, "default": 2 },
+              "semi_final_legs": { "type": "integer", "minimum": 1, "maximum": 2, "default": 2 },
+              "final_legs": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 }
+            }
+          },
+          "opening_closing": {
+            "type": "object",
+            "required": ["comp_1", "comp_2", "start_date", "end_date"],
+            "properties": {
+              "index": { "type": "integer", "default": 0 },
+              "comp_1": { "type": ["string", "integer"] },
+              "comp_2": { "type": ["string", "integer"] },
+              "start_date": { "type": "string" },
+              "end_date": { "type": "string" }
+            }
+          },
+          "fixture_schedule_across_groups": {
+            "type": "object",
+            "properties": {
+              "index": { "type": "integer", "default": 0 },
+              "number_matches": { "type": "integer", "minimum": 0 },
+              "groups": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "group_index": { "type": "integer", "minimum": 0 },
+                    "other_group_index": { "type": "integer", "minimum": 0 },
+                    "number_teams": { "type": "integer", "minimum": 0 },
+                    "number_rounds": { "type": "integer", "minimum": 0 }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },

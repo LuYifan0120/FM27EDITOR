@@ -512,6 +512,56 @@ def _comp_ref(uid: int) -> list:
     ]
 
 
+def _feature_extra_afav(cfg: dict) -> dict:
+    return {"tag": "AFav", "value_type": "record", "value": [
+        _cint("indx", int(cfg.get("index", 0))),
+        _cint("type", int(cfg.get("type", 0))),
+        _cint("year", int(cfg.get("years", cfg.get("year", 2)))),
+    ]}
+
+
+def _feature_extra_afpp(cfg: dict, default_end: str) -> dict:
+    return {"tag": "AFpp", "value_type": "record", "value": [
+        _cint("indx", int(cfg.get("index", 0))),
+        _date_fld("endt", cfg.get("end_date") or default_end),
+        _cint("nprt", int(cfg.get("number_promoted_teams", 2))),
+        _cint("CSsl", int(cfg.get("semi_final_legs", 2))),
+        _cint("CSfl", int(cfg.get("final_legs", 1))),
+    ]}
+
+
+def _feature_extra_afoc(cfg: dict) -> dict:
+    c1 = cfg.get("comp_1", cfg.get("comp1"))
+    c2 = cfg.get("comp_2", cfg.get("comp2"))
+    if c1 is None or c2 is None:
+        raise ValueError("opening_closing requires comp_1 and comp_2")
+    if not cfg.get("end_date") or not cfg.get("start_date"):
+        raise ValueError("opening_closing requires end_date and start_date")
+    return {"tag": "AFoc", "value_type": "record", "value": [
+        _cint("indx", int(cfg.get("index", 0))),
+        _fld("cmp1", dbc_codec.TYPE_RECORD, _comp_ref(fm27_db_index.resolve_uid("comp", c1))),
+        _date_fld("endt", cfg["end_date"]),
+        _fld("cmp2", dbc_codec.TYPE_RECORD, _comp_ref(fm27_db_index.resolve_uid("comp", c2))),
+        _date_fld("stdt", cfg["start_date"]),
+    ]}
+
+
+def _feature_extra_afgf(cfg: dict) -> dict:
+    items = []
+    for g in cfg.get("groups") or []:
+        items.append(_litem(dbc_codec.TYPE_RECORD, [
+            _cint("gpid", int(g.get("group_index", 0))),
+            _cint("goid", int(g.get("other_group_index", 0))),
+            _cint("ntms", int(g.get("number_teams", 0))),
+            _cint("nrds", int(g.get("number_rounds", 1))),
+        ]))
+    return {"tag": "AFgf", "value_type": "record", "value": [
+        _cint("indx", int(cfg.get("index", 0))),
+        _cint("nmmt", int(cfg.get("number_matches", 0))),
+        _fld("gcfp", dbc_codec.TYPE_LIST, items),
+    ]}
+
+
 def _nation_ref(uid: int) -> list:
     return [
         _fld("id  ", dbc_codec.TYPE_U32, 0x6E617469),  # 'nati'
@@ -1110,7 +1160,9 @@ class LeagueRuleBuilder:
                      start_date: str = None, end_date: str = None,
                      subs_rule_enum: int = 61,
                      lower_comp=None,
-                     match_days: list = None, extra_fields: list = None):
+                     match_days: list = None, extra_fields: list = None,
+                     average_points: dict = None, promotion_playoffs: dict = None,
+                     opening_closing: dict = None, fixture_schedule_across_groups: dict = None):
         comp_uid = fm27_db_index.resolve_uid("comp", comp)
         lower_uid = fm27_db_index.resolve_uid("comp", lower_comp) if lower_comp is not None else None
         # Backward-compat alias: if caller passed relegation_playoff_teams without relegation_playoff_places
@@ -1141,6 +1193,15 @@ class LeagueRuleBuilder:
                 "end_date": sd.get("end_date") or end_date or self.season_end,
                 "match_days": sd.get("match_days") or match_days or [{"day": 7, "time": 1500}],
             })
+        feature_extras = list(extra_fields or [])
+        if average_points is not None:
+            feature_extras.append(_feature_extra_afav(average_points))
+        if promotion_playoffs is not None:
+            feature_extras.append(_feature_extra_afpp(promotion_playoffs, self.season_end))
+        if opening_closing is not None:
+            feature_extras.append(_feature_extra_afoc(opening_closing))
+        if fixture_schedule_across_groups is not None:
+            feature_extras.append(_feature_extra_afgf(fixture_schedule_across_groups))
         self.divisions.append({
             "comp_uid": comp_uid,
             "level": level,
@@ -1173,7 +1234,7 @@ class LeagueRuleBuilder:
             "subs_rule_enum": subs_rule_enum,
             "lower_comp_uid": lower_uid,
             "match_days": match_days or [{"day": 7, "time": 1500}],
-            "extra_fields": list(extra_fields or []),
+            "extra_fields": feature_extras,
         })
 
     def add_cup(self, comp, teams: int = 32, cup_type: int = 2,
