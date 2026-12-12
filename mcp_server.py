@@ -304,6 +304,25 @@ def tool_test_fmf(fmf_path: str, run_simulator: bool = False, check_db_uids: boo
     )
 
 
+def tool_re_verify_fmf(
+    fmf_path: str,
+    timeout: int = 180,
+    run_rules_test: bool = True,
+    skip_offline: bool = False,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Load an .fmf in official Editor 27 via pure in-process RE (no GUI) and run Test Rules."""
+    import fm27_editor_re_verify
+
+    return fm27_editor_re_verify.verify_with_editor_re(
+        fmf_path,
+        timeout=timeout,
+        run_rules_test=run_rules_test,
+        skip_offline=skip_offline,
+        force=force,
+    )
+
+
 def tool_inspect_fmf(fmf_path: str, limit: int = 30) -> Dict[str, Any]:
     """Inspect metadata, summary of DB changes, and rule files inside any .fmf archive."""
     bundle = dbc_codec.extract_fmf_docs(fmf_path)
@@ -414,6 +433,7 @@ def create_mcp_server():
     mcp.tool(name="fm27_merge_db_fmf")(tool_merge_db_fmf)
     mcp.tool(name="fm27_diff_db_fmf")(tool_diff_db_fmf)
     mcp.tool(name="fm27_test_fmf")(tool_test_fmf)
+    mcp.tool(name="fm27_re_verify_fmf")(tool_re_verify_fmf)
     mcp.tool(name="fm27_inspect_fmf")(tool_inspect_fmf)
     mcp.tool(name="fm27_roundtrip_json")(tool_roundtrip_json)
     mcp.tool(name="fm27_official_comp")(tool_official_comp)

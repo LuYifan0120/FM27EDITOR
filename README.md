@@ -17,7 +17,7 @@
 | --- | --- |
 | `fm27.py` | **统一 CLI 入口**（`doctor` / `init` / `find` / `squad` / `info` / `schema` / `validate` / `build` / `merge` / `diff` / `test` / `inspect` / `export-json` / `import-json`），自动探测 Steam 库路径、一键初始化、支持 `--dry-run`、`--dedupe` 与 `--install` |
 | `skills/fm27-editor/SKILL.md` | **标准 Agent Skill**（供 Claude Code / Cursor / Codex / Antigravity 等 Coding Agent 一键加载，按 5 步 SOP 自然语言生成并验证 `.fmf`） |
-| `mcp_server.py` | **极薄 MCP Server**（供 Claude Desktop / Cherry Studio 等无终端聊天客户端直接调用 13 个原子工具，按需 `pip install mcp`） |
+| `mcp_server.py` | **极薄 MCP Server**（供 Claude Desktop / Cherry Studio 等无终端聊天客户端直接调用 16 个原子工具，按需 `pip install mcp`） |
 | `schemas/` | 机器可读 JSON Schema（`db_patch.schema.json` 与 `league_rules.schema.json`），让任意 AI 无需翻源码即可写出 100% 合法规格 |
 | `CLAUDE.md` | 面向外部 AI 开发者的公开版架构地图、二进制不变量红线与改后必跑自检清单 |
 | `tools/fmf_decrypt.py` | `.fmf` 归档解密与解包（支持 `afe.` 模式 `0x00`/`0x03` 与明文 `fmf.`，完整保留递归目录树，可选 `--flat`） |
@@ -30,7 +30,7 @@
 | `tools/fm27_db_verify.py` | **11 项数据库补丁语义校验器**（无损往返、`dchc`/头部、有符号紧凑整型溢出、表-字段匹配、二进制值类型与引用标签、值域、`ADDR`/`REMR` 生命周期与 UID/`db_id` 一致性、`lsop` 列表结构、实库 SQLite UID 存在性、重复冲突编辑、跨字段一致性 `CA<=PA`/球场容量/日期先后） |
 | `tools/fm27_validate.py` | 零额外依赖的构建前 JSON 规格校验器（校验字段键名、FourCC、表类型、日期/颜色/CA-PA 范围、实库 UID/同名歧义、跨年冬歇期拆分与升降级守恒） |
 | `tools/fm27_ucl_template.py` | 基于已验证 `rlgr + fles` 模板的欧冠（UCL）规则包生成器，支持 `--host-package` 切换宿主国家与 AOM 元数据无损修补 |
-| `tests/test_all.py` | 端到端自动化单元测试套件（31 项测试：容器四模式与多/嵌套目录树打包、有符号整数边界与 U8/U16 负数解码、9 字节 dbc header 校验、AOM 原始字节保留、0x19/0x52 规则组值类型、字符串 `value_type` 与颜色规范化、内置字段目录与编译期类型/表/范围守卫、全套声明式 `edit_players`/`edit_clubs`/`edit_staff`/`edit_stadiums`/`edit_comps`/`edit_nations` 与 `bulk_squad_edits`、跨新建实体 `$ref` 联动、15+ 段全量 Spec 校验、11 项 DB 语义校验器含跨字段一致性正负向测试、重音折叠检索与中英文常用别名、`squad`/`info`/`merge --dedupe`/`diff`/`--dry-run`、无 Editor 27 回退、FM27 新旧版 `lang_db.dat` 国家表解析、UCL 模板宿主重绑、闰年日期、无损 round-trip、新建全实体、租借/未来转会/球衣/附属/死敌/喜恶/履历/语言、附加赛与多分区子联赛、洲际与国际大赛、联赛规则正负向测试、统一 CLI 与 MCP 工具链全测） |
+| `tests/test_all.py` | 端到端自动化单元测试套件（40 项测试：容器四模式与多/嵌套目录树打包、有符号整数边界与 U8/U16 负数解码、9 字节 dbc header 校验、AOM 原始字节保留、0x19/0x52 规则组值类型、字符串 `value_type` 与颜色规范化、内置字段目录与编译期类型/表/范围守卫、全套声明式 `edit_players`/`edit_clubs`/`edit_staff`/`edit_stadiums`/`edit_comps`/`edit_nations` 与 `bulk_squad_edits`、跨新建实体 `$ref` 联动、15+ 段全量 Spec 校验、11 项 DB 语义校验器含跨字段一致性正负向测试、重音折叠检索与中英文常用别名、`squad`/`info`/`merge --dedupe`/`diff`/`--dry-run`、无 Editor 27 回退、FM27 新旧版 `lang_db.dat` 国家表解析、UCL 模板宿主重绑、闰年日期、无损 round-trip、新建全实体、租借/未来转会/球衣/附属/死敌/喜恶/履历/语言、附加赛与多分区子联赛、洲际与国际大赛、联赛规则正负向测试、统一 CLI 与 MCP 工具链全测） |
 
 ## 内置成品示例 (`examples/`)
 
@@ -80,8 +80,11 @@ python fm27.py validate examples/csl_cross_year_spec.json
 python fm27.py build examples/test_all_db_features.json out_db.fmf
 python fm27.py build examples/csl_cross_year_spec.json out_csl.fmf --install
 
-# 测试任意 .fmf（11 项 DB 校验或高级规则测试器；--stage-editor 仅暂存不弹窗，--open-editor 安全拉起 Editor 27）
+# 测试任意 .fmf（11 项 DB 校验或高级规则测试器）
 python fm27.py test examples/csl_cross_year.fmf
+# 官方 Editor 27 真机验证：纯逆向进程内加载 + Rules -> Test Rules（零 GUI 自动化，输入始终用临时副本）
+python fm27.py test examples/csl_cross_year.fmf --re-verify --re-timeout 180
+python tools/fm27_editor_re_verify.py examples/csl_cross_year.fmf
 python fm27.py inspect examples/test_all_db_features.fmf --limit 30
 
 # 生成内置高级联赛/大赛规则预设（支持德甲式升降级附加赛、分轮次足协杯、36 队新版欧冠瑞士轮、世界杯三四名决赛等）
@@ -108,6 +111,8 @@ python fm27.py import-json dump.json repacked.fmf --mode afe0
   ```bash
   pip install mcp
   ```
+  MCP 工具 `fm27_re_verify_fmf` 可在纯聊天客户端直接触发上述官方 Editor 27 纯逆向真机验证。
+
   在客户端 MCP 配置中加入：
   ```json
   {

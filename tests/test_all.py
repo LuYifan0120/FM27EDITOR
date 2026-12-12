@@ -1879,5 +1879,95 @@ class TestAdvancedLeagueRulesAndPresets(unittest.TestCase):
             self.assertEqual(b_res["nation_uid"], 110)
 
 
+class TestEditorReVerifyModule(unittest.TestCase):
+    """Offline & structural unit tests for pure-RE verifier tools/fm27_editor_re_verify.py."""
+
+    def test_zero_gui_automation_and_inner_payload_inspection(self):
+        import fm27_editor_re_verify
+
+        src_path = os.path.join(REPO_ROOT, "tools", "fm27_editor_re_verify.py")
+        with open(src_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        # Strip module docstring comments when checking executable statements
+        code_body = src.split('"""', 2)[-1]
+        for forbidden in ("SendMessageW", "PostMessageW", "WM_LBUTTONDOWN", "SetCursorPos", "mouse_event", "RapidOCR", "BitBlt"):
+            self.assertNotIn(forbidden, code_body, f"GUI automation primitive {forbidden!r} must not appear in fm27_editor_re_verify.py")
+
+        stem, ext = fm27_editor_re_verify._inspect_fmf_inner_payload(
+            os.path.join(REPO_ROOT, "examples", "csl_cross_year.fmf")
+        )
+        self.assertTrue(len(stem) > 0)
+        self.assertEqual(ext, ".dbc")
+
+        stem2, ext2 = fm27_editor_re_verify._inspect_fmf_inner_payload(
+            os.path.join(REPO_ROOT, "examples", "ai_league_rules.fmf")
+        )
+        self.assertTrue(len(stem2) > 0)
+        self.assertEqual(ext2, ".dbc")
+
+    def test_missing_file_and_offline_fast_fail_schema(self):
+        import fm27_editor_re_verify
+
+        required_keys = {"ok", "load_ok", "test_rules_ok", "activated_leagues", "editor_messages", "elapsed_sec"}
+
+        missing = fm27_editor_re_verify.verify_with_editor_re(
+            os.path.join(REPO_ROOT, "examples", "__nonexistent__.fmf")
+        )
+        if sys.platform == "win32":
+            self.assertTrue(required_keys.issubset(missing.keys()))
+            self.assertFalse(missing["ok"])
+            self.assertFalse(missing["load_ok"])
+            self.assertIn("not found", missing["error"].lower())
+
+        # Corrupt a rule package (remove required stage 'tems') -> offline fast-fail without launching Editor 27
+        csl_path = os.path.join(REPO_ROOT, "examples", "ai_league_rules.fmf")
+        bundle = dbc_codec.extract_fmf_docs(csl_path)
+        fles = {f["tag"]: f for f in bundle["dbc"]["meta"]}["fles"]["value"]
+        s0 = {f["tag"]: f for f in fles[1]["value"]}["stgs"]["value"][0]["value"]
+        s0[:] = [f for f in s0 if f["tag"] != "tems"]
+        with tempfile.TemporaryDirectory() as td:
+            bad_fmf = os.path.join(td, "bad_offline.fmf")
+            dbc_codec.pack_from_lossless_json(bundle, bad_fmf)
+            res = fm27_editor_re_verify.verify_with_editor_re(bad_fmf)
+            if sys.platform == "win32":
+                self.assertTrue(required_keys.issubset(res.keys()))
+                self.assertFalse(res["ok"])
+                self.assertFalse(res["load_ok"])
+                self.assertFalse(res["test_rules_ok"])
+                self.assertFalse(res.get("offline_ok", True))
+                self.assertTrue(any("[offline-rules]" in m for m in res["editor_messages"]))
+
+    def test_preferences_backup_and_restore(self):
+        import fm27_editor_re_verify
+
+        with tempfile.TemporaryDirectory() as appdata_sim:
+            prefs_v2 = os.path.join(appdata_sim, "Preferences", "version 2")
+            os.makedirs(prefs_v2)
+            p_xml = os.path.join(prefs_v2, "last_save_folder_v2.xml")
+            with open(p_xml, "w", encoding="utf-8") as f:
+                f.write("<orig/>")
+            bak = fm27_editor_re_verify._backup_preferences(appdata_sim)
+            self.assertIsNotNone(bak)
+            # Mutate + add extra file
+            with open(p_xml, "w", encoding="utf-8") as f:
+                f.write("<mutated/>")
+            extra_xml = os.path.join(prefs_v2, "extra_temp.xml")
+            with open(extra_xml, "w", encoding="utf-8") as f:
+                f.write("<extra/>")
+            fm27_editor_re_verify._restore_preferences(bak)
+            with open(p_xml, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "<orig/>")
+            self.assertFalse(os.path.exists(extra_xml))
+
+    def test_mcp_tool_missing_file(self):
+        import mcp_server
+
+        res = mcp_server.tool_re_verify_fmf(
+            os.path.join(REPO_ROOT, "examples", "__nonexistent__.fmf")
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn("not found", res["error"].lower())
+
+
 if __name__ == "__main__":
     unittest.main()

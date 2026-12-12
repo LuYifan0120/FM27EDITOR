@@ -1,0 +1,897 @@
+"""Pure Reverse-Engineered Official Editor 27 Verifier (Zero GUI Automation).
+
+Loads a target ``.fmf`` editor-data patch into the installed Football Manager 27
+Editor (``editor.exe``, Build 2531741, x64 native C++) and executes the official
+``Rules -> Test Rules`` engine completely in-process via Frida, without any GUI
+automation (no mouse clicks, no ``SendMessage``/``PostMessage`` window messages,
+no screenshots/OCR, no binary/memory patching of ``editor.exe``, and no
+modification of the user's ``Documents/.../editor data`` directory).
+
+Reverse-engineered internal architecture (ImageBase ``0x140000000``):
+  * ``editor.exe`` separates the OS Win32 window pump thread from the
+    ``sitoolkit`` engine/database thread (which owns ``gs:[0x58]`` engine TLS).
+  * At startup, single-DB auto-load dispatches ``lddc`` (``0x6c646463``) to
+    ``MAIN_PANEL::on_lddc`` (``0x140044F40``) on the ``sitoolkit`` engine thread.
+  * When ``0x140044F40`` finishes (``onLeave``), the base database ``2700_fm``
+    is ready and execution is guaranteed to be on the ``sitoolkit`` engine thread
+    with valid ``CONTROLS_PANEL*`` (vtable ``0x141B4EA28``) and ``MAIN_PANEL*``
+    (vtable ``0x141B4DBF8``).
+  * Native ``.fmf`` mounting & loading (bypasses ``ADD_ON_MANAGER_DIALOG``):
+      1. ``0x1405F87C0`` + ``0x140853A50`` + ``0x140852890`` resolves the
+         parent directory into a disk ``FOLDER_ITEM*``.
+      2. ``disk_folder->vtable[0xD0/8]`` resolves the ``.fmf`` ``FILE_ITEM*``.
+      3. ``0x140F13C20(&arch_folder, &fmf_item, *[0x1420FCD68])`` natively
+         decrypts (``afe.`` AES-128-CTR) and mounts the ``.fmf`` archive as an
+         ``ARCHIVE_FOLDER_ITEM*`` (vtable ``0x141D678E8``).
+      4. Constructs a ``lodc`` (``0x6c6f6463``) ``EVENT`` with ``sfol``,
+         ``sfil`` (inner ``.dbc``/``.xml`` stem), ``styp`` (``".dbc"``/``".xml"``),
+         ``arCF`` (full ``.fmf`` path), ``merg=0``, ``impx=0`` and invokes
+         ``CONTROLS_PANEL::on_lodc`` (``0x140055E60``).
+  * Native ``Rules -> Test Rules``:
+      - Basic/Nation/Continental/International rule groups (``0x140114490 != 0``):
+        constructs ``tsan`` (``0x7473616e``) with ``unid=-1, levl=-1`` (Test All
+        Divisions) and calls ``MAIN_PANEL::on_tsan_tsar`` (``0x140047BC0``),
+        which loops ``0x14004D430`` across all levels in the rule group.
+      - Advanced-only rules (``0x140114430 != 0``): calls ``MAIN_PANEL::on_tsrl``
+        (``0x1400473D0``) followed by ``CTcb`` (``0x43546362``, Create New Test +
+        Run To Date) on ``CONTROLS_PANEL::handle_event`` (``0x140053F20``).
+      - Modal dialogs (``0x1400CABD0``) and rule-error notifications
+        (``0x140020E70``, detail string at ``*([0x1420F7A50]+8)``) are captured
+        in memory so execution never blocks on UI popups.
+"""
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import dbc_codec
+import fm27_db_index
+import fm27_db_verify
+import fm27_editor_verify
+import fm27_rules
+import fmf_decrypt
+
+
+FRIDA_AGENT_JS_TEMPLATE = r"""
+const CONFIG = __CONFIG_JSON__;
+
+const mod = Process.getModuleByName("editor.exe");
+const base = mod.base;
+function va(addr) {
+    return base.add(ptr(addr).sub(ptr("0x140000000")));
+}
+function readSiStr(strObjPtr) {
+    try {
+        if (strObjPtr.isNull()) return "";
+        const p = strObjPtr.readPointer();
+        if (p.isNull()) return "";
+        const len = p.readU32();
+        if (len === 0 || len > 0x100000) return "";
+        return p.add(4).readUtf8String(len) || "";
+    } catch (e) {
+        return "";
+    }
+}
+
+// Engine string & filesystem constructors
+const fn_str_from_cstr  = new NativeFunction(va("0x1405f87c0"), "pointer", ["pointer", "pointer", "int32"]);
+const fn_str_copy       = new NativeFunction(va("0x1400106b0"), "pointer", ["pointer", "pointer"]);
+const fn_str_dtor       = new NativeFunction(va("0x1400103f0"), "void",    ["pointer"]);
+
+const fn_path_from_str  = new NativeFunction(va("0x140853a50"), "pointer", ["pointer", "pointer", "uint32"]);
+const fn_dir_to_folder  = new NativeFunction(va("0x140852890"), "pointer", ["pointer", "pointer"]);
+const fn_filename_ctor  = new NativeFunction(va("0x1408592b0"), "pointer", ["pointer", "pointer"]);
+const fn_filetype_ctor  = new NativeFunction(va("0x1406ae3a0"), "pointer", ["pointer", "pointer"]);
+const fn_mount_fmf      = new NativeFunction(va("0x140f13c20"), "pointer", ["pointer", "pointer", "pointer"]);
+
+// Event / Record / Value constructors
+const fn_event_ctor     = new NativeFunction(va("0x1400b9400"), "pointer", ["pointer", "uint32", "uint32"]);
+const fn_rec_dtor       = new NativeFunction(va("0x1405fded0"), "void",    ["pointer"]);
+const fn_rec_set_prop   = new NativeFunction(va("0x1405ff070"), "void",    ["pointer", "uint32", "pointer"]);
+const fn_rec_has_prop   = new NativeFunction(va("0x1405ff3b0"), "uint8",   ["pointer", "uint32"]);
+const fn_rec_get_prop   = new NativeFunction(va("0x1405ff420"), "pointer", ["pointer", "uint32"]);
+
+const fn_val_from_bool  = new NativeFunction(va("0x1405e2e80"), "pointer", ["pointer", "uint8"]);
+const fn_val_from_i32   = new NativeFunction(va("0x1405e2fd0"), "pointer", ["pointer", "int32"]);
+const fn_val_from_str   = new NativeFunction(va("0x1405e3120"), "pointer", ["pointer", "pointer"]);
+const fn_val_to_str     = new NativeFunction(va("0x1405e38e0"), "pointer", ["pointer", "pointer"]);
+const fn_val_dtor       = new NativeFunction(va("0x1405e2cc0"), "void",    ["pointer"]);
+
+const fn_folder_val_mgr = new NativeFunction(va("0x140858240"), "pointer", []);
+const fn_folder_to_val  = new NativeFunction(va("0x140858310"), "void",    ["pointer", "pointer", "pointer"]);
+
+// Handlers & state queries
+const fn_on_lodc        = new NativeFunction(va("0x140055e60"), "uint8",   ["pointer", "pointer"]);
+const fn_on_tsan        = new NativeFunction(va("0x140047bc0"), "uint8",   ["pointer", "pointer"]);
+const fn_on_tsrl        = new NativeFunction(va("0x1400473d0"), "uint8",   ["pointer"]);
+const fn_controls_ev    = new NativeFunction(va("0x140053f20"), "uint8",   ["pointer", "uint32", "pointer"]);
+const fn_store_err_msg  = new NativeFunction(va("0x14010ea90"), "void",    ["pointer", "pointer"]);
+
+const fn_db_change_cnt  = new NativeFunction(va("0x14002d170"), "uint64",  ["pointer"]);
+const fn_get_rule_group = new NativeFunction(va("0x140114490"), "pointer", ["pointer"]);
+const fn_get_adv_rules  = new NativeFunction(va("0x140114430"), "pointer", ["pointer"]);
+const fn_has_cont_rules = new NativeFunction(va("0x140127930"), "uint8",   ["pointer"]);
+const fn_has_intl_rules = new NativeFunction(va("0x1401279a0"), "uint8",   ["pointer"]);
+const fn_get_divisions  = new NativeFunction(va("0x140127310"), "void",    ["pointer", "pointer"]);
+
+let controlsPanel = ptr(0);
+let mainPanel = ptr(0);
+let triggered = false;
+const modalBoxes = [];
+const ruleTestErrors = [];
+
+function allocSiStr(jsStr) {
+    const cstr = Memory.allocUtf8String(jsStr);
+    const s = Memory.alloc(16);
+    s.writePointer(ptr(0));
+    fn_str_from_cstr(s, cstr, -1);
+    return { s, cstr };
+}
+
+// Non-blocking modal message box probe (0x1400CABD0)
+Interceptor.replace(va("0x1400CABD0"), new NativeCallback(function (panel, targetId, recPtr) {
+    let title = "";
+    let text = "";
+    try {
+        if (!recPtr.isNull()) {
+            const tmp = Memory.alloc(16);
+            if (fn_rec_has_prop(recPtr, 0x7469746c)) {
+                tmp.writePointer(ptr(0));
+                fn_val_to_str(fn_rec_get_prop(recPtr, 0x7469746c), tmp);
+                title = readSiStr(tmp);
+                fn_str_dtor(tmp);
+            }
+            if (fn_rec_has_prop(recPtr, 0x74657874)) {
+                tmp.writePointer(ptr(0));
+                fn_val_to_str(fn_rec_get_prop(recPtr, 0x74657874), tmp);
+                text = readSiStr(tmp);
+                fn_str_dtor(tmp);
+            }
+        }
+    } catch (e) {
+        text = "<modal_parse_error:" + e + ">";
+    }
+    modalBoxes.push({ title, text });
+    return targetId;
+}, "uint64", ["pointer", "uint64", "pointer"]));
+
+// Rule test failure sink probe (0x140020E70: captures title + *([0x1420F7A50]+8) detail string)
+Interceptor.replace(va("0x140020E70"), new NativeCallback(function (compEd, titleStrPtr) {
+    let title = "";
+    let detail = "";
+    try {
+        title = readSiStr(titleStrPtr);
+        const errGlobal = va("0x1420f7a50").readPointer();
+        if (!errGlobal.isNull()) {
+            const detailStrPtr = errGlobal.add(8).readPointer();
+            if (!detailStrPtr.isNull()) {
+                detail = readSiStr(detailStrPtr);
+            }
+            if (!detail) {
+                detail = readSiStr(errGlobal.add(8));
+            }
+        }
+    } catch (e) {
+        detail = "<rule_err_parse_error:" + e + ">";
+    }
+    ruleTestErrors.push({ title, detail });
+    try {
+        fn_store_err_msg(compEd, titleStrPtr);
+    } catch (e) {}
+}, "void", ["pointer", "pointer"]));
+
+// Passively capture live panel pointers during engine startup events
+Interceptor.attach(va("0x140053F20"), {
+    onEnter(args) {
+        if (controlsPanel.isNull()) {
+            controlsPanel = args[0];
+        }
+    }
+});
+
+Interceptor.attach(va("0x1400436B0"), {
+    onEnter(args) {
+        if (mainPanel.isNull()) {
+            mainPanel = args[0];
+        }
+    }
+});
+
+function executeInProcessVerification() {
+    try {
+        if (controlsPanel.isNull() || mainPanel.isNull()) {
+            throw new Error("Engine panels were not initialized before database load finished.");
+        }
+
+        // 1. Resolve parent directory FOLDER_ITEM
+        const dirStr = allocSiStr(CONFIG.dir_path);
+        const pathObj = Memory.alloc(16);
+        fn_path_from_str(pathObj, dirStr.s, 0);
+        const pathCopy = Memory.alloc(16);
+        pathCopy.writePointer(ptr(0));
+        fn_str_copy(pathCopy, pathObj);
+
+        const diskFolderSlot = Memory.alloc(16);
+        diskFolderSlot.writePointer(ptr(0));
+        fn_dir_to_folder(diskFolderSlot, pathCopy);
+        const diskFolderPtr = diskFolderSlot.readPointer();
+        if (diskFolderPtr.isNull()) {
+            throw new Error("Editor filesystem failed to resolve folder: " + CONFIG.dir_path);
+        }
+
+        // 2. Resolve .fmf FILE_ITEM
+        const fmfStemStr = allocSiStr(CONFIG.fmf_stem);
+        const fmfStemFn = Memory.alloc(16);
+        fn_filename_ctor(fmfStemFn, fmfStemStr.s);
+
+        const fmfExtStr = allocSiStr(CONFIG.fmf_ext);
+        const fmfExtFt = Memory.alloc(16);
+        fn_filetype_ctor(fmfExtFt, fmfExtStr.s);
+
+        const fmfFileItemSlot = Memory.alloc(16);
+        fmfFileItemSlot.writePointer(ptr(0));
+        const vtGetFile = new NativeFunction(
+            diskFolderPtr.readPointer().add(0xd0).readPointer(),
+            "pointer",
+            ["pointer", "pointer", "pointer", "pointer"]
+        );
+        vtGetFile(diskFolderPtr, fmfFileItemSlot, fmfStemFn, fmfExtFt);
+        if (fmfFileItemSlot.readPointer().isNull()) {
+            throw new Error("Editor filesystem failed to open FMF file item: " + CONFIG.fmf_stem + CONFIG.fmf_ext);
+        }
+
+        // 3. Mount .fmf archive natively into ARCHIVE_FOLDER_ITEM (vtable 0x141D678E8)
+        const cryptoCtx = va("0x1420fcd68").readPointer();
+        const archiveFolderSlot = Memory.alloc(16);
+        archiveFolderSlot.writePointer(ptr(0));
+        fn_mount_fmf(archiveFolderSlot, fmfFileItemSlot, cryptoCtx);
+        if (archiveFolderSlot.readPointer().isNull()) {
+            throw new Error("Official Editor 27 rejected FMF container header/encryption: " + CONFIG.fmf_path);
+        }
+
+        // 4. Construct 'lodc' event and invoke CONTROLS_PANEL::on_lodc (0x140055E60)
+        const lodcEv = Memory.alloc(256);
+        fn_event_ctor(lodcEv, 0x6c6f6463, 0);
+        const val = Memory.alloc(64);
+
+        fn_folder_to_val(fn_folder_val_mgr(), val, archiveFolderSlot);
+        fn_rec_set_prop(lodcEv, 0x73666f6c, val);
+        fn_val_dtor(val);
+
+        const innerStemStr = allocSiStr(CONFIG.inner_stem);
+        fn_val_from_str(val, innerStemStr.s);
+        fn_rec_set_prop(lodcEv, 0x7366696c, val);
+        fn_val_dtor(val);
+
+        const innerExtStr = allocSiStr(CONFIG.inner_ext);
+        fn_val_from_str(val, innerExtStr.s);
+        fn_rec_set_prop(lodcEv, 0x73747970, val);
+        fn_val_dtor(val);
+
+        const arcfStr = allocSiStr(CONFIG.fmf_path);
+        fn_val_from_str(val, arcfStr.s);
+        fn_rec_set_prop(lodcEv, 0x61724346, val);
+        fn_val_dtor(val);
+
+        fn_val_from_bool(val, 0);
+        fn_rec_set_prop(lodcEv, 0x6d657267, val);
+        fn_val_dtor(val);
+
+        fn_val_from_bool(val, 0);
+        fn_rec_set_prop(lodcEv, 0x696d7078, val);
+        fn_val_dtor(val);
+
+        const boxesBeforeLoad = modalBoxes.length;
+        const onLodcRet = fn_on_lodc(controlsPanel, lodcEv);
+        fn_rec_dtor(lodcEv);
+
+        const compEditor = va("0x14205eb98").readPointer();
+        const dbChanges = Number(fn_db_change_cnt(compEditor).toString());
+        const ruleGroup = fn_get_rule_group(compEditor);
+        const advRules = fn_get_adv_rules(compEditor);
+        const hasCont = fn_has_cont_rules(compEditor);
+        const hasIntl = fn_has_intl_rules(compEditor);
+        const loadModalBoxes = modalBoxes.slice(boxesBeforeLoad);
+
+        let divCount = 0;
+        if (!ruleGroup.isNull()) {
+            const divVec = Memory.alloc(32);
+            divVec.writePointer(ptr(0));
+            divVec.add(8).writePointer(ptr(0));
+            divVec.add(16).writePointer(ptr(0));
+            fn_get_divisions(compEditor, divVec);
+            divCount = divVec.add(8).readPointer().sub(divVec.readPointer()).toInt32() / 8;
+        }
+
+        const hasRulesInEditor = (!ruleGroup.isNull()) || (!advRules.isNull()) || (hasCont !== 0) || (hasIntl !== 0);
+        const loadSucceeded = (onLodcRet === 1) && (loadModalBoxes.length === 0) && (hasRulesInEditor || dbChanges > 0 || CONFIG.allow_empty_patch);
+
+        // 5. Execute official Rules -> Test Rules in-process
+        let testBranch = "skipped";
+        let testCallRet = 0;
+        let testerErrVecCount = 0;
+        const boxesBeforeTest = modalBoxes.length;
+
+        if (loadSucceeded && CONFIG.run_rules_test && hasRulesInEditor) {
+            if (!ruleGroup.isNull()) {
+                testBranch = "tsan_all";
+                const tsanEv = Memory.alloc(256);
+                fn_event_ctor(tsanEv, 0x7473616e, 0);
+
+                fn_val_from_i32(val, -1);
+                fn_rec_set_prop(tsanEv, 0x756e6964, val);
+                fn_val_dtor(val);
+
+                fn_val_from_i32(val, -1);
+                fn_rec_set_prop(tsanEv, 0x6c65766c, val);
+                fn_val_dtor(val);
+
+                testCallRet = fn_on_tsan(mainPanel, tsanEv);
+                fn_rec_dtor(tsanEv);
+            } else {
+                testBranch = "tsrl_advanced";
+                testCallRet = fn_on_tsrl(mainPanel);
+                if (modalBoxes.length === boxesBeforeTest && ruleTestErrors.length === 0) {
+                    const ctcbEv = Memory.alloc(256);
+                    fn_event_ctor(ctcbEv, 0x43546362, 0);
+                    fn_controls_ev(controlsPanel, 0x43546362, ctcbEv);
+                    fn_rec_dtor(ctcbEv);
+                }
+            }
+
+            const tester = va("0x14205ee00").readPointer();
+            if (!tester.isNull()) {
+                const errBegin = tester.add(0x10).readPointer();
+                const errEnd = tester.add(0x18).readPointer();
+                testerErrVecCount = errEnd.sub(errBegin).toInt32() / 8;
+            }
+        }
+
+        const testModalBoxes = modalBoxes.slice(boxesBeforeTest);
+
+        send({
+            event: "re_verify_done",
+            on_lodc_ret: onLodcRet,
+            load_succeeded: loadSucceeded,
+            db_changes: dbChanges,
+            has_rules_in_editor: hasRulesInEditor,
+            division_count: divCount,
+            test_branch: testBranch,
+            test_call_ret: testCallRet,
+            tester_err_vec_count: testerErrVecCount,
+            load_modal_boxes: loadModalBoxes,
+            test_modal_boxes: testModalBoxes,
+            rule_test_errors: ruleTestErrors
+        });
+    } catch (err) {
+        send({
+            event: "re_verify_error",
+            error: String(err),
+            stack: err.stack || "",
+            modal_boxes: modalBoxes,
+            rule_test_errors: ruleTestErrors
+        });
+    }
+}
+
+// Run on the sitoolkit engine thread immediately after startup base DB load finishes
+Interceptor.attach(va("0x140044F40"), {
+    onLeave(retval) {
+        if (!triggered) {
+            triggered = true;
+            executeInProcessVerification();
+        }
+    }
+});
+"""
+
+
+def _require_windows() -> Optional[str]:
+    if sys.platform != "win32":
+        return "Official Editor 27 in-process verification requires Windows."
+    return None
+
+
+def _editor_appdata_dir() -> Optional[str]:
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        return None
+    d = os.path.join(local, "Sports Interactive", "Editor 27")
+    return d if os.path.isdir(d) else None
+
+
+def _read_text(path: Optional[str]) -> str:
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _inspect_fmf_inner_payload(fmf_path: str) -> Tuple[str, str]:
+    """Return ``(inner_stem, inner_ext_with_dot)`` of the primary ``.dbc``/``.xml`` inside ``fmf_path``."""
+    with tempfile.TemporaryDirectory(prefix="fm27_re_inspect_") as td:
+        with contextlib.redirect_stdout(io.StringIO()):
+            fmf_decrypt.extract_archive(fmf_path, td)
+        for root, _dirs, files in os.walk(td):
+            for fn in sorted(files):
+                rel = os.path.relpath(os.path.join(root, fn), td).replace("\\", "/")
+                if rel.lower().startswith("_data/"):
+                    continue
+                stem, ext = os.path.splitext(fn)
+                if ext.lower() in (".dbc", ".xml"):
+                    return stem, ext.lower()
+    raise ValueError(f"No .dbc or .xml editor-data payload found inside FMF archive: {fmf_path}")
+
+
+def _backup_preferences(appdata_dir: Optional[str]) -> Optional[Tuple[str, str]]:
+    """Snapshot ``Preferences/version 2`` to a temp folder so the verifier leaves zero preference drift."""
+    if not appdata_dir:
+        return None
+    prefs_dir = os.path.join(appdata_dir, "Preferences", "version 2")
+    if not os.path.isdir(prefs_dir):
+        return None
+    tmp_backup = tempfile.mkdtemp(prefix="fm27_prefs_bak_")
+    snap = os.path.join(tmp_backup, "version 2")
+    shutil.copytree(prefs_dir, snap)
+    return prefs_dir, tmp_backup
+
+
+def _restore_preferences(backup_info: Optional[Tuple[str, str]]) -> None:
+    if not backup_info:
+        return
+    prefs_dir, tmp_backup = backup_info
+    snap = os.path.join(tmp_backup, "version 2")
+    try:
+        if os.path.isdir(snap):
+            os.makedirs(prefs_dir, exist_ok=True)
+            snap_names = set(os.listdir(snap))
+            for cur in list(os.listdir(prefs_dir)):
+                cur_p = os.path.join(prefs_dir, cur)
+                if cur not in snap_names and os.path.isfile(cur_p):
+                    try:
+                        os.remove(cur_p)
+                    except OSError:
+                        pass
+            for name in snap_names:
+                src = os.path.join(snap, name)
+                dst = os.path.join(prefs_dir, name)
+                if os.path.isfile(src):
+                    shutil.copy2(src, dst)
+    except OSError:
+        pass
+    finally:
+        shutil.rmtree(tmp_backup, ignore_errors=True)
+
+
+def _ensure_pid_terminated(proc: Optional[subprocess.Popen]) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _run_editor_frida_once(
+    ed_exe: str,
+    agent_js: str,
+    timeout: float,
+) -> Tuple[Optional[Dict[str, Any]], Optional[int], bool]:
+    """Spawn ``editor.exe`` minimized-no-activate, inject ``agent_js``, and return ``(payload, exit_code, timed_out)``."""
+    import frida
+
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 7  # SW_SHOWMINNOACTIVE: never steals focus
+
+    state: Dict[str, Any] = {"done": False, "payload": None}
+    proc = subprocess.Popen(
+        [ed_exe, "-force_windowed"],
+        cwd=os.path.dirname(ed_exe),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        startupinfo=si,
+    )
+    session = None
+    timed_out = False
+    try:
+        # Poll briefly until process initializes main modules before attaching
+        attach_deadline = time.time() + 8.0
+        last_err = None
+        while time.time() < attach_deadline:
+            if proc.poll() is not None:
+                return None, proc.returncode, False
+            try:
+                session = frida.attach(proc.pid)
+                break
+            except Exception as e:
+                last_err = e
+                time.sleep(0.2)
+        if session is None:
+            return {"event": "re_verify_error", "error": f"Frida failed to attach to editor.exe: {last_err}"}, proc.poll(), False
+
+        script = session.create_script(agent_js)
+
+        def _on_message(msg: Dict[str, Any], _data: Any) -> None:
+            if msg.get("type") == "send":
+                p = msg.get("payload") or {}
+                if p.get("event") in ("re_verify_done", "re_verify_error"):
+                    state["payload"] = p
+                    state["done"] = True
+            elif msg.get("type") == "error":
+                state["payload"] = {
+                    "event": "re_verify_error",
+                    "error": msg.get("description") or str(msg),
+                    "stack": msg.get("stack", ""),
+                }
+                state["done"] = True
+
+        script.on("message", _on_message)
+        script.load()
+
+        deadline = time.time() + timeout
+        while time.time() < deadline and not state["done"]:
+            if proc.poll() is not None:
+                break
+            time.sleep(0.2)
+        if not state["done"] and proc.poll() is None:
+            timed_out = True
+        return state["payload"], proc.poll(), timed_out
+    finally:
+        try:
+            if session is not None:
+                session.detach()
+        except Exception:
+            pass
+        _ensure_pid_terminated(proc)
+
+
+def verify_with_editor_re(
+    fmf_path: str,
+    timeout: int = 180,
+    run_rules_test: bool = True,
+    skip_offline: bool = False,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Verify an ``.fmf`` patch in official Editor 27 via pure in-process RE calls (zero GUI automation)."""
+    started = time.time()
+
+    def _fail(
+        reason: str,
+        *,
+        load_ok: bool = False,
+        test_rules_ok: Optional[bool] = False,
+        activated_leagues: Optional[List[str]] = None,
+        editor_messages: Optional[List[str]] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        msgs = list(editor_messages or [])
+        if reason and reason not in msgs:
+            msgs.insert(0, reason)
+        out: Dict[str, Any] = {
+            "ok": False,
+            "load_ok": bool(load_ok),
+            "test_rules_ok": test_rules_ok,
+            "activated_leagues": list(activated_leagues or []),
+            "editor_messages": msgs,
+            "error": reason,
+            "elapsed_sec": round(time.time() - started, 2),
+        }
+        if extra:
+            out.update(extra)
+        return out
+
+    win_err = _require_windows()
+    if win_err:
+        return _fail(win_err)
+
+    if not fmf_path or not os.path.isfile(fmf_path):
+        return _fail(f"FMF file not found: {fmf_path}")
+    abs_fmf = os.path.abspath(fmf_path)
+
+    try:
+        import frida  # noqa: F401
+    except ImportError as e:
+        return _fail(f"Python 'frida' package is required for in-process RE verification: {e}")
+
+    # 1. Inspect FMF archive & run fast offline verification first (unless skip_offline=True).
+    try:
+        inner_stem, inner_ext = _inspect_fmf_inner_payload(abs_fmf)
+    except Exception as e:
+        return _fail(f"Failed to parse FMF archive container: {e}")
+
+    has_rules = False
+    offline_ok = None
+    db_report = None
+    rule_report = None
+    try:
+        bundle = dbc_codec.extract_fmf_docs(abs_fmf)
+        meta = {f["tag"]: f for f in bundle["dbc"]["meta"]}
+        has_rules = bool(meta.get("fles", {}).get("value")) or any(k in meta for k in ("rlgr", "ctrl", "inrl"))
+        allow_empty_patch = len(bundle["dbc"].get("changes", [])) == 0 and not has_rules
+    except Exception as e:
+        if not skip_offline:
+            return _fail(f"Offline DBC extraction failed: {e}")
+        allow_empty_patch = False
+
+    if not skip_offline:
+        db_report = fm27_db_verify.verify_db_patch(abs_fmf, check_db_uids=True, run_simulator=True)
+        rule_report = fm27_rules.test_rules(abs_fmf, run_simulator=True) if has_rules else None
+        offline_ok = bool(db_report["ok"] and (rule_report["ok"] if rule_report is not None else True))
+        if not offline_ok:
+            off_msgs: List[str] = []
+            for err in db_report.get("errors", []):
+                msg = err.get("message") if isinstance(err, dict) else str(err)
+                off_msgs.append(f"[offline-db] {msg}")
+            if rule_report:
+                for err in rule_report.get("errors", []):
+                    msg = err.get("message") if isinstance(err, dict) else str(err)
+                    off_msgs.append(f"[offline-rules] {msg}")
+            return _fail(
+                "Offline verification failed; Editor 27 was not launched.",
+                load_ok=False,
+                test_rules_ok=False if has_rules else None,
+                editor_messages=off_msgs,
+                extra={
+                    "mode": "rules" if has_rules else "db_only",
+                    "offline_ok": False,
+                    "db_report": db_report,
+                    "rule_report": rule_report,
+                },
+            )
+
+    # 2. Locate Editor 27 & guard running processes.
+    paths = fm27_db_index.detect_fm27_paths()
+    ed_exe = paths.get("editor_exe") or (
+        os.path.join(paths["editor_root"], "editor.exe") if paths.get("editor_root") else None
+    )
+    if not ed_exe or not os.path.isfile(ed_exe):
+        return _fail("Official Football Manager 27 Editor executable (editor.exe) not found.")
+
+    procs = fm27_editor_verify.check_fm_processes()
+    if not force and procs["fm27_running"]:
+        return _fail("FM27 game is currently running; pass --force to allow launching Editor 27.", extra={"processes": procs})
+    if not force and procs["editor_running"]:
+        return _fail("Editor 27 is already running; refusing to launch a second instance.", extra={"processes": procs})
+
+    appdata_dir = _editor_appdata_dir()
+    logs_dir = os.path.join(appdata_dir, "Logs") if appdata_dir else None
+    log_path = os.path.join(logs_dir, "editor.txt") if logs_dir else None
+    comp_err_path = os.path.join(logs_dir, "comp errors.txt") if logs_dir else None
+    skc_path = os.path.join(appdata_dir, "Caches", "editor.skc") if appdata_dir else None
+
+    # The official editor rewrites the mounted editor-data archive when it
+    # creates/runs a test.  Always verify a throw-away copy so the input (and any
+    # user patch inside editor data/) is never modified.
+    verify_tmp = tempfile.mkdtemp(prefix="fm27_re_verify_")
+    run_fmf = os.path.join(verify_tmp, os.path.basename(abs_fmf))
+    shutil.copy2(abs_fmf, run_fmf)
+    run_stem, run_ext = os.path.splitext(os.path.basename(run_fmf))
+    cfg = {
+        "fmf_path": run_fmf,
+        "dir_path": verify_tmp,
+        "fmf_stem": run_stem,
+        "fmf_ext": run_ext.lower() or ".fmf",
+        "inner_stem": inner_stem,
+        "inner_ext": inner_ext,
+        "run_rules_test": bool(run_rules_test),
+        "allow_empty_patch": bool(allow_empty_patch),
+    }
+    agent_js = FRIDA_AGENT_JS_TEMPLATE.replace("__CONFIG_JSON__", json.dumps(cfg, ensure_ascii=False))
+
+    prefs_backup = _backup_preferences(appdata_dir)
+    try:
+        # Clear stale comp errors.txt before run so previous failures never bleed across runs
+        if comp_err_path and os.path.isfile(comp_err_path):
+            try:
+                with open(comp_err_path, "w", encoding="utf-8") as wf:
+                    wf.write("")
+            except OSError:
+                pass
+
+        payload, exit_code, timed_out = _run_editor_frida_once(ed_exe, agent_js, float(timeout))
+
+        # Auto-heal corrupted Caches/editor.skc (known symptom: silent exit ~5s after launch)
+        if payload is None and not timed_out and skc_path and os.path.isfile(skc_path):
+            try:
+                os.replace(skc_path, skc_path + ".corrupt_bak")
+            except OSError:
+                pass
+            payload, exit_code, timed_out = _run_editor_frida_once(ed_exe, agent_js, float(timeout))
+
+        ed_log = _read_text(log_path)
+        comp_errors = _read_text(comp_err_path).strip()
+        activated = [m.strip().replace("\u200b", "") for m in re.findall(r"Leagues activated:\s*([^\r\n]+)", ed_log)]
+        log_errors = [m.strip().replace("\u200b", "") for m in re.findall(r"\bERROR:\s*([^\r\n]+)", ed_log)]
+
+        messages: List[str] = []
+        if timed_out:
+            return _fail(
+                f"Timed out after {timeout}s waiting for Editor 27 in-process verification.",
+                activated_leagues=activated,
+                editor_messages=[ln for ln in ed_log.splitlines() if ln.strip()][-10:],
+            )
+
+        if payload is None:
+            return _fail(
+                f"Editor 27 exited prematurely (code={exit_code}) before verification completed.",
+                activated_leagues=activated,
+                editor_messages=[ln for ln in ed_log.splitlines() if ln.strip()][-10:],
+            )
+
+        if payload.get("event") == "re_verify_error":
+            for b in payload.get("modal_boxes", []):
+                t, x = b.get("title", ""), b.get("text", "")
+                if t or x:
+                    messages.append(f"[editor-dialog] {t}: {x}".strip(": "))
+            return _fail(
+                f"In-process RE execution error: {payload.get('error')}",
+                activated_leagues=activated,
+                editor_messages=messages,
+            )
+
+        # Collect any load/test dialogs and rule errors captured in memory
+        for b in payload.get("load_modal_boxes", []):
+            t, x = b.get("title", ""), b.get("text", "")
+            if t or x:
+                messages.append(f"[load-dialog] {t}: {x}".strip(": "))
+        for rerr in payload.get("rule_test_errors", []):
+            t, d = rerr.get("title", ""), rerr.get("detail", "")
+            if t or d:
+                messages.append(f"[rule-error] {t}: {d}".strip(": "))
+        for b in payload.get("test_modal_boxes", []):
+            t, x = b.get("title", ""), b.get("text", "")
+            if t or x:
+                messages.append(f"[test-dialog] {t}: {x}".strip(": "))
+        if comp_errors:
+            for ln in comp_errors.splitlines()[:25]:
+                if ln.strip():
+                    messages.append(f"[comp-errors] {ln.strip()}")
+        for ln in ed_log.splitlines():
+            if ln.strip():
+                messages.append(ln.strip().replace("\u200b", ""))
+
+        has_rules_actual = bool(payload.get("has_rules_in_editor") or has_rules)
+        load_succeeded = bool(payload.get("load_succeeded"))
+
+        if not load_succeeded:
+            reason = (
+                messages[0]
+                if messages and messages[0].startswith("[load-dialog]")
+                else "Editor 27 failed to load the .fmf editor-data patch."
+            )
+            return _fail(
+                reason,
+                load_ok=False,
+                test_rules_ok=False if has_rules_actual else None,
+                activated_leagues=activated,
+                editor_messages=messages,
+                extra={
+                    "mode": "rules" if has_rules_actual else "db_only",
+                    "offline_ok": offline_ok,
+                    "db_changes": payload.get("db_changes", 0),
+                    "division_count": payload.get("division_count", 0),
+                },
+            )
+
+        if has_rules_actual and run_rules_test:
+            # Official load + test confirmation: nation/comp-specific Leagues activated (not base DB 'ALL')
+            non_base_activated = bool(activated) and any(
+                a.split("Test random seed")[0].strip().upper() != "ALL" for a in activated
+            )
+            rule_errs = payload.get("rule_test_errors") or []
+            tester_err_cnt = int(payload.get("tester_err_vec_count") or 0)
+            has_patch_test_evidence = bool(
+                non_base_activated or len(rule_errs) > 0 or len(log_errors) > 0 or bool(comp_errors)
+            )
+            load_ok = bool(load_succeeded and has_patch_test_evidence)
+            test_rules_ok = bool(
+                load_ok
+                and non_base_activated
+                and not comp_errors
+                and len(log_errors) == 0
+                and len(rule_errs) == 0
+                and tester_err_cnt == 0
+            )
+            ok = bool(load_ok and test_rules_ok)
+            result: Dict[str, Any] = {
+                "ok": ok,
+                "mode": "rules",
+                "offline_ok": offline_ok,
+                "load_ok": load_ok,
+                "test_rules_ok": test_rules_ok,
+                "activated_leagues": activated,
+                "division_count": payload.get("division_count", 0),
+                "db_changes": payload.get("db_changes", 0),
+                "test_branch": payload.get("test_branch"),
+                "editor_messages": messages,
+                "elapsed_sec": round(time.time() - started, 2),
+            }
+            if not ok:
+                if rule_errs:
+                    e0 = rule_errs[0]
+                    err_txt = f"{e0.get('title', '')}: {e0.get('detail', '')}".strip(": ").replace("\u200b", "")
+                    if not err_txt and log_errors:
+                        err_txt = f"ERROR: {log_errors[0]}"
+                    result["error"] = err_txt or "Official Editor 27 Test Rules reported rule errors."
+                elif log_errors:
+                    result["error"] = f"ERROR: {log_errors[0]}"
+                elif comp_errors:
+                    result["error"] = comp_errors.splitlines()[0].replace("\u200b", "")
+                elif not non_base_activated:
+                    result["error"] = "Editor 27 Test Rules did not activate patch-specific leagues."
+                else:
+                    result["error"] = f"Official Editor 27 Test Rules failed (internal error count={tester_err_cnt})."
+            return result
+
+        # DB-only patch or --no-rules-test
+        test_rules_ok_val: Optional[bool] = None
+        return {
+            "ok": bool(load_succeeded),
+            "mode": "rules" if has_rules_actual else "db_only",
+            "offline_ok": offline_ok,
+            "load_ok": bool(load_succeeded),
+            "test_rules_ok": test_rules_ok_val,
+            "activated_leagues": activated,
+            "division_count": payload.get("division_count", 0),
+            "db_changes": payload.get("db_changes", 0),
+            "editor_messages": messages,
+            "elapsed_sec": round(time.time() - started, 2),
+        }
+    finally:
+        _restore_preferences(prefs_backup)
+        shutil.rmtree(verify_tmp, ignore_errors=True)
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    ap = argparse.ArgumentParser(
+        description="Verify an .fmf patch in official Football Manager 27 Editor via pure in-process RE (no GUI automation)."
+    )
+    ap.add_argument("fmf", help="Path to the .fmf editor-data patch to verify")
+    ap.add_argument("--timeout", type=int, default=180, help="Maximum runtime in seconds (default: 180)")
+    ap.add_argument("--no-rules-test", action="store_true", help="Only load the .fmf in-process; skip Rules -> Test Rules")
+    ap.add_argument("--skip-offline", action="store_true", help="Skip offline fast-fail checks and test directly in Editor 27")
+    ap.add_argument("--force", action="store_true", help="Launch even if FM27/Editor process check reports running")
+    args = ap.parse_args(argv)
+
+    res = verify_with_editor_re(
+        args.fmf,
+        timeout=args.timeout,
+        run_rules_test=not args.no_rules_test,
+        skip_offline=args.skip_offline,
+        force=args.force,
+    )
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    try:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    except UnicodeEncodeError:
+        print(json.dumps(res, ensure_ascii=True, indent=2))
+    sys.exit(0 if res.get("ok") else 1)
+
+
+if __name__ == "__main__":
+    main()

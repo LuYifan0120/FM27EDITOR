@@ -363,6 +363,29 @@ def cmd_test(args):
         else:
             fm27_db_verify.print_db_verify_report(out)
 
+    if args.re_verify and ok:
+        import fm27_editor_re_verify
+        rres = fm27_editor_re_verify.verify_with_editor_re(
+            args.fmf,
+            timeout=args.re_timeout,
+            skip_offline=args.re_skip_offline,
+            force=args.re_force,
+        )
+        if args.json:
+            print(json.dumps(rres, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Editor 27 RE verification: ok={rres.get('ok')} "
+                f"load_ok={rres.get('load_ok')} test_rules_ok={rres.get('test_rules_ok')}"
+            )
+            for m in rres.get("editor_messages", [])[-10:]:
+                print(f"  {m}")
+            if rres.get("activated_leagues"):
+                print("  activated: " + "; ".join(rres["activated_leagues"]))
+            if rres.get("error"):
+                print(f"  error: {rres['error']}")
+        ok = bool(rres.get("ok"))
+
     if args.stage_editor or args.open_editor:
         st = fm27_editor_verify.stage_for_editor(
             args.fmf,
@@ -550,6 +573,10 @@ def main():
     p_tst.add_argument("--stage-editor", action="store_true", help="Copy verified .fmf into Editor 27 editor data/ without launching GUI")
     p_tst.add_argument("--open-editor", action="store_true", help="Stage verified .fmf and launch official Editor 27 (skipped if FM27 is running unless --force-launch)")
     p_tst.add_argument("--force-launch", action="store_true", help="Launch Editor 27 even if FM27 game is currently running")
+    p_tst.add_argument("--re-verify", action="store_true", help="Load and Test Rules inside official Editor 27 via pure in-process RE (no GUI automation)")
+    p_tst.add_argument("--re-timeout", type=int, default=180, help="Timeout in seconds for --re-verify (default: 180)")
+    p_tst.add_argument("--re-skip-offline", action="store_true", help="Skip the RE verifier's own offline checks and test directly in Editor 27")
+    p_tst.add_argument("--re-force", action="store_true", help="Allow --re-verify to launch Editor 27 even if FM27/Editor is already running")
 
     p_off = sub.add_parser("official", help="Search/inspect official SI FM27 competition rules (sicomps/comps.dbc) & basic_comps baselines")
     p_off.add_argument("query", nargs="?", default="")
