@@ -1912,6 +1912,41 @@ class TestAdvancedLeagueRulesAndPresets(unittest.TestCase):
         self.assertEqual(cov["long_ui_mapped_count"], cov["long_ui_count"])
 
 
+    def test_entity_extra_fields_and_root_overrides(self):
+        import tempfile
+        import fm27_editor_verify
+        import fm27_rules
+
+        spec = fm27_editor_verify.generate_preset("pyramid")
+        spec["overridden_start_year"] = 2025
+        spec["divisions"][0]["extra_fields"] = [{"tag": "colour", "value": "#FF0000"}]
+        for fr in spec.get("fixture_rules") or []:
+            fr["max_subs"] = 7
+            fr["period"] = 2
+            fr["priority"] = 1
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "entity_extras.fmf")
+            fm27_rules.build_rules_from_spec(spec, out, mode="afe0")
+            bundle = dbc_codec.extract_fmf_docs(out)
+            seen = []
+
+            def walk(x):
+                if isinstance(x, dict):
+                    if x.get("tag") in ("OvSY", "colr", "SBmx", "perd", "prio"):
+                        seen.append((x.get("tag"), x.get("value")))
+                    for v in x.values():
+                        walk(v)
+                elif isinstance(x, list):
+                    for v in x:
+                        walk(v)
+
+            walk(bundle["dbc"]["meta"])
+            self.assertIn(("OvSY", 2025), seen)
+            self.assertTrue(any(t == "colr" for t, _ in seen))
+            self.assertTrue(any(t == "SBmx" and v == 7 for t, v in seen))
+            self.assertTrue(fm27_rules.test_rules(out, run_simulator=False)["ok"])
+
+
 class TestEditorReVerifyModule(unittest.TestCase):
     """Offline & structural unit tests for pure-RE verifier tools/fm27_editor_re_verify.py."""
 

@@ -5,6 +5,23 @@
   "description": "FM27EDITOR 高级联赛/杯赛/洲际/国际大赛规则规格书。自动生成高级规则 fles 与配套 rlgr，支持同文件附带任意 DB 变更段落（见 db_patch.schema.json）。",
   "type": "object",
   "required": ["title"],
+  "$defs": {
+    "extra_fields": {
+      "type": "array",
+      "description": "任意官方规则字段：对象形式 {tag,value,value_type?,ref_tag?}（tag 可为 4 字符 DBC 标签或长 UI 名），或简写 {end_date: '2027-05-30'}",
+      "items": {
+        "type": "object",
+        "properties": {
+          "tag": { "type": "string" },
+          "value": {},
+          "value_type": { "type": "string" },
+          "type": { "type": "string" },
+          "ref_tag": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
   "properties": {
     "title": { "type": "string", "description": "规则包标题" },
     "author": { "type": "string", "default": "FM27AI" },
@@ -94,7 +111,11 @@
           "max_squad_size": { "type": "integer" },
           "annual_wage_cap": { "type": "integer" },
           "foreign_wage_cap": { "type": "integer" },
-          "custom_sqsr": { "type": "array", "items": { "type": "object" }, "description": "透传官方 sqsl 枚举 ID 的自定义阵容规则列表" }
+          "custom_sqsr": { "type": "array", "items": { "type": "object" }, "description": "透传官方 sqsl 枚举 ID 的自定义阵容规则列表" },
+          "max_subs": { "type": "integer", "description": "SBmx：最大换人次数" },
+          "period": { "type": "integer", "description": "perd：换人时段枚举" },
+          "priority": { "type": "integer", "description": "prio：fixture rule 优先级枚举" },
+          "extra_fields": { "$ref": "#/$defs/extra_fields" }
         }
       }
     },
@@ -157,7 +178,8 @@
           "start_date": { "type": "string" },
           "end_date": { "type": "string" },
           "subs_rule_enum": { "type": "integer", "default": 61 },
-          "match_days": { "type": "array", "items": { "type": "object" } }
+          "match_days": { "type": "array", "items": { "type": "object" } },
+          "extra_fields": { "$ref": "#/$defs/extra_fields" }
         }
       }
     },
@@ -187,7 +209,8 @@
             "description": "足协杯/足总杯分轮次加入配置：每轮 {teams, new_teams, source_divisions, legs, stage_name_id}，未到决赛自动补齐后续淘汰轮",
             "items": { "type": "object" }
           },
-          "round_dates": { "type": "array", "description": "每轮日期 ISO 字符串，两回合轮次传 [leg1_iso, leg2_iso]" }
+          "round_dates": { "type": "array", "description": "每轮日期 ISO 字符串，两回合轮次传 [leg1_iso, leg2_iso]" },
+          "extra_fields": { "$ref": "#/$defs/extra_fields" }
         }
       }
     },
@@ -202,7 +225,8 @@
           "league_comp": { "type": ["string", "integer"] },
           "main_cup_comp": { "type": ["string", "integer"] },
           "date_mmdd": { "type": "string", "pattern": "^\\d{2}-\\d{2}$", "default": "08-01" },
-          "extra_time_penalties": { "type": "boolean", "default": true }
+          "extra_time_penalties": { "type": "boolean", "default": true },
+          "extra_fields": { "$ref": "#/$defs/extra_fields" }
         }
       }
     },
@@ -251,7 +275,8 @@
           "team_source_id": { "type": "integer", "description": "StTy 抓队枚举（18=最佳国家队, 34=洲际杯赛资格队, 4=最佳联赛队）" },
           "continent": { "type": ["string", "integer"] },
           "round_dates": { "type": "array" },
-          "host_nations": { "type": "array", "items": { "type": ["string", "integer"] }, "description": "东道主国家 UID 列表（国际大赛，如 2026 世界杯 390/364/379）" }
+          "host_nations": { "type": "array", "items": { "type": ["string", "integer"] }, "description": "东道主国家 UID 列表（国际大赛，如 2026 世界杯 390/364/379）" },
+          "extra_fields": { "$ref": "#/$defs/extra_fields" }
         }
       }
     },
@@ -292,6 +317,9 @@
           "ref_tag": { "type": "string", "minLength": 4, "maxLength": 4, "description": "Nested 4-char UID-pair tag for database_record_unique_id fields" }
         }
       }
-    }
+    },
+    "overridden_start_year": { "type": "integer", "description": "OvSY：根级覆盖起始年" },
+    "overridden_end_year": { "type": "integer", "description": "OvEY：根级覆盖结束年" },
+    "root_extra_fields": { "$ref": "#/$defs/extra_fields" }
   }
 }

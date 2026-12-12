@@ -975,14 +975,18 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
                 if t.get(dk) is not None and not _is_valid_iso_date(t[dk]):
                     _err(f"{p}.{dk}", f"Invalid ISO date: {t[dk]!r}")
 
-    def _check_raw_override(o, p):
+    def _check_raw_override(o, p, require_path=True):
         if not isinstance(o, dict):
             _err(p, "must be an object")
             return
-        path = o.get("path")
+        if "tag" not in o and len(o) == 1:
+            k, v = next(iter(o.items()))
+            o = {"tag": k, "value": v}
+        if require_path:
+            path = o.get("path")
+            if not isinstance(path, str) or not path:
+                _err(f"{p}.path", "must be a non-empty string")
         tag = o.get("tag")
-        if not isinstance(path, str) or not path:
-            _err(f"{p}.path", "must be a non-empty string")
         if not isinstance(tag, str) or not tag:
             _err(f"{p}.tag", "must be a 4-char DBC tag or a known official UI field name")
             return
@@ -997,8 +1001,11 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
 
     for i, o in enumerate(spec.get("advanced_overrides", []) or []):
         _check_raw_override(o, f"$.advanced_overrides[{i}]")
-    for i, fr in enumerate(spec.get("fixture_rules", []) or []):
-        if not isinstance(fr, dict):
-            continue
-        for j, o in enumerate(fr.get("extra_fields", []) or []):
-            _check_raw_override(o, f"$.fixture_rules[{i}].extra_fields[{j}]")
+    for j, o in enumerate(spec.get("root_extra_fields", []) or []):
+        _check_raw_override(o, f"$.root_extra_fields[{j}]", require_path=False)
+    for sec in ("fixture_rules", "divisions", "cups", "super_cups", "tournaments"):
+        for i, ent in enumerate(spec.get(sec, []) or []):
+            if not isinstance(ent, dict):
+                continue
+            for j, o in enumerate(ent.get("extra_fields", []) or []):
+                _check_raw_override(o, f"$.{sec}[{i}].extra_fields[{j}]", require_path=False)

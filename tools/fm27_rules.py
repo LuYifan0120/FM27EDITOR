@@ -414,6 +414,74 @@ def apply_advanced_overrides(meta: list, overrides: list) -> list:
     return meta
 
 
+def _record_comp_uid(rec: list):
+    comp = next((f for f in rec if isinstance(f, dict) and f.get("tag") == "comp"), None)
+    if not comp:
+        return None
+    val = comp.get("value")
+    if isinstance(val, list):
+        for f in val:
+            if isinstance(f, dict) and f.get("type") == dbc_codec.TYPE_UID_PAIR:
+                v = f.get("value")
+                if isinstance(v, list) and v:
+                    return v[-1]
+    return None
+
+
+def _iter_raw_extra(o):
+    if not isinstance(o, dict):
+        raise ValueError(f"extra_fields entry must be an object, got {o!r}")
+    if "tag" in o:
+        yield o
+        return
+    for k, v in o.items():
+        yield {"tag": k, "value": v}
+
+
+def _append_extra_fields(rec: list, extras: list) -> None:
+    for o in extras or []:
+        for item in _iter_raw_extra(o):
+            field = encode_raw_rule_field(
+                item.get("tag"), item.get("value"),
+                value_type=item.get("value_type") or item.get("type"),
+                ref_tag=item.get("ref_tag"),
+            )
+            for i, existing in enumerate(rec):
+                if isinstance(existing, dict) and existing.get("tag") == field["tag"]:
+                    rec[i] = field
+                    break
+            else:
+                rec.append(field)
+
+
+def apply_entity_extra_fields(fles: list, entities: list) -> None:
+    """Apply per-entity ``extra_fields`` to the matching fles record (by comp UID)."""
+    by_uid = {}
+    for item in fles or []:
+        rec = item.get("value") if isinstance(item, dict) and "tag" not in item else item
+        if not isinstance(rec, list):
+            continue
+        uid = _record_comp_uid(rec)
+        if uid is not None:
+            by_uid.setdefault(uid, rec)
+    for ent in entities or []:
+        extras = ent.get("extra_fields") or []
+        if not extras:
+            continue
+        rec = by_uid.get(ent.get("comp_uid"))
+        if rec is not None:
+            _append_extra_fields(rec, extras)
+
+
+def apply_root_extra_fields(fles: list, extras: list) -> None:
+    if not extras or not fles:
+        return
+    rec = fles[0]
+    rec = rec.get("value") if isinstance(rec, dict) and "tag" not in rec else rec
+    if isinstance(rec, list):
+        _append_extra_fields(rec, extras)
+
+
 def _cint(tag: str, v: int) -> dict:
     t, cv = dbc_codec.compact_int_typed(v)
     return _fld(tag, t, cv)
@@ -941,6 +1009,7 @@ class LeagueRuleBuilder:
         self.game_start_dates = []
         self.fixture_rules = []
         self.advanced_overrides = []
+        self.root_extra_fields = []
         self.discipline = {"yellow_limit": 5, "yellow_ban": 1, "red_ban": 1}
         self.db_patch = dbc_codec.PatchBuilder(
             title=title, author=author, description=self.description, edit_date=self.edit_date
@@ -956,7 +1025,8 @@ class LeagueRuleBuilder:
         self.ignored_dates.append({"start": start_mmdd, "end": end_mmdd, "type": match_type})
 
     def add_super_cup(self, comp, league_comp, main_cup_comp, date_mmdd: str = "08-01",
-                      extra_time_penalties: bool = True, subs_rule_enum: int = 67):
+                      extra_time_penalties: bool = True, subs_rule_enum: int = 67,
+                      extra_fields: list = None):
         self.super_cups.append({
             "comp_uid": fm27_db_index.resolve_uid("comp", comp),
             "league_uid": fm27_db_index.resolve_uid("comp", league_comp),
@@ -964,6 +1034,7 @@ class LeagueRuleBuilder:
             "date_mmdd": date_mmdd,
             "extra_time_penalties": extra_time_penalties,
             "subs_rule_enum": subs_rule_enum,
+            "extra_fields": list(extra_fields or []),
         })
 
     def add_fixture_rule(self, subs_used: int = 5, subs_bench: int = 9,
@@ -978,7 +1049,15 @@ class LeagueRuleBuilder:
                          max_loan_match: int = None, max_loan_squad: int = None,
                          min_gks_squad: int = None, max_squad_size: int = None,
                          annual_wage_cap: int = None, foreign_wage_cap: int = None,
-                         custom_sqsr: list = None, extra_fields: list = None) -> int:
+                         custom_sqsr: list = None, extra_fields: list = None,
+                         max_subs: int = None, period: int = None, priority: int = None) -> int:
+        extras = list(extra_fields or [])
+        if max_subs is not None:
+            extras.append({"tag": "SBmx", "value": max_subs})
+        if period is not None:
+            extras.append({"tag": "perd", "value": period})
+        if priority is not None:
+            extras.append({"tag": "prio", "value": priority})
         idx = len(self.fixture_rules)
         self.fixture_rules.append({
             "subs_used": subs_used,
@@ -1005,7 +1084,7 @@ class LeagueRuleBuilder:
             "annual_wage_cap": annual_wage_cap,
             "foreign_wage_cap": foreign_wage_cap,
             "custom_sqsr": list(custom_sqsr or []),
-            "extra_fields": list(extra_fields or []),
+            "extra_fields": extras,
         })
         return idx
 
@@ -1031,7 +1110,7 @@ class LeagueRuleBuilder:
                      start_date: str = None, end_date: str = None,
                      subs_rule_enum: int = 61,
                      lower_comp=None,
-                     match_days: list = None):
+                     match_days: list = None, extra_fields: list = None):
         comp_uid = fm27_db_index.resolve_uid("comp", comp)
         lower_uid = fm27_db_index.resolve_uid("comp", lower_comp) if lower_comp is not None else None
         # Backward-compat alias: if caller passed relegation_playoff_teams without relegation_playoff_places
@@ -1094,6 +1173,7 @@ class LeagueRuleBuilder:
             "subs_rule_enum": subs_rule_enum,
             "lower_comp_uid": lower_uid,
             "match_days": match_days or [{"day": 7, "time": 1500}],
+            "extra_fields": list(extra_fields or []),
         })
 
     def add_cup(self, comp, teams: int = 32, cup_type: int = 2,
@@ -1104,7 +1184,8 @@ class LeagueRuleBuilder:
                 final_neutral: bool = True,
                 fixture_rule_index: int = 0, start_date: str = None, end_date: str = None,
                 subs_rule_enum: int = 67, source_divisions: list = None,
-                round_dates: list = None, entry_rounds: list = None):
+                round_dates: list = None, entry_rounds: list = None,
+                extra_fields: list = None):
         comp_uid = fm27_db_index.resolve_uid("comp", comp)
         src_uids = [fm27_db_index.resolve_uid("comp", c) for c in (source_divisions or [])]
         norm_er = []
@@ -1131,6 +1212,7 @@ class LeagueRuleBuilder:
             "source_div_uids": src_uids,
             "round_dates": round_dates or [],
             "entry_rounds": norm_er,
+            "extra_fields": list(extra_fields or []),
         })
 
     def _season_dtrn(self) -> list:
@@ -2519,6 +2601,8 @@ class LeagueRuleBuilder:
                 _fld("fxri", dbc_codec.TYPE_U8, 255),
             ]))
 
+        apply_entity_extra_fields(fles, self.divisions + self.cups + self.super_cups)
+        apply_root_extra_fields(fles, self.root_extra_fields)
         return fles
 
     def build_dbc_doc(self) -> dict:
@@ -2625,6 +2709,7 @@ class TournamentRuleBuilder:
         self.discipline = {"yellow_limit": 3, "yellow_ban": 1, "red_ban": 1}
         self.tournaments = []
         self.advanced_overrides = []
+        self.root_extra_fields = []
         self.db_patch = dbc_codec.PatchBuilder(
             title=title, author=author, description=self.description, edit_date=self.edit_date
         )
@@ -2656,7 +2741,7 @@ class TournamentRuleBuilder:
                        team_source_id: int = None,
                        continent=None,
                        round_dates: list = None,
-                       host_nations: list = None):
+                       host_nations: list = None, extra_fields: list = None):
         comp_uid = fm27_db_index.resolve_uid("comp", comp)
         default_ctype = 12 if self.scope == "continent" else 6
         default_ygap = 1 if self.scope == "continent" else 4
@@ -2702,6 +2787,7 @@ class TournamentRuleBuilder:
             "continent_uid": cont_uid,
             "round_dates": round_dates or [],
             "host_nations": [fm27_db_index.resolve_uid("nation", n) for n in (host_nations or [])],
+            "extra_fields": list(extra_fields or []),
         })
 
     def _build_tems(self, t: dict) -> list:
@@ -3167,6 +3253,8 @@ class TournamentRuleBuilder:
                 _fld("levl", dbc_codec.TYPE_U8, 0),
                 _fld("dcin", dbc_codec.TYPE_U8, 0),
             ]))
+        apply_entity_extra_fields(fles, self.tournaments)
+        apply_root_extra_fields(fles, self.root_extra_fields)
         return fles
 
     
@@ -4158,6 +4246,11 @@ def _print_test_report(res: dict):
 
 def build_rules_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict:
     scope = spec.get("scope", "nation")
+    root_extras = list(spec.get("root_extra_fields", []) or [])
+    if spec.get("overridden_start_year") is not None:
+        root_extras.append({"tag": "OvSY", "value": spec["overridden_start_year"]})
+    if spec.get("overridden_end_year") is not None:
+        root_extras.append({"tag": "OvEY", "value": spec["overridden_end_year"]})
     if scope in ("continent", "international") or ("tournaments" in spec and "nation" not in spec):
         if scope not in ("continent", "international"):
             scope = "continent" if spec.get("continent") is not None else "international"
@@ -4173,6 +4266,7 @@ def build_rules_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict
             verified_versions=spec.get("verified_versions", ["27.0.0"]),
         )
         tb.advanced_overrides = list(spec.get("advanced_overrides", []))
+        tb.root_extra_fields = root_extras
         if "discipline" in spec:
             tb.discipline.update(spec["discipline"])
         for t in spec.get("tournaments", []):
@@ -4193,6 +4287,7 @@ def build_rules_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict
         verified_versions=spec.get("verified_versions", ["27.0.0"]),
     )
     rb.advanced_overrides = list(spec.get("advanced_overrides", []))
+    rb.root_extra_fields = root_extras
     if "discipline" in spec:
         rb.discipline.update(spec["discipline"])
     for tw in spec.get("transfer_windows", []):
