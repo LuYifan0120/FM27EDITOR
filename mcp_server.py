@@ -27,8 +27,10 @@ if TOOLS_DIR not in sys.path:
 
 import dbc_codec
 import fm27_db_index
+import fm27_db_verify
 import fm27_rules
 import fm27_schema
+import fm27_validate
 import fmf_pack
 
 
@@ -47,13 +49,23 @@ def tool_doctor() -> Dict[str, Any]:
         except ImportError:
             deps[name] = False
 
+    db_schema_exists = os.path.isfile(fm27_schema.SCHEMA_JSON_PATH)
+    rules_schema_exists = os.path.isfile(fm27_rules.RULE_SCHEMA_JSON)
     checks = {
         "game_root": {"path": paths["game_root"], "exists": os.path.exists(paths["game_root"])},
         "db_dir": {"path": paths["db_dir"], "exists": os.path.exists(paths["db_dir"])},
         "editor_root": {"path": paths["editor_root"], "exists": os.path.exists(paths["editor_root"])},
         "editor_data_dir": {"path": paths["editor_data_dir"], "exists": os.path.exists(paths["editor_data_dir"])},
-        "db_schema_json": {"path": fm27_schema.SCHEMA_JSON_PATH, "exists": os.path.exists(fm27_schema.SCHEMA_JSON_PATH)},
-        "rules_schema_json": {"path": fm27_rules.RULE_SCHEMA_JSON, "exists": os.path.exists(fm27_rules.RULE_SCHEMA_JSON)},
+        "db_schema_json": {
+            "path": fm27_schema.SCHEMA_JSON_PATH,
+            "exists": db_schema_exists,
+            "populated": db_schema_exists and fm27_schema.is_full_schema(fm27_schema.load_schema()),
+        },
+        "rules_schema_json": {
+            "path": fm27_rules.RULE_SCHEMA_JSON,
+            "exists": rules_schema_exists,
+            "populated": rules_schema_exists and fm27_rules.is_full_rules_schema(fm27_rules.load_rules_schema()),
+        },
         "entities_sqlite": {"path": fm27_db_index.DEFAULT_SQLITE_PATH, "exists": os.path.exists(fm27_db_index.DEFAULT_SQLITE_PATH)},
     }
     return {
@@ -74,6 +86,57 @@ def tool_find(kind: str, query: str, club: Optional[str] = None, limit: int = 10
     club_uid = fm27_db_index.resolve_uid("club", club) if club else None
     hits = fm27_db_index.lookup_entity(kind, query, limit=max(1, min(limit, 50)), club_uid=club_uid)
     return {"ok": True, "kind": kind, "query": query, "count": len(hits), "results": hits}
+
+
+def tool_club_squad(club: str, include_staff: bool = False, limit: int = 80) -> Dict[str, Any]:
+    """List players (and optionally staff) contracted to a club from the local 2700_fm SQLite index."""
+    res = fm27_db_index.list_club_squad(club, include_staff=include_staff, limit=max(1, min(limit, 200)))
+    return {"ok": True, **res}
+
+
+def tool_entity_info(kind: str, target: Any) -> Dict[str, Any]:
+    """Retrieve full SQLite record details for an entity/person by UID or name."""
+    valid_kinds = ("player", "person", "staff", "club", "nation", "comp", "city", "stadium", "award")
+    if kind not in valid_kinds:
+        return {"ok": False, "error": f"Unsupported kind {kind!r}; expected one of {valid_kinds}"}
+    uid = fm27_db_index.resolve_uid(kind, target)
+    detail = fm27_db_index.get_entity_detail(kind, uid)
+    if not detail:
+        return {"ok": False, "error": f"No {kind} found for uid={uid}"}
+    return {"ok": True, "entity": detail}
+
+
+def tool_merge_db_fmf(
+    inputs: list,
+    out_fmf: str,
+    title: str,
+    author: str = "FM27AI",
+    description: Optional[str] = None,
+    mode: str = "afe0",
+    dedupe: bool = False,
+    run_test: bool = True,
+    check_db_uids: bool = True,
+) -> Dict[str, Any]:
+    """Losslessly merge multiple DB-only .fmf patches into a single .fmf and run the 11-point DB verifier."""
+    res = dbc_codec.merge_db_fmf(
+        inputs, out_fmf, title=title, author=author, description=description or title,
+        mode=mode, dedupe=dedupe,
+    )
+    summary = {k: v for k, v in res.items() if not isinstance(v, (bytes, bytearray))}
+    test_report = (
+        fm27_db_verify.verify_db_patch(out_fmf, check_db_uids=check_db_uids, run_simulator=False)
+        if run_test else None
+    )
+    return {
+        "ok": True if test_report is None else bool(test_report.get("ok")),
+        "merge": summary,
+        "test": test_report,
+    }
+
+
+def tool_diff_db_fmf(fmf_a: str, fmf_b: str, resolve_names: bool = True) -> Dict[str, Any]:
+    """Compare two DB `.fmf` patches at the semantic field/change level."""
+    return dbc_codec.diff_db_fmf(fmf_a, fmf_b, resolve_names=resolve_names)
 
 
 def tool_search_schema(query: str, scope: str = "all", entity: Optional[str] = None, limit: int = 25) -> Dict[str, Any]:
@@ -116,7 +179,18 @@ def tool_search_schema(query: str, scope: str = "all", entity: Optional[str] = N
         out["rule_total"] = len(rhits)
         ehits = []
         for ek, evals in rsc.get("enums", {}).items():
-            matched = [v for v in evals if q in str(v).lower() or q in ek.lower()]
+            if isinstance(evals, dict):
+                matched = [
+                    {"code": ev_code, "name": ev_name}
+                    for ev_code, ev_name in evals.items()
+                    if q in str(ev_code).lower() or q in str(ev_name).lower() or q in ek.lower()
+                ]
+            else:
+                matched = [
+                    {"code": str(v), "name": ""}
+                    for v in evals
+                    if q in str(v).lower() or q in ek.lower()
+                ]
             if matched:
                 ehits.append({"enum": ek, "matches": matched[:10]})
         out["rule_enums"] = ehits[:cap]
@@ -139,6 +213,20 @@ def tool_get_json_schema(kind: str = "db_patch") -> Dict[str, Any]:
     return {"ok": True, "kind": kind, "path": path, "schema": schema}
 
 
+def tool_validate_spec(
+    spec: Optional[Dict[str, Any]] = None,
+    spec_path: Optional[str] = None,
+    check_db: bool = True,
+) -> Dict[str, Any]:
+    """Pre-build validate a DB patch or league/cup/tournament rules spec dict or JSON file."""
+    if spec is None and spec_path is None:
+        return {"ok": False, "error": "Provide either `spec` (dict) or `spec_path` (path to JSON file)."}
+    if spec is None:
+        with open(spec_path, encoding="utf-8") as f:
+            spec = json.load(f)
+    return fm27_validate.validate_spec(spec, check_db=check_db)
+
+
 def tool_build_fmf(
     out_fmf: str,
     spec: Optional[Dict[str, Any]] = None,
@@ -146,6 +234,7 @@ def tool_build_fmf(
     mode: str = "afe0",
     run_test: bool = True,
     run_simulator: bool = False,
+    check_db_uids: bool = True,
     install: bool = False,
 ) -> Dict[str, Any]:
     """Build a DB patch or League/Cup/Continental/International rules .fmf from a spec dict or JSON file."""
@@ -155,7 +244,16 @@ def tool_build_fmf(
         with open(spec_path, encoding="utf-8") as f:
             spec = json.load(f)
 
-    is_rules = any(k in spec for k in ("divisions", "cups", "super_cups", "nation", "scope", "continent", "tournaments"))
+    if run_test:
+        pre_val = fm27_validate.validate_spec(spec, check_db=check_db_uids)
+        if not pre_val["ok"]:
+            return {
+                "ok": False,
+                "error": "Spec validation failed before build; fix errors and retry.",
+                "validation": pre_val,
+            }
+
+    is_rules = fm27_validate.detect_spec_kind(spec) == "rules"
     if is_rules:
         res = fm27_rules.build_rules_from_spec(spec, out_fmf, mode=mode)
     else:
@@ -167,7 +265,7 @@ def tool_build_fmf(
 
     test_report = None
     if run_test:
-        test_report = tool_test_fmf(out_fmf, run_simulator=run_simulator)
+        test_report = tool_test_fmf(out_fmf, run_simulator=run_simulator, check_db_uids=check_db_uids)
 
     installed_path = None
     if install and (test_report is None or test_report.get("ok")):
@@ -185,25 +283,24 @@ def tool_build_fmf(
     }
 
 
-def tool_test_fmf(fmf_path: str, run_simulator: bool = False) -> Dict[str, Any]:
-    """Run the 11-point FM27 Rule Tester (for rules files) or lossless round-trip verification (for DB patches)."""
+def tool_test_fmf(fmf_path: str, run_simulator: bool = False, check_db_uids: bool = True) -> Dict[str, Any]:
+    """Run the 11-point FM27 Rule Tester (for rules files) or 10-point DB Patch Verifier (for DB patches)."""
     bundle = dbc_codec.extract_fmf_docs(fmf_path)
     meta = {f["tag"]: f for f in bundle["dbc"]["meta"]}
-    has_rules = bool(meta.get("fles", {}).get("value")) or ("rlgr" in meta)
+    has_rules = bool(meta.get("fles", {}).get("value")) or any(k in meta for k in ("rlgr", "ctrl", "inrl"))
     if has_rules:
-        return fm27_rules.test_rules(fmf_path, run_simulator=run_simulator)
+        res = fm27_rules.test_rules(fmf_path, run_simulator=run_simulator)
+        if bundle["dbc"].get("changes"):
+            db_res = fm27_db_verify.verify_db_patch(
+                fmf_path, check_db_uids=check_db_uids, run_simulator=False
+            )
+            res["db_verify"] = db_res
+            res["ok"] = bool(res["ok"] and db_res["ok"])
+        return res
 
-    raw1 = dbc_codec.encode_dbc_raw(bundle["dbc"])
-    raw2 = dbc_codec.encode_dbc_raw(dbc_codec.parse_dbc_raw(raw1))
-    rt_ok = (raw1 == raw2)
-    sim_res = fmf_pack.verify_with_simulator(fmf_path) if run_simulator else None
-    return {
-        "ok": rt_ok and (sim_res is None or bool(sim_res.get("ok"))),
-        "title": bundle["title"],
-        "changes": len(bundle["dbc"]["changes"]),
-        "lossless_roundtrip": rt_ok,
-        "simulator": sim_res,
-    }
+    return fm27_db_verify.verify_db_patch(
+        fmf_path, check_db_uids=check_db_uids, run_simulator=run_simulator
+    )
 
 
 def tool_inspect_fmf(fmf_path: str, limit: int = 30) -> Dict[str, Any]:
@@ -245,6 +342,8 @@ def tool_inspect_fmf(fmf_path: str, limit: int = 30) -> Dict[str, Any]:
         "total_changes": len(dbc["changes"]),
         "sample_changes": sample_changes,
         "has_rlgr": "rlgr" in meta,
+        "has_ctrl": "ctrl" in meta,
+        "has_inrl": "inrl" in meta,
         "fles_count": len(fles),
         "rule_files": rule_files,
     }
@@ -283,9 +382,14 @@ def create_mcp_server():
     mcp = FastMCP("fm27-editor")
     mcp.tool(name="fm27_doctor")(tool_doctor)
     mcp.tool(name="fm27_find")(tool_find)
+    mcp.tool(name="fm27_club_squad")(tool_club_squad)
+    mcp.tool(name="fm27_entity_info")(tool_entity_info)
     mcp.tool(name="fm27_search_schema")(tool_search_schema)
     mcp.tool(name="fm27_get_json_schema")(tool_get_json_schema)
+    mcp.tool(name="fm27_validate_spec")(tool_validate_spec)
     mcp.tool(name="fm27_build_fmf")(tool_build_fmf)
+    mcp.tool(name="fm27_merge_db_fmf")(tool_merge_db_fmf)
+    mcp.tool(name="fm27_diff_db_fmf")(tool_diff_db_fmf)
     mcp.tool(name="fm27_test_fmf")(tool_test_fmf)
     mcp.tool(name="fm27_inspect_fmf")(tool_inspect_fmf)
     mcp.tool(name="fm27_roundtrip_json")(tool_roundtrip_json)

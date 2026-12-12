@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
@@ -22,8 +23,10 @@ sys.path.insert(0, TOOLS_DIR)
 
 import dbc_codec
 import fm27_db_index
+import fm27_db_verify
 import fm27_rules
 import fm27_schema
+import fm27_validate
 import fmf_decrypt
 import fmf_pack
 
@@ -54,30 +57,38 @@ def cmd_doctor(_args):
             else:
                 print(f"  [OPT ] Dependency {dep} -> not installed (only needed for mcp_server.py)")
 
+    db_schema_populated = (
+        os.path.isfile(fm27_schema.SCHEMA_JSON_PATH)
+        and fm27_schema.is_full_schema(fm27_schema.load_schema())
+    )
+    rules_schema_populated = (
+        os.path.isfile(fm27_rules.RULE_SCHEMA_JSON)
+        and fm27_rules.is_full_rules_schema(fm27_rules.load_rules_schema())
+    )
+
     index_ok = True
-    for label, p, required in [
-        ("FM27 Game Root", paths["game_root"], True),
-        ("FM27 2700_fm DB", paths["db_dir"], True),
-        ("Editor 27 Root", paths["editor_root"], True),
-        ("FM27 editor data/", paths["editor_data_dir"], False),
-        ("DB Schema JSON", fm27_schema.SCHEMA_JSON_PATH, True),
-        ("Rules Schema JSON", fm27_rules.RULE_SCHEMA_JSON, True),
-        ("Entities SQLite", fm27_db_index.DEFAULT_SQLITE_PATH, True),
-        ("FM27Simulator (optional)", fmf_pack.DEFAULT_SIM_EXE, False),
+    for label, p, ok, required, opt_hint in [
+        ("FM27 Game Root", paths["game_root"], os.path.exists(paths["game_root"]), True, None),
+        ("FM27 2700_fm DB", paths["db_dir"], os.path.exists(paths["db_dir"]), True, None),
+        ("Editor 27 Root (optional)", paths["editor_root"], os.path.exists(paths["editor_root"]), False, "only needed for full XML schema search; core tables are built-in"),
+        ("FM27 editor data/", paths["editor_data_dir"], os.path.exists(paths["editor_data_dir"]), False, "optional, auto-created on --install"),
+        ("DB Schema JSON (optional)", fm27_schema.SCHEMA_JSON_PATH, db_schema_populated, False, "built-in core tables active; install Editor 27 for 2187-field search"),
+        ("Rules Schema JSON (opt)", fm27_rules.RULE_SCHEMA_JSON, rules_schema_populated, False, "only needed for `fm27.py schema --scope rules`"),
+        ("Entities SQLite", fm27_db_index.DEFAULT_SQLITE_PATH, os.path.exists(fm27_db_index.DEFAULT_SQLITE_PATH), True, None),
+        ("FM27Simulator (optional)", fmf_pack.DEFAULT_SIM_EXE, os.path.exists(fmf_pack.DEFAULT_SIM_EXE), False, "optional, auto-skipped"),
     ]:
-        ok = os.path.exists(p)
         if ok:
             print(f"  [OK]   {label:26s}: {p}")
         elif required:
             index_ok = False
             print(f"  [MISS] {label:26s}: {p}")
         else:
-            print(f"  [OPT ] {label:26s}: not present (optional, auto-skipped)")
+            print(f"  [OPT ] {label:26s}: not present ({opt_hint})")
 
     if core_ok and index_ok:
         print("Status: READY (离线核心工具链与本地索引已全部就绪)")
     elif core_ok:
-        print("Status: PARTIAL (核心依赖已就绪；若缺少 Schema/SQLite，请运行 `python fm27.py init`)")
+        print("Status: PARTIAL (核心依赖已就绪；若缺少实体索引，请运行 `python fm27.py init`)")
     else:
         print("Status: MISSING DEPS (请先运行 `pip install -r requirements.txt`)")
 
@@ -97,16 +108,24 @@ def cmd_init(args):
             (os.path.join(ed_root, "data", "format.fmf"), os.path.join(REPO_ROOT, "work", "schema", "format")),
             (os.path.join(ed_root, "data", "basic comps.fmf"), os.path.join(REPO_ROOT, "work", "schema", "basic_comps")),
         ]
+        extracted_any = False
         for src, dst in archives:
             if not os.path.isfile(src):
                 print(f"  [WARN] Not found (skipping): {src}")
                 continue
             written = fmf_decrypt.extract_archive(src, dst, flat=False, quiet=True)
+            extracted_any = True
             print(f"  [OK]   Extracted {os.path.basename(src)} ({len(written)} files -> {dst})")
-        sc = fm27_schema.build_schema()
-        print(f"  [OK]   DB Schema indexed: tables={len(sc['tables'])}, enums={len(sc['enums'])}, fields={len(sc['fields'])}")
-        rsc = fm27_rules.build_rules_schema()
-        print(f"  [OK]   Rules Schema indexed: xmls={rsc['xml_files']}, fields={len(rsc['fields'])}, enums={len(rsc['enums'])}")
+        if extracted_any or fm27_schema.has_extracted_xmls():
+            sc = fm27_schema.build_schema()
+            print(f"  [OK]   DB Schema indexed: tables={len(sc['tables'])}, enums={len(sc['enums'])}, fields={len(sc['fields'])}")
+        else:
+            print("  [SKIP] Editor 27 DB XMLs not found; using built-in core FM27 table definitions.")
+        if extracted_any or fm27_rules.has_extracted_rule_xmls():
+            rsc = fm27_rules.build_rules_schema()
+            print(f"  [OK]   Rules Schema indexed: xmls={rsc['xml_files']}, fields={len(rsc['fields'])}, enums={len(rsc['enums'])}")
+        else:
+            print("  [SKIP] Editor 27 rule-group XMLs not found; skipping fm27_rules_schema.json.")
 
     # 2. Build offline entity SQLite index
     if not args.skip_db:
@@ -131,6 +150,78 @@ def cmd_find(args):
             )
     if not hits:
         print("No matches found.")
+        if args.kind in ("player", "person", "staff") and any("\u4e00" <= ch <= "\u9fff" for ch in args.query):
+            print("Hint: FM27 people DB stores Latin names; try English/pinyin (e.g. 'Haaland', 'Wu Lei') or a UID.")
+
+
+def cmd_squad(args):
+    res = fm27_db_index.list_club_squad(args.club, include_staff=args.staff, limit=args.limit)
+    c = res["club"]
+    print(
+        f"=== Squad: {c.get('name_en') or c.get('uid')} / {c.get('name_zh') or '-'} "
+        f"(uid={c.get('uid')}, count={res['count']}) ==="
+    )
+    for m in res["members"]:
+        print(
+            f"  uid={m['uid']:10d} | {m['role_type']:6s} | {m['name']:24s} | CA={m['ca']:3d} PA={m['pa']:3d} "
+            f"| {m['birth_year']} | {m['nation_zh'] or m['nation_en'] or '-'}"
+        )
+
+
+def cmd_info(args):
+    uid = fm27_db_index.resolve_uid(args.kind, args.target)
+    detail = fm27_db_index.get_entity_detail(args.kind, uid)
+    if not detail:
+        print(f"No {args.kind} found for uid={uid}")
+        sys.exit(1)
+    print(json.dumps(detail, ensure_ascii=False, indent=2))
+
+
+def cmd_merge(args):
+    res = dbc_codec.merge_db_fmf(
+        args.inputs,
+        args.out_fmf,
+        title=args.title,
+        author=args.author,
+        description=args.description or args.title,
+        mode=args.mode,
+        dedupe=args.dedupe,
+    )
+    dd_note = f", deduped={res['deduped_count']}" if args.dedupe else ""
+    print(
+        f"Merged {len(args.inputs)} DB patches -> {res['out_path']} "
+        f"({res['fmf_size']}B, changes={res['changes']}{dd_note})"
+    )
+    if not args.no_test:
+        dres = fm27_db_verify.verify_db_patch(
+            args.out_fmf, check_db_uids=not args.skip_uid_check, run_simulator=False
+        )
+        fm27_db_verify.print_db_verify_report(dres)
+        if not dres["ok"]:
+            sys.exit(1)
+
+
+def cmd_diff(args):
+    res = dbc_codec.diff_db_fmf(args.fmf_a, args.fmf_b, resolve_names=not args.no_names)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    print(f"=== FM27 DB Patch Diff ===")
+    print(f"  A: {res['a']['title']} ({res['a']['changes']} changes)")
+    print(f"  B: {res['b']['title']} ({res['b']['changes']} changes)")
+    print(
+        f"  Summary: +{len(res['added'])} added, -{len(res['removed'])} removed, "
+        f"~{len(res['modified'])} modified, ={res['unchanged_count']} unchanged"
+    )
+    for m in res["modified"]:
+        ent = f" ({m['entity_name']})" if m["entity_name"] else ""
+        print(f"  [~] {m['table']} uid={m['uid']}{ent} | {m['prty']}: {m['old_value']} -> {m['new_value']}")
+    for a in res["added"]:
+        ent = f" ({a['entity_name']})" if a["entity_name"] else ""
+        print(f"  [+] {a['table']} uid={a['uid']}{ent} | {a['prty']} = {a['value']}")
+    for r in res["removed"]:
+        ent = f" ({r['entity_name']})" if r["entity_name"] else ""
+        print(f"  [-] {r['table']} uid={r['uid']}{ent} | {r['prty']} = {r['value']}")
 
 
 def cmd_schema(args):
@@ -170,34 +261,73 @@ def cmd_schema(args):
 def cmd_build(args):
     with open(args.spec_json, encoding="utf-8") as f:
         spec = json.load(f)
-    is_rules = any(k in spec for k in ("divisions", "cups", "super_cups", "nation", "scope", "continent", "tournaments"))
+    if not args.no_test:
+        vres_pre = fm27_validate.validate_spec(spec, check_db=not args.skip_uid_check)
+        for w in vres_pre["warnings"]:
+            print(f"  [WARN] {w['path']}: {w['message']}")
+        if not vres_pre["ok"]:
+            for e in vres_pre["errors"]:
+                print(f"  [ERR]  {e['path']}: {e['message']}", file=sys.stderr)
+            sys.exit(1)
+
+    is_rules = fm27_validate.detect_spec_kind(spec) == "rules"
+    dry_run = getattr(args, "dry_run", False)
+    if dry_run:
+        with tempfile.TemporaryDirectory(prefix="fm27_dry_") as td:
+            tmp_out = os.path.join(td, "dry_run.fmf")
+            if is_rules:
+                res = fm27_rules.build_rules_from_spec(spec, tmp_out, mode=args.mode)
+                tres = fm27_rules.test_rules(tmp_out, run_simulator=False)
+                fm27_rules._print_test_report(tres)
+                ok = tres["ok"]
+                if res.get("changes", 0) > 0:
+                    dres = fm27_db_verify.verify_db_patch(tmp_out, check_db_uids=not args.skip_uid_check, run_simulator=False)
+                    fm27_db_verify.print_db_verify_report(dres)
+                    ok = ok and dres["ok"]
+            else:
+                res = dbc_codec.build_from_spec(spec, tmp_out, mode=args.mode)
+                dres = fm27_db_verify.verify_db_patch(tmp_out, check_db_uids=not args.skip_uid_check, run_simulator=False)
+                fm27_db_verify.print_db_verify_report(dres)
+                ok = dres["ok"]
+            print(f"Dry-run complete (no output file written; changes={res.get('changes', 0)}).")
+            sys.exit(0 if ok else 1)
+
     if is_rules:
         res = fm27_rules.build_rules_from_spec(spec, args.out_fmf, mode=args.mode)
-        print(
-            f"Built rules patch {res['out_path']} ({res['fmf_size']}B, dbc={res['dbc_size']}B, "
-            f"divisions={res['divisions']}, cups={res['cups']}, super_cups={res['super_cups']}, changes={res['changes']})"
-        )
+        if res.get("tournaments"):
+            print(
+                f"Built {res.get('scope', 'tournament')} rules patch {res['out_path']} "
+                f"({res['fmf_size']}B, dbc={res['dbc_size']}B, tournaments={res['tournaments']}, changes={res['changes']})"
+            )
+        else:
+            print(
+                f"Built rules patch {res['out_path']} ({res['fmf_size']}B, dbc={res['dbc_size']}B, "
+                f"divisions={res['divisions']}, cups={res['cups']}, super_cups={res['super_cups']}, changes={res['changes']})"
+            )
         if not args.no_test:
             tres = fm27_rules.test_rules(args.out_fmf, run_simulator=not args.no_sim)
             fm27_rules._print_test_report(tres)
             if not tres["ok"]:
                 sys.exit(1)
+            if res.get("changes", 0) > 0:
+                dres = fm27_db_verify.verify_db_patch(
+                    args.out_fmf, check_db_uids=not args.skip_uid_check, run_simulator=False
+                )
+                fm27_db_verify.print_db_verify_report(dres)
+                if not dres["ok"]:
+                    sys.exit(1)
     else:
         res = dbc_codec.build_from_spec(spec, args.out_fmf, mode=args.mode)
         print(
             f"Built DB patch {res['out_path']} ({res['fmf_size']}B, dbc={res['dbc_size']}B, "
             f"aom={res['aom_size']}B, changes={res['changes']})"
         )
-        if not args.no_test and not args.no_sim:
-            vres = fmf_pack.verify_with_simulator(
-                args.out_fmf, expected_raw=res["dbc_bytes"], expected_details=res["aom_bytes"]
+        if not args.no_test:
+            dres = fm27_db_verify.verify_db_patch(
+                args.out_fmf, check_db_uids=not args.skip_uid_check, run_simulator=not args.no_sim
             )
-            if vres.get("skipped"):
-                print(f"  [SKIP] Native simulator verification: {vres['reason']}")
-            elif vres.get("ok"):
-                print(f"  [OK]   FM27Simulator native verification passed (exit={vres['exit_code']}, raw_match=True)")
-            else:
-                print(json.dumps(vres, indent=2))
+            fm27_db_verify.print_db_verify_report(dres)
+            if not dres["ok"]:
                 sys.exit(1)
 
     if args.install:
@@ -211,7 +341,7 @@ def cmd_build(args):
 def cmd_test(args):
     bundle = dbc_codec.extract_fmf_docs(args.fmf)
     meta = {f["tag"]: f for f in bundle["dbc"]["meta"]}
-    has_rules = bool(meta.get("fles", {}).get("value")) or ("rlgr" in meta)
+    has_rules = bool(meta.get("fles", {}).get("value")) or any(k in meta for k in ("rlgr", "ctrl", "inrl"))
     if has_rules:
         res = fm27_rules.test_rules(args.fmf, run_simulator=not args.no_sim)
         if args.json:
@@ -220,31 +350,17 @@ def cmd_test(args):
             fm27_rules._print_test_report(res)
         ok = res["ok"]
     else:
-        # DB-only patch verification: lossless round-trip + optional simulator
-        raw1 = dbc_codec.encode_dbc_raw(bundle["dbc"])
-        doc2 = dbc_codec.parse_dbc_raw(raw1)
-        raw2 = dbc_codec.encode_dbc_raw(doc2)
-        rt_ok = (raw1 == raw2)
-        sim_res = None if args.no_sim else fmf_pack.verify_with_simulator(args.fmf)
-        ok = rt_ok and (sim_res is None or sim_res.get("ok"))
-        out = {
-            "ok": ok,
-            "title": bundle["title"],
-            "changes": len(bundle["dbc"]["changes"]),
-            "lossless_roundtrip": rt_ok,
-            "simulator": sim_res,
-        }
+        # Full 10-point DB patch semantic & binary verifier
+        out = fm27_db_verify.verify_db_patch(
+            args.fmf,
+            check_db_uids=not args.skip_uid_check,
+            run_simulator=not args.no_sim,
+        )
+        ok = out["ok"]
         if args.json:
             print(json.dumps(out, ensure_ascii=False, indent=2))
         else:
-            print(f"=== FM27 DB Patch Test: {'PASS (通过)' if ok else 'FAIL (失败)'} ===")
-            print(f"  [OK]   Archive: {bundle['title']} (changes={out['changes']}, lossless_roundtrip={rt_ok})")
-            if sim_res:
-                if sim_res.get("skipped"):
-                    print(f"  [SKIP] FM27Simulator: {sim_res['reason']}")
-                else:
-                    tag = "[OK]  " if sim_res["ok"] else "[ERR] "
-                    print(f"  {tag} FM27Simulator: ok={sim_res['ok']}, exit={sim_res.get('exit_code')}, fmf_open={sim_res.get('fmf_open')}")
+            fm27_db_verify.print_db_verify_report(out)
 
     if args.open_editor:
         import subprocess
@@ -264,9 +380,41 @@ def cmd_inspect(args):
     dbc_codec.cmd_inspect(args.fmf, limit=args.limit)
     bundle = dbc_codec.extract_fmf_docs(args.fmf)
     meta = {f["tag"]: f for f in bundle["dbc"]["meta"]}
-    if meta.get("fles", {}).get("value") or "rlgr" in meta:
+    if meta.get("fles", {}).get("value") or any(k in meta for k in ("rlgr", "ctrl", "inrl")):
         print("\n--- League / Cup Rules ---")
         fm27_rules.cmd_inspect_rules(args.fmf, max_depth=args.depth, max_items=args.items)
+
+
+def cmd_validate(args):
+    with open(args.spec_json, encoding="utf-8") as f:
+        spec = json.load(f)
+    res = fm27_validate.validate_spec(spec, check_db=not args.skip_uid_check)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        status = "PASS (通过)" if res["ok"] else "FAIL (失败)"
+        print(f"=== FM27 Spec Validator ({res['kind']}): {status} ===")
+        for w in res["warnings"]:
+            print(f"  [WARN] {w['path']}: {w['message']}")
+        for e in res["errors"]:
+            print(f"  [ERR]  {e['path']}: {e['message']}")
+        print(f"Summary: {len(res['warnings'])} warnings, {len(res['errors'])} errors")
+    sys.exit(0 if res["ok"] else 1)
+
+
+def cmd_export_json(args):
+    bundle = dbc_codec.extract_fmf_docs(args.fmf)
+    os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
+    with open(args.out_json, "w", encoding="utf-8") as f:
+        json.dump(bundle, f, ensure_ascii=False, indent=2)
+    print(f"Exported {args.fmf} -> {args.out_json} (changes={len(bundle['dbc']['changes'])})")
+
+
+def cmd_import_json(args):
+    with open(args.in_json, encoding="utf-8") as f:
+        bundle = json.load(f)
+    res = dbc_codec.pack_from_lossless_json(bundle, args.out_fmf, mode=args.mode)
+    print(f"Packed {res['out_path']} ({res['fmf_size']}B, dbc={res['dbc_size']}B, aom={res['aom_size']}B)")
 
 
 def main():
@@ -297,13 +445,42 @@ def main():
     p_bld.add_argument("spec_json")
     p_bld.add_argument("out_fmf")
     p_bld.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
-    p_bld.add_argument("--no-test", action="store_true", help="Skip automatic post-build test")
+    p_bld.add_argument("--no-test", action="store_true", help="Skip automatic pre/post-build validation & test")
     p_bld.add_argument("--no-sim", action="store_true", help="Skip optional FM27Simulator native check")
+    p_bld.add_argument("--skip-uid-check", action="store_true", help="Skip SQLite entity UID existence check")
+    p_bld.add_argument("--dry-run", action="store_true", help="Validate, compile, and verify in memory without writing out_fmf")
     p_bld.add_argument("--install", action="store_true", help="Also copy built .fmf into FM27 editor data/")
 
-    p_tst = sub.add_parser("test", help="Test any .fmf patch (DB lossless check or 11-point League Rule Tester)")
+    p_sq = sub.add_parser("squad", help="List all players (and optionally staff) in a club from 2700_fm SQLite")
+    p_sq.add_argument("club", help="Club name (EN/ZH/alias) or UID")
+    p_sq.add_argument("--staff", action="store_true", help="Include club staff alongside players")
+    p_sq.add_argument("--limit", type=int, default=80)
+
+    p_inf = sub.add_parser("info", help="Show full local SQLite record for an entity or person")
+    p_inf.add_argument("kind", choices=["player", "person", "staff", "club", "nation", "comp", "city", "stadium", "award"])
+    p_inf.add_argument("target", help="Entity UID or name")
+
+    p_mrg = sub.add_parser("merge", help="Merge multiple DB-only .fmf patches into one and verify")
+    p_mrg.add_argument("out_fmf")
+    p_mrg.add_argument("inputs", nargs="+", help="Two or more DB .fmf paths to merge")
+    p_mrg.add_argument("--title", required=True)
+    p_mrg.add_argument("--author", default="FM27AI")
+    p_mrg.add_argument("--description", default=None)
+    p_mrg.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
+    p_mrg.add_argument("--dedupe", action="store_true", help="Keep last write for duplicate scalar (dtty, duni, prty) edits")
+    p_mrg.add_argument("--no-test", action="store_true")
+    p_mrg.add_argument("--skip-uid-check", action="store_true")
+
+    p_dif = sub.add_parser("diff", help="Show semantic field-level diff between two DB .fmf patches")
+    p_dif.add_argument("fmf_a")
+    p_dif.add_argument("fmf_b")
+    p_dif.add_argument("--no-names", action="store_true", help="Do not resolve entity UIDs via SQLite")
+    p_dif.add_argument("--json", action="store_true")
+
+    p_tst = sub.add_parser("test", help="Test any .fmf patch (10-point DB Verifier or 11-point League Rule Tester)")
     p_tst.add_argument("fmf")
     p_tst.add_argument("--no-sim", action="store_true")
+    p_tst.add_argument("--skip-uid-check", action="store_true", help="Skip SQLite entity UID existence check")
     p_tst.add_argument("--json", action="store_true")
     p_tst.add_argument("--open-editor", action="store_true")
 
@@ -313,16 +490,37 @@ def main():
     p_ins.add_argument("--depth", type=int, default=3)
     p_ins.add_argument("--items", type=int, default=4)
 
+    p_val = sub.add_parser("validate", help="Pre-build validate a DB patch or league-rules JSON spec")
+    p_val.add_argument("spec_json")
+    p_val.add_argument("--skip-uid-check", action="store_true", help="Skip SQLite entity UID & name checks")
+    p_val.add_argument("--json", action="store_true")
+
+    p_exp = sub.add_parser("export-json", help="Losslessly export any .fmf (.dbc + details.aom) to JSON")
+    p_exp.add_argument("fmf")
+    p_exp.add_argument("out_json")
+
+    p_imp = sub.add_parser("import-json", help="Pack a lossless JSON export back into an .fmf archive")
+    p_imp.add_argument("in_json")
+    p_imp.add_argument("out_fmf")
+    p_imp.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
+
     args = ap.parse_args()
     try:
         {
             "doctor": cmd_doctor,
             "init": cmd_init,
             "find": cmd_find,
+            "squad": cmd_squad,
+            "info": cmd_info,
+            "merge": cmd_merge,
+            "diff": cmd_diff,
             "schema": cmd_schema,
             "build": cmd_build,
             "test": cmd_test,
             "inspect": cmd_inspect,
+            "validate": cmd_validate,
+            "export-json": cmd_export_json,
+            "import-json": cmd_import_json,
         }[args.cmd](args)
     except (FileNotFoundError, ValueError) as e:
         print(f"fm27: error: {e}", file=sys.stderr)

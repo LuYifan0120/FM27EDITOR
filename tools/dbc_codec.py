@@ -45,6 +45,7 @@ import zstandard as z
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fmf_decrypt
 import fmf_pack
+import fm27_db_catalog
 import fm27_schema
 import fm27_db_index
 
@@ -425,6 +426,73 @@ def _rand_rdui() -> int:
     return secrets.randbelow(0x7FFFFFFE) + 1
 
 
+def _normalize_color_hex(color: str) -> str:
+    """Normalize '#RRGGBB' or 'RRGGBBAA' / 'AARRGGBB' color string into 8 lowercase hex chars (4 bytes)."""
+    h = str(color).strip().lstrip("#").lower()
+    if len(h) == 6:
+        h += "ff"
+    if len(h) != 8:
+        raise ValueError(f"Color must be 6 or 8 hex chars (#RRGGBB or RRGGBBAA), got {color!r}")
+    try:
+        bytes.fromhex(h)
+    except ValueError as exc:
+        raise ValueError(f"Invalid hex color: {color!r}") from exc
+    return h
+
+
+_STRING_VALUE_TYPES = {
+    "null": TYPE_NULL,
+    "i32": TYPE_I32,
+    "u32": TYPE_U32,
+    "bool": TYPE_BOOL,
+    "float": TYPE_F32,
+    "f32": TYPE_F32,
+    "f64": TYPE_F64,
+    "color": TYPE_COLOR,
+    "i8": TYPE_I8,
+    "u8": TYPE_U8,
+    "u16": TYPE_U16,
+    "i16": TYPE_I16,
+    "i64": TYPE_I64,
+    "id32": TYPE_ID32,
+    "u64": TYPE_U64,
+    "string": TYPE_STRING,
+    "date": TYPE_DATE,
+}
+
+
+def _resolve_typed_value(value_type, value):
+    """Resolve an explicit `value_type` (int TYPE_* or schema string name) into (type_code, encoded_value)."""
+    if isinstance(value_type, int):
+        if value_type == TYPE_COLOR and isinstance(value, str):
+            return TYPE_COLOR, _normalize_color_hex(value)
+        if value_type == TYPE_DATE and isinstance(value, str):
+            return TYPE_DATE, {"iso": value, "extra": 0}
+        return value_type, value
+
+    key = str(value_type).strip().lower()
+    if key == "int":
+        return compact_int_typed(int(value))
+    if key not in _STRING_VALUE_TYPES:
+        raise ValueError(f"Unsupported value_type {value_type!r}")
+    t = _STRING_VALUE_TYPES[key]
+    if t == TYPE_NULL:
+        return TYPE_NULL, None
+    if t == TYPE_BOOL:
+        return TYPE_BOOL, bool(value)
+    if t in (TYPE_F32, TYPE_F64):
+        return t, float(value)
+    if t in (TYPE_I8, TYPE_U8, TYPE_I16, TYPE_U16, TYPE_I32, TYPE_U32, TYPE_I64, TYPE_U64, TYPE_ID32):
+        return t, int(value)
+    if t == TYPE_STRING:
+        return TYPE_STRING, str(value)
+    if t == TYPE_DATE:
+        return TYPE_DATE, ({"iso": value, "extra": 0} if isinstance(value, str) else value)
+    if t == TYPE_COLOR:
+        return TYPE_COLOR, _normalize_color_hex(value)
+    return t, value
+
+
 def _ref_record(ref_tag: str, target_id: int) -> dict:
     db_t, db_v = compact_int_typed(target_id)
     return _fld("nwvl", TYPE_RECORD, [
@@ -449,6 +517,29 @@ class PatchBuilder:
             if k.lstrip("-").isdigit()
         }
         self._next_new_db_id = 2002200001
+        self._allocated_uids = set()
+        self.refs = {}  # symbolic ref name -> {"kind", "db_id", "uid"}
+
+    def _alloc_new_ids(self, db_id: int = None, uid: int = None) -> tuple:
+        """Allocate collision-free (db_id, uid) cleanly above FM27's 2700_fm max UID (2002042637)."""
+        if db_id is None:
+            db_id = self._next_new_db_id
+            self._next_new_db_id += 1
+        if uid is None:
+            while True:
+                cand = secrets.randbelow(140_000_000) + 2002200001
+                if cand not in self._allocated_uids:
+                    uid = cand
+                    break
+        self._allocated_uids.add(uid)
+        return db_id, uid
+
+    _TABLE_ALIASES = {
+        "player": "person",
+        "staff": "person",
+        "comp": "competition",
+        "national_team": "national team",
+    }
 
     def resolve_table(self, table) -> int:
         if isinstance(table, int):
@@ -456,6 +547,7 @@ class PatchBuilder:
         key = str(table).strip().lower()
         if key.isdigit():
             return int(key)
+        key = self._TABLE_ALIASES.get(key, key)
         if key in self._table_name_to_id:
             return self._table_name_to_id[key]
         raise ValueError(f"Unknown FM27 table: {table!r}")
@@ -483,11 +575,13 @@ class PatchBuilder:
             if not os.path.exists(fm27_db_index.DEFAULT_SQLITE_PATH):
                 return None
             conn = sqlite3.connect(fm27_db_index.DEFAULT_SQLITE_PATH)
-            row = conn.execute(
-                "SELECT ca, pa, club_uid, nation_uid FROM people WHERE uid = ?", (uid,)
-            ).fetchone()
-            conn.close()
-            return row
+            try:
+                row = conn.execute(
+                    "SELECT ca, pa, club_uid, nation_uid FROM people WHERE uid = ?", (uid,)
+                ).fetchone()
+                return row
+            finally:
+                conn.close()
         except Exception:
             return None
 
@@ -496,13 +590,62 @@ class PatchBuilder:
                    club_id: int = None, nation_id: int = None,
                    comp_id: int = None, cont_id: int = None,
                    city_id: int = None, stadium_id: int = None,
-                   award_id: int = None,
+                   award_id: int = None, person_id: int = None,
                    date: str = None, color: str = None,
                    old_value=None):
-        """Edit a single property on an existing database record (with valid odvl)."""
+        """Edit a single property on an existing database record (with valid odvl & catalog guards)."""
         dtty = self.resolve_table(table)
         if db_id is None:
             db_id = uid
+
+        # Catalog-guided guards: catch casing typos, wrong table, and auto-coerce date/color/ref values
+        finfo = fm27_db_catalog.get_field_info(field_code)
+        if finfo is None:
+            suggested = fm27_db_catalog.suggest_fourcc(field_code)
+            if suggested:
+                raise ValueError(
+                    f"FourCC case mismatch {field_code!r}; official FM27 FourCC is {suggested!r}"
+                )
+        else:
+            if dtty != finfo["dtty"]:
+                expected_name = fm27_schema.BUILTIN_TABLES.get(str(finfo["dtty"]), f"table#{finfo['dtty']}")
+                raise ValueError(
+                    f"Field {field_code!r} ({finfo['name']}) belongs to table {expected_name!r} "
+                    f"(dtty={finfo['dtty']}), not {table!r} (dtty={dtty})"
+                )
+            ftype = finfo["type"]
+            no_explicit_ref = all(
+                x is None for x in (club_id, nation_id, comp_id, cont_id, city_id, stadium_id, award_id, person_id, date, color)
+            )
+            if no_explicit_ref and value is not None:
+                if ftype == "date" and isinstance(value, str) and value_type is None:
+                    date, value = value, None
+                elif ftype == "color" and isinstance(value, str) and value_type is None:
+                    color, value = value, None
+                elif ftype.startswith("ref:"):
+                    ref_kind = ftype.split(":", 1)[1]
+                    if ref_kind == "club":
+                        club_id, value = fm27_db_index.resolve_uid("club", value), None
+                    elif ref_kind == "nation":
+                        nation_id, value = fm27_db_index.resolve_uid("nation", value), None
+                    elif ref_kind == "comp":
+                        comp_id, value = fm27_db_index.resolve_uid("comp", value), None
+                    elif ref_kind == "city":
+                        city_id, value = fm27_db_index.resolve_uid("city", value), None
+                    elif ref_kind == "stadium":
+                        stadium_id, value = fm27_db_index.resolve_uid("stadium", value), None
+                    elif ref_kind == "award":
+                        award_id, value = fm27_db_index.resolve_uid("award", value), None
+                    elif ref_kind == "person":
+                        person_id, value = fm27_db_index.resolve_uid("person", value), None
+                    elif ref_kind == "cont":
+                        cont_id, value = int(value), None
+            if ftype == "int" and isinstance(value, int) and not isinstance(value, bool):
+                mn, mx = finfo.get("min"), finfo.get("max")
+                if (mn is not None and value < mn) or (mx is not None and value > mx):
+                    raise ValueError(
+                        f"Value {value} for {field_code!r} ({finfo['name']}) out of valid FM27 range [{mn}..{mx}]"
+                    )
 
         od_t, od_v = None, None
         old_p = self._lookup_old_person(uid) if (dtty == 1 and old_value is None) else None
@@ -534,11 +677,14 @@ class PatchBuilder:
         elif award_id is not None:
             nw_t, nw_v = TYPE_RECORD, _ref_record("awrd", award_id)["value"]
             od_t, od_v = TYPE_NULL, None
+        elif person_id is not None:
+            nw_t, nw_v = TYPE_RECORD, _ref_record("Pers", person_id)["value"]
+            od_t, od_v = TYPE_NULL, None
         elif date is not None:
             nw_t, nw_v = TYPE_DATE, {"iso": date, "extra": 0}
             od_t, od_v = TYPE_DATE, {"iso": "1900-01-01", "extra": 0}
         elif color is not None:
-            nw_t, nw_v = TYPE_COLOR, color.lstrip("#")
+            nw_t, nw_v = TYPE_COLOR, _normalize_color_hex(color)
             od_t, od_v = TYPE_NULL, None
         elif value is None:
             nw_t, nw_v = TYPE_NULL, None
@@ -547,8 +693,19 @@ class PatchBuilder:
             else:
                 od_t, od_v = TYPE_NULL, None
         elif value_type is not None:
-            nw_t, nw_v = value_type, value
-            od_t, od_v = TYPE_NULL, None
+            nw_t, nw_v = _resolve_typed_value(value_type, value)
+            if nw_t == TYPE_DATE:
+                od_t, od_v = TYPE_DATE, {"iso": "1900-01-01", "extra": 0}
+            elif nw_t == TYPE_BOOL:
+                od_t, od_v = TYPE_BOOL, not nw_v
+            elif nw_t == TYPE_STRING:
+                od_t, od_v = TYPE_STRING, ""
+            elif nw_t in (TYPE_F32, TYPE_F64):
+                od_t, od_v = nw_t, 0.0
+            elif nw_t in (TYPE_I8, TYPE_U8, TYPE_I16, TYPE_U16, TYPE_I32, TYPE_U32, TYPE_I64, TYPE_U64):
+                od_t, od_v = TYPE_U8, 0
+            else:
+                od_t, od_v = TYPE_NULL, None
         elif isinstance(value, bool):
             nw_t, nw_v = TYPE_BOOL, value
             od_t, od_v = TYPE_BOOL, not value
@@ -587,18 +744,33 @@ class PatchBuilder:
 
     def transfer_player(self, person_uid: int, club_id=None,
                         contract_expiry: str = None, join_date: str = None,
-                        club_job: int = None):
+                        club_job: int = None, wage: int = None,
+                        contract_type=None, squad_number: int = None,
+                        contract_signed: str = None, cancel_loan: bool = False,
+                        db_id: int = None):
         """Transfer an existing player to `club_id` (or None for free agent)."""
+        if cancel_loan:
+            self.edit_field("Person", person_uid, "Pion", value=False, db_id=db_id)
+            self.edit_field("Person", person_uid, "PLcl", value=None, db_id=db_id)
         if club_id is None:
-            self.edit_field("Person", person_uid, "Pcti", value=None)
+            self.edit_field("Person", person_uid, "Pcti", value=None, db_id=db_id)
         else:
-            self.edit_field("Person", person_uid, "Pcti", club_id=club_id)
+            self.edit_field("Person", person_uid, "Pcti", club_id=club_id, db_id=db_id)
         if club_job is not None:
-            self.edit_field("Person", person_uid, "PCJO", value=club_job)
+            self.edit_field("Person", person_uid, "PCJO", value=club_job, db_id=db_id)
+        if contract_type is not None:
+            ct_v = self._resolve_enum(contract_type, self._CONTRACT_TYPE_MAP, "contract_type")
+            self.edit_field("Person", person_uid, "Pces", value=ct_v, db_id=db_id)
         if join_date is not None:
-            self.edit_field("Person", person_uid, "Pcjd", date=join_date)
+            self.edit_field("Person", person_uid, "Pcjd", date=join_date, db_id=db_id)
+        if contract_signed is not None:
+            self.edit_field("Person", person_uid, "Pcsd", date=contract_signed, db_id=db_id)
         if contract_expiry is not None:
-            self.edit_field("Person", person_uid, "Pcex", date=contract_expiry)
+            self.edit_field("Person", person_uid, "Pcex", date=contract_expiry, db_id=db_id)
+        if wage is not None:
+            self.edit_field("Person", person_uid, "Pcwg", value=int(wage), db_id=db_id)
+        if squad_number is not None:
+            self.edit_field("Person", person_uid, "Psnu", value=int(squad_number), db_id=db_id)
 
     # --- Complete player creation lookup maps & realistic attribute templates ---
     _ETHNICITY_MAP = {
@@ -663,10 +835,20 @@ class PatchBuilder:
         "u19": 8, "u18": 9, "u17": 10, "u16": 11,
     }
     _POS_ALIAS = {
-        "GK": "Pgoa", "DL": "Pdls", "DC": "Pdce", "DR": "Pdrs",
-        "WBL": "Pwbl", "DM": "Pdmc", "WBR": "Pwbr",
-        "ML": "Pmls", "MC": "Pmce", "MR": "Pmrs",
-        "AML": "Paml", "AMC": "Pamc", "AMR": "Pamr", "ST": "Pace",
+        "GK": "Pgoa", "门将": "Pgoa",
+        "DL": "Pdls", "LB": "Pdls", "左后卫": "Pdls",
+        "DC": "Pdce", "CB": "Pdce", "中后卫": "Pdce", "中卫": "Pdce",
+        "DR": "Pdrs", "RB": "Pdrs", "右后卫": "Pdrs",
+        "WBL": "Pwbl", "LWB": "Pwbl", "左翼卫": "Pwbl",
+        "DM": "Pdmc", "CDM": "Pdmc", "DMC": "Pdmc", "后腰": "Pdmc",
+        "WBR": "Pwbr", "RWB": "Pwbr", "右翼卫": "Pwbr",
+        "ML": "Pmls", "LM": "Pmls", "左前卫": "Pmls",
+        "MC": "Pmce", "CM": "Pmce", "中前卫": "Pmce", "中场": "Pmce",
+        "MR": "Pmrs", "RM": "Pmrs", "右前卫": "Pmrs",
+        "AML": "Paml", "LW": "Paml", "左边锋": "Paml",
+        "AMC": "Pamc", "CAM": "Pamc", "前腰": "Pamc",
+        "AMR": "Pamr", "RW": "Pamr", "右边锋": "Pamr",
+        "ST": "Pace", "STC": "Pace", "CF": "Pace", "FW": "Pace", "前锋": "Pace", "中锋": "Pace",
     }
     _ALL_POS_CODES = [
         "Pgoa", "Pdls", "Pdce", "Pdrs", "Pwbl", "Pdmc", "Pwbr",
@@ -950,20 +1132,16 @@ class PatchBuilder:
             "text": 3, "文字": 3, "shorts": 4, "短裤": 4, "socks": 5, "球袜": 5,
         }.get(str(part).strip().lower(), int(part) if str(part).isdigit() else 1)
 
-        def _hex8(c: str) -> str:
-            h = c.lstrip("#").lower()
-            return (h + "ff") if len(h) == 6 else h
-
         updates = [
             ("ktpr", TYPE_U8, part_enum),
             ("kits", *compact_int_typed(int(kit_style))),
-            ("ksfg", TYPE_COLOR, _hex8(fg_color)),
-            ("ksbg", TYPE_COLOR, _hex8(bg_color)),
+            ("ksfg", TYPE_COLOR, _normalize_color_hex(fg_color)),
+            ("ksbg", TYPE_COLOR, _normalize_color_hex(bg_color)),
         ]
         if outline_color:
-            updates.append(("ksou", TYPE_COLOR, _hex8(outline_color)))
+            updates.append(("ksou", TYPE_COLOR, _normalize_color_hex(outline_color)))
         if number_color and part_enum not in (3, 5):
-            updates.append(("nmcl", TYPE_COLOR, _hex8(number_color)))
+            updates.append(("nmcl", TYPE_COLOR, _normalize_color_hex(number_color)))
         if part_enum == 1 and back_style:
             updates.append(("bost", TYPE_U8, int(back_style)))
         if alt_number:
@@ -1107,7 +1285,7 @@ class PatchBuilder:
         )
 
     def create_player(self, first_name: str, second_name: str, dob: str,
-                      nation_id: int, club_id: int = None,
+                      nation_id: int = None, club_id: int = None,
                       ca: int = None, pa: int = None,
                       height: int = None, common_name: str = None,
                       full_name: str = None, shirt_name: str = None,
@@ -1136,11 +1314,7 @@ class PatchBuilder:
         5 hidden attributes (auto-filled consistently with CA & primary position when
         `auto_fill=True`), and player traits (PPMs).
         """
-        if db_id is None:
-            db_id = self._next_new_db_id
-            self._next_new_db_id += 1
-        if uid is None:
-            uid = secrets.randbelow(0x70000000) + 0x01000000
+        db_id, uid = self._alloc_new_ids(db_id=db_id, uid=uid)
 
         def _set_int(code: str, val: int, od: int = 0):
             t, v = compact_int_typed(val)
@@ -1218,10 +1392,11 @@ class PatchBuilder:
                 1, db_id, uid, "Pcbi", TYPE_RECORD, _ref_record("city", birth_city_id)["value"],
                 odvl_type=TYPE_NULL, odvl_val=None,
             )
-        self.add_raw_change(
-            1, db_id, uid, "Pnti", TYPE_RECORD, _ref_record("Nnat", nation_id)["value"],
-            odvl_type=TYPE_NULL, odvl_val=None,
-        )
+        if nation_id is not None:
+            self.add_raw_change(
+                1, db_id, uid, "Pnti", TYPE_RECORD, _ref_record("Nnat", nation_id)["value"],
+                odvl_type=TYPE_NULL, odvl_val=None,
+            )
         nat_info_val = (
             self._resolve_enum(nationality_info, self._NAT_INFO_MAP, "nationality_info")
             if nationality_info is not None
@@ -1284,14 +1459,31 @@ class PatchBuilder:
             _set_int("PPAB", pa, od=0)
 
         # 6. Positions (normalize aliases + extract any position codes placed in attributes)
-        raw_attrs = dict(attributes or {})
+        raw_attrs = {}
         pos_map = {}
         for k, v in (positions or {}).items():
-            code = self._POS_ALIAS.get(str(k).upper(), k)
-            pos_map[code] = int(v)
-        for code in list(raw_attrs.keys()):
-            if code in self._ALL_POS_CODES:
-                pos_map[code] = int(raw_attrs.pop(code))
+            raw_k = str(k).strip()
+            code = self._POS_ALIAS.get(raw_k.upper(), self._POS_ALIAS.get(raw_k, raw_k))
+            if code not in self._ALL_POS_CODES:
+                raise ValueError(
+                    f"Unknown player position {k!r}; use GK/DL/DC/DR/WBL/DM/WBR/ML/MC/MR/AML/AMC/AMR/ST "
+                    f"(or CB/LB/RB/CDM/CM/CAM/LW/RW/CF)"
+                )
+            pos_map[code] = max(1, min(20, int(v)))
+        for k, v in (attributes or {}).items():
+            if k in self._ALL_POS_CODES:
+                pos_map[k] = max(1, min(20, int(v)))
+            else:
+                acode = fm27_db_catalog.resolve_player_attr_code(k)
+                finfo = fm27_db_catalog.get_field_info(acode)
+                iv = int(v)
+                if finfo and finfo["type"] == "int":
+                    mn, mx = finfo.get("min"), finfo.get("max")
+                    if (mn is not None and iv < mn) or (mx is not None and iv > mx):
+                        raise ValueError(f"Attribute {k!r} ({acode}) value {iv} out of range [{mn}..{mx}]")
+                raw_attrs[acode] = iv
+        if auto_fill and not pos_map:
+            pos_map["Pace"] = 20
         if auto_fill and pos_map:
             for code in self._ALL_POS_CODES:
                 _set_int(code, pos_map.get(code, 1), od=0)
@@ -1301,9 +1493,9 @@ class PatchBuilder:
 
         # 7. Attributes (auto-complete all 36 outfield + 8 personality + 5 hidden + rep if auto_fill)
         if left_foot is not None:
-            raw_attrs["PDlf"] = int(left_foot)
+            raw_attrs["PDlf"] = max(1, min(20, int(left_foot)))
         if right_foot is not None:
-            raw_attrs["PDri"] = int(right_foot)
+            raw_attrs["PDri"] = max(1, min(20, int(right_foot)))
 
         final_attrs = (
             self._generate_realistic_attrs(ca, pos_map, raw_attrs)
@@ -1329,30 +1521,32 @@ class PatchBuilder:
         """Attach Trained-at-Club (Phgc) and Trained-in-Nation (Phgn) entries to a player."""
         for hc in (home_grown_clubs or []):
             cid = hc["club_id"] if isinstance(hc, dict) else int(hc)
-            hgty = hc.get("type", 1) if isinstance(hc, dict) else 1
-            self._emit_list_add_ref(
-                1, db_id, uid, "Phgc", "club", "Ttea", cid,
-                default_olvl_fields=[_fld("hgty", TYPE_U8, hgty), _fld("club", TYPE_NULL, None)],
+            hgty = int(hc.get("type", 1)) if isinstance(hc, dict) else 1
+            updates = [("club", TYPE_RECORD, _ref_record("Ttea", cid)["value"])]
+            if hgty != 1:
+                updates.append(("hgty", TYPE_U8, hgty))
+            self._emit_list_add_item(
+                1, db_id, uid, "Phgc", updates,
+                initial_olvl=[_fld("hgty", TYPE_U8, 1), _fld("club", TYPE_NULL, None)],
             )
         for hn in (home_grown_nations or []):
             nid = hn["nation_id"] if isinstance(hn, dict) else int(hn)
-            hgty = hn.get("type", 1) if isinstance(hn, dict) else 1
-            self._emit_list_add_ref(
-                1, db_id, uid, "Phgn", "nati", "Nnat", nid,
-                default_olvl_fields=[_fld("hgty", TYPE_U8, hgty), _fld("nati", TYPE_NULL, None)],
+            hgty = int(hn.get("type", 1)) if isinstance(hn, dict) else 1
+            updates = [("nati", TYPE_RECORD, _ref_record("Nnat", nid)["value"])]
+            if hgty != 1:
+                updates.append(("hgty", TYPE_U8, hgty))
+            self._emit_list_add_item(
+                1, db_id, uid, "Phgn", updates,
+                initial_olvl=[_fld("hgty", TYPE_U8, 1), _fld("nati", TYPE_NULL, None)],
             )
 
     def create_staff(self, first_name: str, second_name: str, dob: str,
-                     nation_id: int, club_id: int = None,
+                     nation_id: int = None, club_id: int = None,
                      role: str = "manager", ca: int = 130, pa: int = 150,
                      wage: int = None, join_date: str = None, contract_expiry: str = None,
                      attributes: dict = None, db_id: int = None, uid: int = None) -> tuple:
         """Create a new Non-Player / Staff record (Manager, Coach, Scout, DoF, Physio)."""
-        if db_id is None:
-            db_id = self._next_new_db_id
-            self._next_new_db_id += 1
-        if uid is None:
-            uid = secrets.randbelow(0x70000000) + 0x01000000
+        db_id, uid = self._alloc_new_ids(db_id=db_id, uid=uid)
 
         role_field = {
             "manager": "PPmn", "主教练": "PPmn",
@@ -1381,8 +1575,9 @@ class PatchBuilder:
                             odvl_type=TYPE_STRING, odvl_val="", extra_fields=[_fld("ISLF", TYPE_BOOL, True)])
         self.add_raw_change(1, db_id, uid, "Pdob", TYPE_DATE, {"iso": dob, "extra": 0},
                             odvl_type=TYPE_DATE, odvl_val={"iso": "1900-01-01", "extra": 0})
-        self.add_raw_change(1, db_id, uid, "Pnti", TYPE_RECORD, _ref_record("Nnat", nation_id)["value"],
-                            odvl_type=TYPE_NULL, odvl_val=None)
+        if nation_id is not None:
+            self.add_raw_change(1, db_id, uid, "Pnti", TYPE_RECORD, _ref_record("Nnat", nation_id)["value"],
+                                odvl_type=TYPE_NULL, odvl_val=None)
         if club_id is not None:
             self.add_raw_change(1, db_id, uid, "Pcti", TYPE_RECORD, _ref_record("Ttea", club_id)["value"],
                                 odvl_type=TYPE_NULL, odvl_val=None)
@@ -1404,16 +1599,12 @@ class PatchBuilder:
             self.add_raw_change(1, db_id, uid, code, t, v, odvl_type=TYPE_U8, odvl_val=0)
         return db_id, uid
 
-    def create_club(self, name: str, nation_id: int, short_name: str = None,
+    def create_club(self, name: str, nation_id: int = None, short_name: str = None,
                     city_id: int = None, stadium_id: int = None, comp_id: int = None,
                     reputation: int = 5000, balance: int = 10000000, transfer_budget: int = 5000000,
                     facilities: dict = None, db_id: int = None, uid: int = None) -> tuple:
         """Create a brand-new Club record (dtty=3)."""
-        if db_id is None:
-            db_id = self._next_new_db_id
-            self._next_new_db_id += 1
-        if uid is None:
-            uid = secrets.randbelow(0x70000000) + 0x01000000
+        db_id, uid = self._alloc_new_ids(db_id=db_id, uid=uid)
 
         self.add_raw_change(
             55, 1, 1, "ADDR", TYPE_RECORD,
@@ -1422,8 +1613,9 @@ class PatchBuilder:
         )
         self.add_raw_change(3, db_id, uid, "Cnam", TYPE_STRING, name, odvl_type=TYPE_STRING, odvl_val="")
         self.add_raw_change(3, db_id, uid, "Csna", TYPE_STRING, short_name or name, odvl_type=TYPE_STRING, odvl_val="")
-        self.add_raw_change(3, db_id, uid, "Cnti", TYPE_RECORD, _ref_record("Nnat", nation_id)["value"],
-                            odvl_type=TYPE_NULL, odvl_val=None)
+        if nation_id is not None:
+            self.add_raw_change(3, db_id, uid, "Cnti", TYPE_RECORD, _ref_record("Nnat", nation_id)["value"],
+                                odvl_type=TYPE_NULL, odvl_val=None)
         if city_id is not None:
             self.add_raw_change(3, db_id, uid, "Ccti", TYPE_RECORD, _ref_record("city", city_id)["value"],
                                 odvl_type=TYPE_NULL, odvl_val=None)
@@ -1438,19 +1630,237 @@ class PatchBuilder:
                 t, v = compact_int_typed(val)
                 self.add_raw_change(3, db_id, uid, code, t, v, odvl_type=TYPE_U8, odvl_val=0)
         for code, val in (facilities or {}).items():
-            t, v = compact_int_typed(int(val))
-            self.add_raw_change(3, db_id, uid, code, t, v, odvl_type=TYPE_U8, odvl_val=0)
+            if str(code).strip().lower() == "all":
+                for fc in fm27_db_catalog.ALL_CLUB_FACILITY_CODES:
+                    t, v = compact_int_typed(max(1, min(20, int(val))))
+                    self.add_raw_change(3, db_id, uid, fc, t, v, odvl_type=TYPE_U8, odvl_val=0)
+            else:
+                fc = fm27_db_catalog.resolve_club_facility_code(code)
+                t, v = compact_int_typed(max(1, min(20, int(val))))
+                self.add_raw_change(3, db_id, uid, fc, t, v, odvl_type=TYPE_U8, odvl_val=0)
         return db_id, uid
+
+    def edit_player(self, person_uid: int, ca: int = None, pa: int = None,
+                    height: int = None, weight: int = None, dob: str = None,
+                    first_name: str = None, second_name: str = None,
+                    common_name: str = None, full_name: str = None, shirt_name: str = None,
+                    nation_id: int = None, club_id=...,
+                    wage: int = None, join_date: str = None, contract_signed: str = None,
+                    contract_expiry: str = None, contract_type=None,
+                    squad_number: int = None, preferred_squad_number: int = None,
+                    squad_status=None, left_foot: int = None, right_foot: int = None,
+                    positions: dict = None, attributes: dict = None,
+                    traits: list = None, remove_traits: list = None,
+                    second_nations: list = None,
+                    home_grown_clubs: list = None, home_grown_nations: list = None,
+                    intl_apps: int = None, intl_goals: int = None,
+                    u21_apps: int = None, u21_goals: int = None,
+                    current_rep: int = None, home_rep: int = None, world_rep: int = None,
+                    db_id: int = None):
+        """High-level declarative editor for an existing player (supports EN/ZH positions, attrs, traits, HG)."""
+        eff_db = db_id if db_id is not None else person_uid
+        for code, val in [
+            ("Pfna", first_name), ("Psna", second_name), ("Pcna", common_name),
+            ("Pfln", full_name), ("PShN", shirt_name),
+        ]:
+            if val is not None:
+                self.edit_field("Person", person_uid, code, value=val, db_id=db_id)
+        if dob is not None:
+            self.edit_field("Person", person_uid, "Pdob", date=dob, db_id=db_id)
+        if nation_id is not None:
+            self.edit_field("Person", person_uid, "Pnti", nation_id=nation_id, db_id=db_id)
+        if club_id is not ...:
+            if club_id is None:
+                self.edit_field("Person", person_uid, "Pcti", value=None, db_id=db_id)
+            else:
+                self.edit_field("Person", person_uid, "Pcti", club_id=club_id, db_id=db_id)
+        for code, dt in [("Pcjd", join_date), ("Pcsd", contract_signed), ("Pcex", contract_expiry)]:
+            if dt is not None:
+                self.edit_field("Person", person_uid, code, date=dt, db_id=db_id)
+        if contract_type is not None:
+            ct_v = self._resolve_enum(contract_type, self._CONTRACT_TYPE_MAP, "contract_type")
+            self.edit_field("Person", person_uid, "Pces", value=ct_v, db_id=db_id)
+        if squad_status is not None:
+            ss_v = self._resolve_enum(squad_status, self._SQUAD_STATUS_MAP, "squad_status")
+            self.edit_field("Person", person_uid, "PMsq", value=ss_v, db_id=db_id)
+        for code, val in [
+            ("PCAB", ca), ("PPAB", pa), ("Phes", height), ("Pwei", weight),
+            ("Pcwg", wage), ("Psnu", squad_number), ("Ppsq", preferred_squad_number),
+            ("PDlf", left_foot), ("PDri", right_foot),
+            ("Piap", intl_apps), ("Pigl", intl_goals), ("Puia", u21_apps), ("Puig", u21_goals),
+            ("PCRP", current_rep), ("PHRP", home_rep), ("PWRP", world_rep),
+        ]:
+            if val is not None:
+                self.edit_field("Person", person_uid, code, value=int(val), db_id=db_id)
+        for k, v in (positions or {}).items():
+            raw_k = str(k).strip()
+            pcode = self._POS_ALIAS.get(raw_k.upper(), self._POS_ALIAS.get(raw_k, raw_k))
+            if pcode not in self._ALL_POS_CODES:
+                raise ValueError(f"Unknown player position {k!r}")
+            self.edit_field("Person", person_uid, pcode, value=int(v), db_id=db_id)
+        for k, v in (attributes or {}).items():
+            acode = fm27_db_catalog.resolve_player_attr_code(k)
+            self.edit_field("Person", person_uid, acode, value=int(v), db_id=db_id)
+        for tr in (traits or []):
+            tr_s = str(tr).strip()
+            tcode = tr_s if (len(tr_s) == 4 and tr_s.startswith("PM")) else self._TRAIT_ALIAS.get(tr_s.lower())
+            if not tcode:
+                raise ValueError(f"Unknown player trait: {tr!r}")
+            self.edit_field("Person", person_uid, tcode, value=True, db_id=db_id)
+        for tr in (remove_traits or []):
+            tr_s = str(tr).strip()
+            tcode = tr_s if (len(tr_s) == 4 and tr_s.startswith("PM")) else self._TRAIT_ALIAS.get(tr_s.lower())
+            if not tcode:
+                raise ValueError(f"Unknown player trait: {tr!r}")
+            self.edit_field("Person", person_uid, tcode, value=False, db_id=db_id)
+        for sn_id in (second_nations or []):
+            self._emit_list_add_ref(
+                1, eff_db, person_uid, "PNRs", "nati", "Nnat", sn_id,
+                default_olvl_fields=[_fld("ntin", TYPE_U8, 80), _fld("nati", TYPE_NULL, None)],
+            )
+        if home_grown_clubs or home_grown_nations:
+            self.add_player_home_grown(
+                eff_db, person_uid,
+                home_grown_clubs=home_grown_clubs,
+                home_grown_nations=home_grown_nations,
+            )
+
+    def edit_club(self, club_uid: int, name: str = None, short_name: str = None,
+                  nation_id: int = None, city_id: int = None, stadium_id: int = None,
+                  comp_id=..., reputation: int = None, balance: int = None,
+                  transfer_budget: int = None, wage_budget: int = None,
+                  color: str = None, facilities: dict = None, db_id: int = None):
+        """High-level declarative editor for an existing club (finances, facilities, stadium, division, color)."""
+        if name is not None:
+            self.edit_field("Club", club_uid, "Cnam", value=name, db_id=db_id)
+        if short_name is not None:
+            self.edit_field("Club", club_uid, "Csna", value=short_name, db_id=db_id)
+        if nation_id is not None:
+            self.edit_field("Club", club_uid, "Cnti", nation_id=nation_id, db_id=db_id)
+        if city_id is not None:
+            self.edit_field("Club", club_uid, "Ccti", city_id=city_id, db_id=db_id)
+        if stadium_id is not None:
+            self.edit_field("Club", club_uid, "Csti", stadium_id=stadium_id, db_id=db_id)
+        if comp_id is not ...:
+            if comp_id is None:
+                self.edit_field("Club", club_uid, "Cdvi", value=None, db_id=db_id)
+            else:
+                self.edit_field("Club", club_uid, "Cdvi", comp_id=comp_id, db_id=db_id)
+        for code, val in [
+            ("Crep", reputation), ("Ccba", balance), ("Ctbu", transfer_budget), ("Cwbu", wage_budget),
+        ]:
+            if val is not None:
+                self.edit_field("Club", club_uid, code, value=int(val), db_id=db_id)
+        if color is not None:
+            self.edit_field("Club", club_uid, "Ccol", color=color, db_id=db_id)
+        if facilities:
+            resolved_facs = {}
+            if "all" in facilities:
+                for fc in fm27_db_catalog.ALL_CLUB_FACILITY_CODES:
+                    resolved_facs[fc] = int(facilities["all"])
+            for k, v in facilities.items():
+                if str(k).strip().lower() == "all":
+                    continue
+                resolved_facs[fm27_db_catalog.resolve_club_facility_code(k)] = int(v)
+            for fc, fv in resolved_facs.items():
+                self.edit_field("Club", club_uid, fc, value=fv, db_id=db_id)
+
+    def edit_staff(self, person_uid: int, ca: int = None, pa: int = None,
+                   dob: str = None, nation_id: int = None, club_id=...,
+                   role: str = None, wage: int = None,
+                   join_date: str = None, contract_expiry: str = None,
+                   attributes: dict = None, db_id: int = None):
+        """High-level declarative editor for an existing staff / manager record."""
+        role_map = {
+            "manager": "PPmn", "主教练": "PPmn",
+            "assistant": "PPam", "助理教练": "PPam",
+            "coach": "PPco", "教练": "PPco",
+            "gk_coach": "PPgk", "门将教练": "PPgk",
+            "fitness": "PPfc", "体能教练": "PPfc",
+            "scout": "PPsc", "球探": "PPsc",
+            "dof": "PPdf", "体育总监": "PPdf",
+            "hoyd": "PPhy", "青训主管": "PPhy",
+            "physio": "PPph", "队医": "PPph",
+        }
+        if dob is not None:
+            self.edit_field("Person", person_uid, "Pdob", date=dob, db_id=db_id)
+        if nation_id is not None:
+            self.edit_field("Person", person_uid, "Pnti", nation_id=nation_id, db_id=db_id)
+        if club_id is not ...:
+            if club_id is None:
+                self.edit_field("Person", person_uid, "Pcti", value=None, db_id=db_id)
+            else:
+                self.edit_field("Person", person_uid, "Pcti", club_id=club_id, db_id=db_id)
+        if join_date is not None:
+            self.edit_field("Person", person_uid, "Pcjd", date=join_date, db_id=db_id)
+        if contract_expiry is not None:
+            self.edit_field("Person", person_uid, "Pcex", date=contract_expiry, db_id=db_id)
+        if wage is not None:
+            self.edit_field("Person", person_uid, "Pcwg", value=int(wage), db_id=db_id)
+        if role is not None:
+            rf = role_map.get(str(role).strip().lower())
+            if not rf:
+                raise ValueError(f"Unknown staff role {role!r}; choose from {sorted(role_map)}")
+            self.edit_field("Person", person_uid, rf, value=20, db_id=db_id)
+        if ca is not None:
+            self.edit_field("Person", person_uid, "PCAB", value=int(ca), db_id=db_id)
+        if pa is not None:
+            self.edit_field("Person", person_uid, "PPAB", value=int(pa), db_id=db_id)
+        for k, v in (attributes or {}).items():
+            acode = fm27_db_catalog.resolve_player_attr_code(k)
+            self.edit_field("Person", person_uid, acode, value=int(v), db_id=db_id)
+
+    def edit_stadium(self, stadium_uid: int, name: str = None, city_id: int = None,
+                     capacity: int = None, seating: int = None, expansion: int = None,
+                     db_id: int = None):
+        """High-level declarative editor for an existing stadium."""
+        if name is not None:
+            self.edit_field("Stadium", stadium_uid, "Snam", value=name, db_id=db_id)
+        if city_id is not None:
+            self.edit_field("Stadium", stadium_uid, "Scti", city_id=city_id, db_id=db_id)
+        if expansion is not None:
+            self.edit_field("Stadium", stadium_uid, "Secy", value=int(expansion), db_id=db_id)
+        if capacity is not None:
+            self.edit_field("Stadium", stadium_uid, "Scpy", value=int(capacity), db_id=db_id)
+        if seating is not None:
+            self.edit_field("Stadium", stadium_uid, "Sscy", value=int(seating), db_id=db_id)
+
+    def edit_comp(self, comp_uid: int, name: str = None, short_name: str = None,
+                  reputation: int = None, nation_id=..., db_id: int = None):
+        """High-level declarative editor for an existing competition."""
+        if name is not None:
+            self.edit_field("Competition", comp_uid, "cnam", value=name, db_id=db_id)
+        if short_name is not None:
+            self.edit_field("Competition", comp_uid, "csna", value=short_name, db_id=db_id)
+        if reputation is not None:
+            self.edit_field("Competition", comp_uid, "crep", value=int(reputation), db_id=db_id)
+        if nation_id is not ...:
+            if nation_id is None:
+                self.edit_field("Competition", comp_uid, "cnti", value=None, db_id=db_id)
+            else:
+                self.edit_field("Competition", comp_uid, "cnti", nation_id=nation_id, db_id=db_id)
+
+    def edit_nation(self, nation_uid: int, name: str = None, short_name: str = None,
+                    youth_rating: int = None, reputation: int = None, db_id: int = None):
+        """High-level declarative editor for a nation (dtty=10) & national team (dtty=9).
+
+        Automatically routes `name`/`short_name` to Nation (dtty=10) and `youth_rating`
+        (`NYRt`) / `reputation` (`Nrep`) to National Team (dtty=9).
+        """
+        if name is not None:
+            self.edit_field("Nation", nation_uid, "Nnam", value=name, db_id=db_id)
+        if short_name is not None:
+            self.edit_field("Nation", nation_uid, "Nsna", value=short_name, db_id=db_id)
+        if youth_rating is not None:
+            self.edit_field("National Team", nation_uid, "NYRt", value=int(youth_rating), db_id=db_id)
+        if reputation is not None:
+            self.edit_field("National Team", nation_uid, "Nrep", value=int(reputation), db_id=db_id)
 
     def create_stadium(self, name: str, city_id: int = None,
                        capacity: int = 30000, seating: int = None, expansion: int = None,
                        db_id: int = None, uid: int = None) -> tuple:
         """Create a brand-new Stadium record (dtty=21)."""
-        if db_id is None:
-            db_id = self._next_new_db_id
-            self._next_new_db_id += 1
-        if uid is None:
-            uid = secrets.randbelow(0x70000000) + 0x01000000
+        db_id, uid = self._alloc_new_ids(db_id=db_id, uid=uid)
 
         self.add_raw_change(
             55, 1, 1, "ADDR", TYPE_RECORD,
@@ -1533,66 +1943,87 @@ class PatchBuilder:
         }
 
 
-def _opt_resolve(kind: str, val):
+def _opt_resolve(kind: str, val, refs: dict = None):
     if val is None:
         return None
+    if isinstance(val, str) and val.startswith("$"):
+        alias = val[1:].strip()
+        if refs and alias in refs:
+            return refs[alias]["uid"]
+        raise ValueError(f"Unknown local $ref {val!r}; declare 'ref': {alias!r} on a create_* entry")
     return fm27_db_index.resolve_uid(kind, val)
 
 
+def _resolve_target_pair(kind: str, val, refs: dict = None, club_uid: int = None) -> tuple:
+    """Resolve an entity target into `(db_id, uid)` supporting both `$ref` and DB lookup."""
+    if isinstance(val, str) and val.startswith("$"):
+        alias = val[1:].strip()
+        if refs and alias in refs:
+            entry = refs[alias]
+            return entry["db_id"], entry["uid"]
+        raise ValueError(f"Unknown local $ref {val!r}; declare 'ref': {alias!r} on a create_* entry")
+    uid = fm27_db_index.resolve_uid(kind, val, club_uid=club_uid)
+    return None, uid
+
+
+def _register_ref(pb: PatchBuilder, ref_name, kind: str, db_id: int, uid: int):
+    if not ref_name:
+        return
+    alias = str(ref_name).strip().lstrip("$")
+    if alias in pb.refs:
+        raise ValueError(f"Duplicate local ref {alias!r} in spec")
+    pb.refs[alias] = {"kind": kind, "db_id": db_id, "uid": uid}
+
+
 def apply_spec_to_builder(pb: PatchBuilder, spec: dict):
-    """Apply all DB sections of a JSON spec (`edits`, `transfers`, `create_players`,
-    `create_staff`, `create_clubs`, `create_stadiums`, `remove_records`) onto `pb`."""
-    for ed in spec.get("edits", []):
-        table = ed.get("table", "Person")
-        uid = ed.get("uid")
-        if uid is None:
-            for k, kind in [("player", "player"), ("person", "person"), ("staff", "staff"),
-                            ("club", "club"), ("nation", "nation"), ("comp", "comp"),
-                            ("city", "city"), ("stadium", "stadium"), ("award", "award")]:
-                if k in ed:
-                    c_hint = _opt_resolve("club", ed.get("player_club")) if k in ("player", "person", "staff") else None
-                    uid = fm27_db_index.resolve_uid(kind, ed[k], club_uid=c_hint)
-                    if "table" not in ed:
-                        table = {"player": "Person", "person": "Person", "staff": "Person",
-                                 "club": "Club", "nation": "Nation", "comp": "Competition",
-                                 "city": "City", "stadium": "Stadium", "award": "Award"}[k]
-                    break
-        if uid is None:
-            raise ValueError(f"Edit entry missing 'uid' or entity name: {ed!r}")
-        pb.edit_field(
-            table=table,
-            uid=uid,
-            field_code=ed["field"],
-            value=ed.get("value"),
-            db_id=ed.get("db_id"),
-            value_type=ed.get("value_type"),
-            club_id=_opt_resolve("club", ed.get("club_id", ed.get("club_name"))),
-            nation_id=_opt_resolve("nation", ed.get("nation_id", ed.get("nation_name"))),
-            comp_id=_opt_resolve("comp", ed.get("comp_id", ed.get("comp_name"))),
-            cont_id=ed.get("cont_id"),
-            city_id=_opt_resolve("city", ed.get("city_id", ed.get("city_name"))),
-            stadium_id=_opt_resolve("stadium", ed.get("stadium_id", ed.get("stadium_name"))),
-            award_id=_opt_resolve("award", ed.get("award_id", ed.get("award_name"))),
-            date=ed.get("date"),
-            color=ed.get("color"),
+    """Apply all DB sections of a JSON spec onto `pb` in topological dependency order.
+
+    Creation order: `create_stadiums` -> `create_clubs` -> `create_players` -> `create_staff`
+    -> edits / transfers / loans / future_transfers / kits / affiliations / rivals / relations
+    / playing_history / languages -> `remove_records`.
+
+    Supports symbolic `$ref` cross-references between newly created entities in the same patch
+    (e.g. `"ref": "star_arena"` on `create_stadiums`, then `"stadium": "$star_arena"` on `create_clubs`).
+    """
+    refs = pb.refs
+
+    # 1. Create Stadiums
+    for st in spec.get("create_stadiums", []):
+        db_id, uid = pb.create_stadium(
+            name=st["name"],
+            city_id=_opt_resolve("city", st.get("city_id", st.get("city")), refs),
+            capacity=st.get("capacity", 30000),
+            seating=st.get("seating"),
+            expansion=st.get("expansion"),
+            db_id=st.get("db_id"),
+            uid=st.get("uid"),
         )
-    for tr in spec.get("transfers", []):
-        c_hint = _opt_resolve("club", tr.get("from_club"))
-        p_uid = tr["uid"] if "uid" in tr else fm27_db_index.resolve_uid("player", tr["player"], club_uid=c_hint)
-        c_raw = tr.get("club_id", tr.get("club"))
-        c_uid = _opt_resolve("club", c_raw)
-        pb.transfer_player(
-            person_uid=p_uid,
-            club_id=c_uid,
-            contract_expiry=tr.get("contract_expiry"),
-            join_date=tr.get("join_date"),
-            club_job=tr.get("club_job"),
+        _register_ref(pb, st.get("ref"), "stadium", db_id, uid)
+
+    # 2. Create Clubs (may reference newly created stadiums via `$ref`)
+    for cl in spec.get("create_clubs", []):
+        db_id, uid = pb.create_club(
+            name=cl["name"],
+            short_name=cl.get("short_name"),
+            nation_id=_opt_resolve("nation", cl.get("nation_id", cl.get("nation")), refs),
+            city_id=_opt_resolve("city", cl.get("city_id", cl.get("city")), refs),
+            stadium_id=_opt_resolve("stadium", cl.get("stadium_id", cl.get("stadium")), refs),
+            comp_id=_opt_resolve("comp", cl.get("comp_id", cl.get("comp")), refs),
+            reputation=cl.get("reputation", 5000),
+            balance=cl.get("balance", 10000000),
+            transfer_budget=cl.get("transfer_budget", 5000000),
+            facilities=cl.get("facilities"),
+            db_id=cl.get("db_id"),
+            uid=cl.get("uid"),
         )
+        _register_ref(pb, cl.get("ref"), "club", db_id, uid)
+
+    # 3. Create Players (may reference newly created clubs via `$ref`)
     for cp in spec.get("create_players", []):
-        nat_uid = _opt_resolve("nation", cp.get("nation_id", cp.get("nation")))
-        club_uid = _opt_resolve("club", cp.get("club_id", cp.get("club")))
-        birth_city_uid = _opt_resolve("city", cp.get("birth_city_id", cp.get("birth_city")))
-        sec_nats = [_opt_resolve("nation", sn) for sn in (cp.get("second_nations") or []) if sn is not None]
+        nat_uid = _opt_resolve("nation", cp.get("nation_id", cp.get("nation")), refs)
+        club_uid = _opt_resolve("club", cp.get("club_id", cp.get("club")), refs)
+        birth_city_uid = _opt_resolve("city", cp.get("birth_city_id", cp.get("birth_city")), refs)
+        sec_nats = [_opt_resolve("nation", sn, refs) for sn in (cp.get("second_nations") or []) if sn is not None]
         db_id, uid = pb.create_player(
             first_name=cp["first_name"],
             second_name=cp["second_name"],
@@ -1636,126 +2067,45 @@ def apply_spec_to_builder(pb: PatchBuilder, spec: dict):
             db_id=cp.get("db_id"),
             uid=cp.get("uid"),
         )
+        _register_ref(pb, cp.get("ref"), "person", db_id, uid)
         hg_clubs = [
-            {"club_id": _opt_resolve("club", x["club"] if isinstance(x, dict) else x),
+            {"club_id": _opt_resolve("club", x.get("club_id", x.get("club")) if isinstance(x, dict) else x, refs),
              "type": x.get("type", 1) if isinstance(x, dict) else 1}
             for x in (cp.get("home_grown_clubs") or [])
         ]
         hg_nations = [
-            {"nation_id": _opt_resolve("nation", x["nation"] if isinstance(x, dict) else x),
+            {"nation_id": _opt_resolve("nation", x.get("nation_id", x.get("nation")) if isinstance(x, dict) else x, refs),
              "type": x.get("type", 1) if isinstance(x, dict) else 1}
             for x in (cp.get("home_grown_nations") or [])
         ]
         if hg_clubs or hg_nations:
             pb.add_player_home_grown(db_id, uid, home_grown_clubs=hg_clubs, home_grown_nations=hg_nations)
         for fc in (cp.get("favourite_clubs") or []):
-            cid = _opt_resolve("club", fc["club"] if isinstance(fc, dict) else fc)
+            cid = _opt_resolve("club", fc.get("club_id", fc.get("club")) if isinstance(fc, dict) else fc, refs)
             pb.add_person_relation(uid, "favourite_club", cid,
                                    level=fc.get("level", 85) if isinstance(fc, dict) else 85, db_id=db_id)
         for dc in (cp.get("disliked_clubs") or []):
-            cid = _opt_resolve("club", dc["club"] if isinstance(dc, dict) else dc)
+            cid = _opt_resolve("club", dc.get("club_id", dc.get("club")) if isinstance(dc, dict) else dc, refs)
             pb.add_person_relation(uid, "disliked_club", cid,
                                    level=dc.get("level", 85) if isinstance(dc, dict) else 85, db_id=db_id)
         for ph in (cp.get("playing_history") or []):
             pb.add_playing_history(
                 uid, year=ph["year"],
-                club_id=_opt_resolve("club", ph.get("club_id", ph.get("club"))),
-                comp_id=_opt_resolve("comp", ph.get("comp_id", ph.get("comp"))),
+                club_id=_opt_resolve("club", ph.get("club_id", ph.get("club")), refs),
+                comp_id=_opt_resolve("comp", ph.get("comp_id", ph.get("comp")), refs),
                 apps=ph.get("apps", 0), goals=ph.get("goals", 0),
                 on_loan=ph.get("on_loan", False), transfer_fee=ph.get("transfer_fee"),
                 db_id=db_id,
             )
-    for ln in spec.get("loans", []):
-        c_hint = _opt_resolve("club", ln.get("from_club"))
-        p_uid = ln["uid"] if "uid" in ln else fm27_db_index.resolve_uid("player", ln["player"], club_uid=c_hint)
-        pb.loan_player(
-            person_uid=p_uid,
-            loaning_club_id=_opt_resolve("club", ln.get("club_id", ln.get("club"))),
-            start_date=ln.get("start_date"),
-            end_date=ln.get("end_date"),
-            fee_to_buy=ln.get("fee_to_buy"),
-            monthly_fee=ln.get("monthly_fee"),
-            wage_pct=ln.get("wage_pct"),
-            wage_paid=ln.get("wage_paid"),
-            can_recall=ln.get("can_recall"),
-            can_play_cup=ln.get("can_play_cup"),
-            can_play_against_parent=ln.get("can_play_against_parent"),
-            squad_number=ln.get("squad_number"),
-        )
-    for ft in spec.get("future_transfers", []):
-        c_hint = _opt_resolve("club", ft.get("from_club"))
-        p_uid = ft["uid"] if "uid" in ft else fm27_db_index.resolve_uid("player", ft["player"], club_uid=c_hint)
-        pb.add_future_transfer(
-            person_uid=p_uid,
-            dest_club_id=_opt_resolve("club", ft.get("club_id", ft.get("club"))),
-            transfer_date=ft["transfer_date"],
-            fee=ft.get("fee"),
-            wage=ft.get("wage"),
-            contract_expiry=ft.get("contract_expiry"),
-            contract_type=ft.get("contract_type"),
-            next_sale_pct=ft.get("next_sale_pct"),
-            release_clause=ft.get("release_clause"),
-        )
-    for kt in spec.get("club_kits", []):
-        pb.add_club_kit(
-            club_uid=_opt_resolve("club", kt.get("club_id", kt.get("club"))),
-            kit_slot=kt.get("kit_slot", "home"),
-            part=kt.get("part", "shirt"),
-            fg_color=kt.get("fg_color", "ffffffff"),
-            bg_color=kt.get("bg_color", "ff0000ff"),
-            outline_color=kt.get("outline_color"),
-            number_color=kt.get("number_color"),
-            kit_style=kt.get("kit_style", 0),
-            back_style=kt.get("back_style", 0),
-            alt_number=kt.get("alt_number", 1),
-        )
-    for af in spec.get("club_affiliations", []):
-        pb.add_club_affiliation(
-            club_uid=_opt_resolve("club", af.get("club_id", af.get("club"))),
-            affiliated_club_id=_opt_resolve("club", af.get("affiliated_club_id", af.get("affiliated_club"))),
-            aff_type=af.get("type", 1),
-            is_main_club=af.get("is_main_club", True),
-            yearly_fee=af.get("yearly_fee", 0),
-            players_on_loan=af.get("players_on_loan", True),
-            first_option=af.get("first_option", False),
-            play_friendlies=af.get("play_friendlies", True),
-            financial_help=af.get("financial_help", False),
-            shared_scouting=af.get("shared_scouting", False),
-            cannot_same_div=af.get("cannot_same_div", False),
-            start_date=af.get("start_date"),
-        )
-    for rv in spec.get("club_rivals", []):
-        pb.add_club_rival(
-            club_uid=_opt_resolve("club", rv.get("club_id", rv.get("club"))),
-            rival_club_id=_opt_resolve("club", rv.get("rival_club_id", rv.get("rival_club"))),
-            level=rv.get("level", 80),
-            no_transfers=rv.get("no_transfers", False),
-        )
-    for pr in spec.get("person_relations", []):
-        p_uid = pr["uid"] if "uid" in pr else fm27_db_index.resolve_uid("person", pr["person"])
-        kind = pr["kind"]
-        tgt_kind = "club" if "club" in kind else "person"
-        t_uid = _opt_resolve(tgt_kind, pr.get("target_id", pr.get("target")))
-        pb.add_person_relation(p_uid, kind, t_uid, level=pr.get("level", 80), permanent=pr.get("permanent", False))
-    for ph in spec.get("playing_history", []):
-        p_uid = ph["uid"] if "uid" in ph else fm27_db_index.resolve_uid("player", ph["player"])
-        pb.add_playing_history(
-            p_uid, year=ph["year"],
-            club_id=_opt_resolve("club", ph.get("club_id", ph.get("club"))),
-            comp_id=_opt_resolve("comp", ph.get("comp_id", ph.get("comp"))),
-            apps=ph.get("apps", 0), goals=ph.get("goals", 0),
-            on_loan=ph.get("on_loan", False), transfer_fee=ph.get("transfer_fee"),
-        )
-    for lg in spec.get("person_languages", []):
-        p_uid = lg["uid"] if "uid" in lg else fm27_db_index.resolve_uid("person", lg["person"])
-        pb.add_person_language(p_uid, lang_id=int(lg["lang_id"]), proficiency=lg.get("proficiency", 10))
+
+    # 4. Create Staff (may reference newly created clubs via `$ref`)
     for cs in spec.get("create_staff", []):
-        pb.create_staff(
+        db_id, uid = pb.create_staff(
             first_name=cs["first_name"],
             second_name=cs["second_name"],
             dob=cs["dob"],
-            nation_id=_opt_resolve("nation", cs.get("nation_id", cs.get("nation"))),
-            club_id=_opt_resolve("club", cs.get("club_id", cs.get("club"))),
+            nation_id=_opt_resolve("nation", cs.get("nation_id", cs.get("nation")), refs),
+            club_id=_opt_resolve("club", cs.get("club_id", cs.get("club")), refs),
             role=cs.get("role", "manager"),
             ca=cs.get("ca", 130),
             pa=cs.get("pa", 150),
@@ -1766,43 +2116,586 @@ def apply_spec_to_builder(pb: PatchBuilder, spec: dict):
             db_id=cs.get("db_id"),
             uid=cs.get("uid"),
         )
-    for st in spec.get("create_stadiums", []):
-        pb.create_stadium(
-            name=st["name"],
-            city_id=_opt_resolve("city", st.get("city_id", st.get("city"))),
-            capacity=st.get("capacity", 30000),
-            seating=st.get("seating"),
-            expansion=st.get("expansion"),
-            db_id=st.get("db_id"),
-            uid=st.get("uid"),
+        _register_ref(pb, cs.get("ref"), "person", db_id, uid)
+
+    # 5. High-level declarative player & club editors, plus raw edits / transfers / loans / lists
+    for ep in spec.get("edit_players", []):
+        c_hint = _opt_resolve("club", ep.get("player_club"), refs)
+        if "uid" in ep:
+            p_db_id, p_uid = ep.get("db_id"), ep["uid"]
+        else:
+            p_db_id, p_uid = _resolve_target_pair("player", ep.get("player", ep.get("person")), refs, club_uid=c_hint)
+        club_arg = ...
+        if "club_id" in ep or "club" in ep:
+            raw_c = ep.get("club_id", ep.get("club"))
+            club_arg = None if raw_c is None else _opt_resolve("club", raw_c, refs)
+        sec_nats = [_opt_resolve("nation", sn, refs) for sn in (ep.get("second_nations") or []) if sn is not None]
+        hg_clubs = [
+            {"club_id": _opt_resolve("club", x.get("club_id", x.get("club")) if isinstance(x, dict) else x, refs),
+             "type": x.get("type", 1) if isinstance(x, dict) else 1}
+            for x in (ep.get("home_grown_clubs") or [])
+        ]
+        hg_nations = [
+            {"nation_id": _opt_resolve("nation", x.get("nation_id", x.get("nation")) if isinstance(x, dict) else x, refs),
+             "type": x.get("type", 1) if isinstance(x, dict) else 1}
+            for x in (ep.get("home_grown_nations") or [])
+        ]
+        pb.edit_player(
+            person_uid=p_uid,
+            ca=ep.get("ca"), pa=ep.get("pa"),
+            height=ep.get("height"), weight=ep.get("weight"), dob=ep.get("dob"),
+            first_name=ep.get("first_name"), second_name=ep.get("second_name"),
+            common_name=ep.get("common_name"), full_name=ep.get("full_name"), shirt_name=ep.get("shirt_name"),
+            nation_id=_opt_resolve("nation", ep.get("nation_id", ep.get("nation")), refs),
+            club_id=club_arg,
+            wage=ep.get("wage"), join_date=ep.get("join_date"),
+            contract_signed=ep.get("contract_signed"), contract_expiry=ep.get("contract_expiry"),
+            contract_type=ep.get("contract_type"),
+            squad_number=ep.get("squad_number"), preferred_squad_number=ep.get("preferred_squad_number"),
+            squad_status=ep.get("squad_status"),
+            left_foot=ep.get("left_foot"), right_foot=ep.get("right_foot"),
+            positions=ep.get("positions"), attributes=ep.get("attributes"),
+            traits=ep.get("traits"), remove_traits=ep.get("remove_traits"),
+            second_nations=sec_nats or None,
+            home_grown_clubs=hg_clubs or None, home_grown_nations=hg_nations or None,
+            intl_apps=ep.get("intl_apps"), intl_goals=ep.get("intl_goals"),
+            u21_apps=ep.get("u21_apps"), u21_goals=ep.get("u21_goals"),
+            current_rep=ep.get("current_rep"), home_rep=ep.get("home_rep"), world_rep=ep.get("world_rep"),
+            db_id=p_db_id,
         )
-    for cl in spec.get("create_clubs", []):
-        pb.create_club(
-            name=cl["name"],
-            short_name=cl.get("short_name"),
-            nation_id=_opt_resolve("nation", cl.get("nation_id", cl.get("nation"))),
-            city_id=_opt_resolve("city", cl.get("city_id", cl.get("city"))),
-            stadium_id=_opt_resolve("stadium", cl.get("stadium_id", cl.get("stadium"))),
-            comp_id=_opt_resolve("comp", cl.get("comp_id", cl.get("comp"))),
-            reputation=cl.get("reputation", 5000),
-            balance=cl.get("balance", 10000000),
-            transfer_budget=cl.get("transfer_budget", 5000000),
-            facilities=cl.get("facilities"),
-            db_id=cl.get("db_id"),
-            uid=cl.get("uid"),
+    for ec in spec.get("edit_clubs", []):
+        if "uid" in ec:
+            c_db_id, c_uid = ec.get("db_id"), ec["uid"]
+        else:
+            c_db_id, c_uid = _resolve_target_pair("club", ec.get("club_id", ec.get("club")), refs)
+        comp_arg = ...
+        if "comp_id" in ec or "comp" in ec or "division" in ec:
+            raw_d = ec.get("comp_id", ec.get("comp", ec.get("division")))
+            comp_arg = None if raw_d is None else _opt_resolve("comp", raw_d, refs)
+        pb.edit_club(
+            club_uid=c_uid,
+            name=ec.get("name"), short_name=ec.get("short_name"),
+            nation_id=_opt_resolve("nation", ec.get("nation_id", ec.get("nation")), refs),
+            city_id=_opt_resolve("city", ec.get("city_id", ec.get("city")), refs),
+            stadium_id=_opt_resolve("stadium", ec.get("stadium_id", ec.get("stadium")), refs),
+            comp_id=comp_arg,
+            reputation=ec.get("reputation"), balance=ec.get("balance"),
+            transfer_budget=ec.get("transfer_budget"), wage_budget=ec.get("wage_budget"),
+            color=ec.get("color"), facilities=ec.get("facilities"),
+            db_id=c_db_id,
         )
+    for es in spec.get("edit_staff", []):
+        c_hint = _opt_resolve("club", es.get("staff_club", es.get("player_club")), refs)
+        if "uid" in es:
+            s_db_id, s_uid = es.get("db_id"), es["uid"]
+        else:
+            s_db_id, s_uid = _resolve_target_pair("staff", es.get("staff", es.get("person")), refs, club_uid=c_hint)
+        club_arg = ...
+        if "club_id" in es or "club" in es:
+            raw_c = es.get("club_id", es.get("club"))
+            club_arg = None if raw_c is None else _opt_resolve("club", raw_c, refs)
+        pb.edit_staff(
+            person_uid=s_uid,
+            ca=es.get("ca"), pa=es.get("pa"), dob=es.get("dob"),
+            nation_id=_opt_resolve("nation", es.get("nation_id", es.get("nation")), refs),
+            club_id=club_arg, role=es.get("role"), wage=es.get("wage"),
+            join_date=es.get("join_date"), contract_expiry=es.get("contract_expiry"),
+            attributes=es.get("attributes"), db_id=s_db_id,
+        )
+    for est in spec.get("edit_stadiums", []):
+        if "uid" in est:
+            st_db_id, st_uid = est.get("db_id"), est["uid"]
+        else:
+            st_db_id, st_uid = _resolve_target_pair("stadium", est.get("stadium_id", est.get("stadium")), refs)
+        pb.edit_stadium(
+            stadium_uid=st_uid,
+            name=est.get("name"),
+            city_id=_opt_resolve("city", est.get("city_id", est.get("city")), refs),
+            capacity=est.get("capacity"), seating=est.get("seating"), expansion=est.get("expansion"),
+            db_id=st_db_id,
+        )
+    for ecp in spec.get("edit_comps", []):
+        if "uid" in ecp:
+            cp_db_id, cp_uid = ecp.get("db_id"), ecp["uid"]
+        else:
+            cp_db_id, cp_uid = _resolve_target_pair("comp", ecp.get("comp_id", ecp.get("comp")), refs)
+        nat_arg = ...
+        if "nation_id" in ecp or "nation" in ecp:
+            raw_n = ecp.get("nation_id", ecp.get("nation"))
+            nat_arg = None if raw_n is None else _opt_resolve("nation", raw_n, refs)
+        pb.edit_comp(
+            comp_uid=cp_uid,
+            name=ecp.get("name"), short_name=ecp.get("short_name"),
+            reputation=ecp.get("reputation"), nation_id=nat_arg, db_id=cp_db_id,
+        )
+    for ent in spec.get("edit_nations", []):
+        if "uid" in ent:
+            n_db_id, n_uid = ent.get("db_id"), ent["uid"]
+        else:
+            n_db_id, n_uid = _resolve_target_pair("nation", ent.get("nation_id", ent.get("nation")), refs)
+        pb.edit_nation(
+            nation_uid=n_uid,
+            name=ent.get("name"), short_name=ent.get("short_name"),
+            youth_rating=ent.get("youth_rating"), reputation=ent.get("reputation"),
+            db_id=n_db_id,
+        )
+    for bq in spec.get("bulk_squad_edits", []):
+        club_target = bq.get("club_id", bq.get("club"))
+        club_uid = _opt_resolve("club", club_target, refs)
+        sq = fm27_db_index.list_club_squad(
+            club_uid,
+            include_staff=bool(bq.get("include_staff", False)),
+            limit=int(bq.get("limit", 200)),
+        )
+        excl = set(int(u) for u in (bq.get("exclude_uids") or []))
+        min_ca = bq.get("min_ca")
+        max_ca = bq.get("max_ca")
+        min_pa = bq.get("min_pa")
+        max_pa = bq.get("max_pa")
+        min_by = bq.get("min_birth_year")
+        max_by = bq.get("max_birth_year")
+        ca_delta = bq.get("ca_delta")
+        pa_min = bq.get("pa_min")
+        pa_set = bq.get("pa")
+        hg_clubs = [
+            {"club_id": _opt_resolve("club", x.get("club_id", x.get("club")) if isinstance(x, dict) else x, refs),
+             "type": x.get("type", 1) if isinstance(x, dict) else 1}
+            for x in (bq.get("home_grown_clubs") or [])
+        ]
+        hg_nations = [
+            {"nation_id": _opt_resolve("nation", x.get("nation_id", x.get("nation")) if isinstance(x, dict) else x, refs),
+             "type": x.get("type", 1) if isinstance(x, dict) else 1}
+            for x in (bq.get("home_grown_nations") or [])
+        ]
+        for m in sq["members"]:
+            uid = m["uid"]
+            if uid in excl:
+                continue
+            if min_ca is not None and m["ca"] < min_ca:
+                continue
+            if max_ca is not None and m["ca"] > max_ca:
+                continue
+            if min_pa is not None and m["pa"] < min_pa:
+                continue
+            if max_pa is not None and m["pa"] > max_pa:
+                continue
+            if min_by is not None and (not m["birth_year"] or m["birth_year"] < min_by):
+                continue
+            if max_by is not None and (not m["birth_year"] or m["birth_year"] > max_by):
+                continue
+            new_ca = None
+            new_pa = pa_set
+            if ca_delta is not None and m["ca"] > 0:
+                new_ca = max(1, min(200, m["ca"] + int(ca_delta)))
+            if pa_min is not None:
+                cur_pa = new_pa if (isinstance(new_pa, int) and new_pa > 0) else m["pa"]
+                if cur_pa <= 0 or cur_pa < int(pa_min):
+                    new_pa = max(1, min(200, int(pa_min)))
+            # Guard: never emit CA > fixed PA
+            eff_pa = new_pa if new_pa is not None else m["pa"]
+            if new_ca is not None and isinstance(eff_pa, int) and eff_pa > 0 and new_ca > eff_pa:
+                new_pa = new_ca
+            pb.edit_player(
+                person_uid=uid,
+                ca=new_ca,
+                pa=new_pa,
+                wage=bq.get("wage"),
+                contract_expiry=bq.get("contract_expiry"),
+                contract_type=bq.get("contract_type"),
+                attributes=bq.get("attributes"),
+                traits=bq.get("traits"),
+                remove_traits=bq.get("remove_traits"),
+                home_grown_clubs=hg_clubs or None,
+                home_grown_nations=hg_nations or None,
+            )
+    for ed in spec.get("edits", []):
+        table = ed.get("table", "Person")
+        uid = ed.get("uid")
+        db_id = ed.get("db_id")
+        if uid is None:
+            for k, kind in [("player", "player"), ("person", "person"), ("staff", "staff"),
+                            ("club", "club"), ("nation", "nation"), ("comp", "comp"),
+                            ("city", "city"), ("stadium", "stadium"), ("award", "award")]:
+                if k in ed:
+                    c_hint = _opt_resolve("club", ed.get("player_club"), refs) if k in ("player", "person", "staff") else None
+                    ref_db_id, uid = _resolve_target_pair(kind, ed[k], refs, club_uid=c_hint)
+                    if db_id is None and ref_db_id is not None:
+                        db_id = ref_db_id
+                    if "table" not in ed:
+                        if k == "nation" and ed.get("field") in fm27_db_catalog.NATIONAL_TEAM_FIELDS:
+                            table = "National Team"
+                        else:
+                            table = {"player": "Person", "person": "Person", "staff": "Person",
+                                     "club": "Club", "nation": "Nation", "comp": "Competition",
+                                     "city": "City", "stadium": "Stadium", "award": "Award"}[k]
+                    break
+        if uid is None:
+            raise ValueError(f"Edit entry missing 'uid' or entity name: {ed!r}")
+        raw_val = ed.get("value")
+        if isinstance(raw_val, str) and raw_val.startswith("$"):
+            raw_val = _opt_resolve("club", raw_val, refs)
+        pb.edit_field(
+            table=table,
+            uid=uid,
+            field_code=ed["field"],
+            value=raw_val,
+            db_id=db_id,
+            value_type=ed.get("value_type", ed.get("type")),
+            club_id=_opt_resolve("club", ed.get("club_id", ed.get("club_name")), refs),
+            nation_id=_opt_resolve("nation", ed.get("nation_id", ed.get("nation_name")), refs),
+            comp_id=_opt_resolve("comp", ed.get("comp_id", ed.get("comp_name")), refs),
+            cont_id=ed.get("cont_id"),
+            city_id=_opt_resolve("city", ed.get("city_id", ed.get("city_name")), refs),
+            stadium_id=_opt_resolve("stadium", ed.get("stadium_id", ed.get("stadium_name")), refs),
+            award_id=_opt_resolve("award", ed.get("award_id", ed.get("award_name")), refs),
+            person_id=_opt_resolve("person", ed.get("person_id", ed.get("person_name")), refs),
+            date=ed.get("date"),
+            color=ed.get("color"),
+        )
+    for tr in spec.get("transfers", []):
+        c_hint = _opt_resolve("club", tr.get("from_club"), refs)
+        if "uid" in tr:
+            p_db_id, p_uid = tr.get("db_id"), tr["uid"]
+        else:
+            p_db_id, p_uid = _resolve_target_pair("player", tr["player"], refs, club_uid=c_hint)
+        c_raw = tr.get("club_id", tr.get("club"))
+        c_uid = _opt_resolve("club", c_raw, refs)
+        pb.transfer_player(
+            person_uid=p_uid,
+            club_id=c_uid,
+            contract_expiry=tr.get("contract_expiry"),
+            join_date=tr.get("join_date"),
+            club_job=tr.get("club_job"),
+            wage=tr.get("wage"),
+            contract_type=tr.get("contract_type"),
+            squad_number=tr.get("squad_number"),
+            contract_signed=tr.get("contract_signed"),
+            cancel_loan=tr.get("cancel_loan", False),
+            db_id=p_db_id,
+        )
+    for ln in spec.get("loans", []):
+        c_hint = _opt_resolve("club", ln.get("from_club"), refs)
+        if "uid" in ln:
+            p_db_id, p_uid = ln.get("db_id"), ln["uid"]
+        else:
+            p_db_id, p_uid = _resolve_target_pair("player", ln["player"], refs, club_uid=c_hint)
+        pb.loan_player(
+            person_uid=p_uid,
+            loaning_club_id=_opt_resolve("club", ln.get("club_id", ln.get("club")), refs),
+            start_date=ln.get("start_date"),
+            end_date=ln.get("end_date"),
+            fee_to_buy=ln.get("fee_to_buy"),
+            monthly_fee=ln.get("monthly_fee"),
+            wage_pct=ln.get("wage_pct"),
+            wage_paid=ln.get("wage_paid"),
+            can_recall=ln.get("can_recall"),
+            can_play_cup=ln.get("can_play_cup"),
+            can_play_against_parent=ln.get("can_play_against_parent"),
+            squad_number=ln.get("squad_number"),
+            db_id=p_db_id,
+        )
+    for ft in spec.get("future_transfers", []):
+        c_hint = _opt_resolve("club", ft.get("from_club"), refs)
+        if "uid" in ft:
+            p_db_id, p_uid = ft.get("db_id"), ft["uid"]
+        else:
+            p_db_id, p_uid = _resolve_target_pair("player", ft["player"], refs, club_uid=c_hint)
+        pb.add_future_transfer(
+            person_uid=p_uid,
+            dest_club_id=_opt_resolve("club", ft.get("club_id", ft.get("club")), refs),
+            transfer_date=ft["transfer_date"],
+            fee=ft.get("fee"),
+            wage=ft.get("wage"),
+            contract_expiry=ft.get("contract_expiry"),
+            contract_type=ft.get("contract_type"),
+            next_sale_pct=ft.get("next_sale_pct"),
+            release_clause=ft.get("release_clause"),
+            db_id=p_db_id,
+        )
+    for kt in spec.get("club_kits", []):
+        c_db_id, c_uid = _resolve_target_pair("club", kt.get("club_id", kt.get("club")), refs)
+        pb.add_club_kit(
+            club_uid=c_uid,
+            kit_slot=kt.get("kit_slot", "home"),
+            part=kt.get("part", "shirt"),
+            fg_color=kt.get("fg_color", "ffffffff"),
+            bg_color=kt.get("bg_color", "ff0000ff"),
+            outline_color=kt.get("outline_color"),
+            number_color=kt.get("number_color"),
+            kit_style=kt.get("kit_style", 0),
+            back_style=kt.get("back_style", 0),
+            alt_number=kt.get("alt_number", 1),
+            db_id=c_db_id,
+        )
+    for af in spec.get("club_affiliations", []):
+        c_db_id, c_uid = _resolve_target_pair("club", af.get("club_id", af.get("club")), refs)
+        pb.add_club_affiliation(
+            club_uid=c_uid,
+            affiliated_club_id=_opt_resolve("club", af.get("affiliated_club_id", af.get("affiliated_club")), refs),
+            aff_type=af.get("type", 1),
+            is_main_club=af.get("is_main_club", True),
+            yearly_fee=af.get("yearly_fee", 0),
+            players_on_loan=af.get("players_on_loan", True),
+            first_option=af.get("first_option", False),
+            play_friendlies=af.get("play_friendlies", True),
+            financial_help=af.get("financial_help", False),
+            shared_scouting=af.get("shared_scouting", False),
+            cannot_same_div=af.get("cannot_same_div", False),
+            start_date=af.get("start_date"),
+            db_id=c_db_id,
+        )
+    for rv in spec.get("club_rivals", []):
+        c_db_id, c_uid = _resolve_target_pair("club", rv.get("club_id", rv.get("club")), refs)
+        pb.add_club_rival(
+            club_uid=c_uid,
+            rival_club_id=_opt_resolve("club", rv.get("rival_club_id", rv.get("rival_club")), refs),
+            level=rv.get("level", 80),
+            no_transfers=rv.get("no_transfers", False),
+            db_id=c_db_id,
+        )
+    for pr in spec.get("person_relations", []):
+        if "uid" in pr:
+            p_db_id, p_uid = pr.get("db_id"), pr["uid"]
+        else:
+            p_db_id, p_uid = _resolve_target_pair("person", pr["person"], refs)
+        kind = pr["kind"]
+        tgt_kind = "club" if "club" in kind else "person"
+        t_uid = _opt_resolve(tgt_kind, pr.get("target_id", pr.get("target")), refs)
+        pb.add_person_relation(p_uid, kind, t_uid, level=pr.get("level", 80),
+                               permanent=pr.get("permanent", False), db_id=p_db_id)
+    for ph in spec.get("playing_history", []):
+        if "uid" in ph:
+            p_db_id, p_uid = ph.get("db_id"), ph["uid"]
+        else:
+            p_db_id, p_uid = _resolve_target_pair("player", ph["player"], refs)
+        pb.add_playing_history(
+            p_uid, year=ph["year"],
+            club_id=_opt_resolve("club", ph.get("club_id", ph.get("club")), refs),
+            comp_id=_opt_resolve("comp", ph.get("comp_id", ph.get("comp")), refs),
+            apps=ph.get("apps", 0), goals=ph.get("goals", 0),
+            on_loan=ph.get("on_loan", False), transfer_fee=ph.get("transfer_fee"),
+            db_id=p_db_id,
+        )
+    for lg in spec.get("person_languages", []):
+        if "uid" in lg:
+            p_db_id, p_uid = lg.get("db_id"), lg["uid"]
+        else:
+            p_db_id, p_uid = _resolve_target_pair("person", lg["person"], refs)
+        pb.add_person_language(p_uid, lang_id=int(lg["lang_id"]), proficiency=lg.get("proficiency", 10), db_id=p_db_id)
+
+    # 6. Remove Records
     for rm in spec.get("remove_records", []):
         table = rm.get("table", "Person")
         uid = rm.get("uid")
+        db_id = rm.get("db_id")
         if uid is None:
             for k, kind in [("player", "player"), ("person", "person"), ("club", "club"),
                             ("comp", "comp"), ("stadium", "stadium")]:
                 if k in rm:
-                    uid = fm27_db_index.resolve_uid(kind, rm[k])
+                    ref_db_id, uid = _resolve_target_pair(kind, rm[k], refs)
+                    if db_id is None and ref_db_id is not None:
+                        db_id = ref_db_id
                     table = {"player": "Person", "person": "Person", "club": "Club",
                              "comp": "Competition", "stadium": "Stadium"}[k]
                     break
-        pb.remove_record(table, uid, db_id=rm.get("db_id"))
+        pb.remove_record(table, uid, db_id=db_id)
+
+
+def _is_list_or_meta_change(ch: list) -> bool:
+    d = {f["tag"]: f for f in ch}
+    if d.get("dtty", {}).get("value") == 55:
+        return True
+    nw = d.get("nwvl")
+    if nw and nw.get("type") == TYPE_RECORD and isinstance(nw.get("value"), list):
+        if any(isinstance(sf, dict) and sf.get("tag") == "lsop" for sf in nw["value"]):
+            return True
+    return False
+
+
+def _dedupe_scalar_changes(changes: list) -> tuple:
+    """Keep the last write for duplicate scalar `(dtty, duni, prty)` changes while preserving ADDR/REMR/list ops."""
+    last_idx = {}
+    for i, ch in enumerate(changes):
+        if _is_list_or_meta_change(ch):
+            continue
+        d = {f["tag"]: f for f in ch}
+        dtty = d.get("dtty", {}).get("value")
+        duni = d.get("duni", {}).get("value")
+        prty = d.get("prty", {}).get("value")
+        if isinstance(dtty, int) and isinstance(duni, list) and len(duni) == 2 and isinstance(prty, int):
+            last_idx[(dtty, duni[0], duni[1], prty)] = i
+
+    out = []
+    removed = 0
+    for i, ch in enumerate(changes):
+        if _is_list_or_meta_change(ch):
+            out.append(ch)
+            continue
+        d = {f["tag"]: f for f in ch}
+        dtty = d.get("dtty", {}).get("value")
+        duni = d.get("duni", {}).get("value")
+        prty = d.get("prty", {}).get("value")
+        key = (dtty, duni[0], duni[1], prty) if (isinstance(dtty, int) and isinstance(duni, list) and len(duni) == 2 and isinstance(prty, int)) else None
+        if key is not None and last_idx.get(key) != i:
+            removed += 1
+            continue
+        out.append(ch)
+    return out, removed
+
+
+def merge_db_fmf(fmf_paths: list, out_path: str, title: str,
+                 author: str = "FM27AI", description: str = "",
+                 mode: str = "afe0", dedupe: bool = False) -> dict:
+    """Losslessly merge multiple DB-only .fmf patches into a single .fmf archive.
+
+    When `dedupe=True`, conflicting duplicate scalar `(dtty, duni, prty)` edits are resolved
+    using last-file-wins while preserving ADDR, REMR, and list (`lsop`) operations intact.
+    """
+    if not fmf_paths:
+        raise ValueError("Provide at least one .fmf path to merge")
+    merged_changes = []
+    per_file = []
+    for p in fmf_paths:
+        bundle = extract_fmf_docs(p)
+        dbc = bundle.get("dbc")
+        if not dbc:
+            raise ValueError(f"No .dbc entry found in {p}")
+        meta = {f["tag"]: f for f in dbc.get("meta", [])}
+        if meta.get("fles", {}).get("value") or any(k in meta for k in ("rlgr", "ctrl", "inrl")):
+            raise ValueError(f"Cannot DB-merge league-rules archive {p}; merge supports DB-only .fmf patches")
+        chs = dbc.get("changes", [])
+        merged_changes.extend(chs)
+        per_file.append({"path": p, "title": bundle.get("title", ""), "changes": len(chs)})
+
+    deduped_count = 0
+    if dedupe:
+        merged_changes, deduped_count = _dedupe_scalar_changes(merged_changes)
+
+    pb = PatchBuilder(title=title, author=author, description=description or title)
+    pb.changes = merged_changes
+    magic, comp_mode = fmf_pack._parse_mode(mode)
+    res = pb.write_fmf(out_path, magic=magic, comp_mode=comp_mode)
+    res["sources"] = per_file
+    res["deduped_count"] = deduped_count
+    return res
+
+
+def _lookup_display_label(dtty: int, uid: int, cache: dict) -> str:
+    kind = {0: "award", 1: "person", 2: "city", 3: "club", 9: "nation", 10: "nation", 21: "stadium", 25: "comp"}.get(dtty)
+    if not kind or not os.path.isfile(fm27_db_index.DEFAULT_SQLITE_PATH):
+        return ""
+    key = (kind, uid)
+    if key in cache:
+        return cache[key]
+    try:
+        det = fm27_db_index.get_entity_detail(kind, uid)
+    except Exception:
+        det = None
+    if not det:
+        lbl = ""
+    elif kind == "person":
+        lbl = det.get("name") or det.get("full_name") or ""
+    else:
+        en = det.get("short_en") or det.get("name_en") or ""
+        zh = det.get("short_zh") or det.get("name_zh") or ""
+        lbl = f"{en} / {zh}" if (en and zh and en != zh) else (zh or en)
+    cache[key] = lbl
+    return lbl
+
+
+def diff_db_fmf(path_a: str, path_b: str, resolve_names: bool = True) -> dict:
+    """Compare two DB `.fmf` patches at the semantic field/change level."""
+    ba = extract_fmf_docs(path_a)
+    bb = extract_fmf_docs(path_b)
+    sc = fm27_schema.load_schema()
+    name_cache = {}
+
+    def _entry_summary(ch: list) -> dict:
+        d = {f["tag"]: f for f in ch}
+        dtty = d.get("dtty", {}).get("value")
+        duni = d.get("duni", {}).get("value")
+        uid = duni[1] if isinstance(duni, list) and len(duni) == 2 else duni
+        pr_raw = d.get("prty", {}).get("value")
+        prty = u32_to_fourcc(pr_raw) if isinstance(pr_raw, int) else str(pr_raw)
+        nw = d.get("nwvl")
+        nw_fmt = _fmt_val(nw["type"], nw["value"], "nwvl") if nw else "null"
+        tname = sc["tables"].get(str(dtty), f"table#{dtty}")
+        fname = sc["fields"].get(prty, {}).get("name", "")
+        entity_name = _lookup_display_label(dtty, uid, name_cache) if (resolve_names and isinstance(uid, int)) else ""
+        return {
+            "dtty": dtty,
+            "table": tname,
+            "uid": uid,
+            "entity_name": entity_name,
+            "prty": prty,
+            "field_name": fname,
+            "value": nw_fmt,
+            "raw_nwvl": nw,
+        }
+
+    def _index_changes(changes: list):
+        scalars = {}
+        others = []
+        for ch in changes:
+            s = _entry_summary(ch)
+            if _is_list_or_meta_change(ch):
+                others.append(s)
+            else:
+                scalars[(s["dtty"], s["uid"], s["prty"])] = s
+        return scalars, others
+
+    sa, oa = _index_changes(ba["dbc"]["changes"])
+    sb, ob = _index_changes(bb["dbc"]["changes"])
+
+    added, removed, modified = [], [], []
+    unchanged = 0
+    for k in sorted(set(sa.keys()) | set(sb.keys()), key=lambda x: (x[0] or 0, x[1] or 0, x[2] or "")):
+        if k not in sa:
+            item = dict(sb[k]); item.pop("raw_nwvl", None)
+            added.append(item)
+        elif k not in sb:
+            item = dict(sa[k]); item.pop("raw_nwvl", None)
+            removed.append(item)
+        elif sa[k]["raw_nwvl"] != sb[k]["raw_nwvl"]:
+            item = dict(sb[k]); item.pop("raw_nwvl", None)
+            item["old_value"] = sa[k]["value"]
+            item["new_value"] = sb[k]["value"]
+            item.pop("value", None)
+            modified.append(item)
+        else:
+            unchanged += 1
+
+    # Compare non-scalar (ADDR/REMR/list) changes by normalized signature
+    def _sig(s: dict) -> str:
+        return json.dumps([s["dtty"], s["uid"], s["prty"], s["raw_nwvl"]], sort_keys=True, ensure_ascii=False)
+
+    sig_a = [_sig(x) for x in oa]
+    sig_b = [_sig(x) for x in ob]
+    rem_b = list(sig_b)
+    for x, sg in zip(oa, sig_a):
+        if sg in rem_b:
+            rem_b.remove(sg)
+            unchanged += 1
+        else:
+            item = dict(x); item.pop("raw_nwvl", None)
+            removed.append(item)
+    rem_a = list(sig_a)
+    for x, sg in zip(ob, sig_b):
+        if sg in rem_a:
+            rem_a.remove(sg)
+        else:
+            item = dict(x); item.pop("raw_nwvl", None)
+            added.append(item)
+
+    return {
+        "ok": True,
+        "a": {"path": path_a, "title": ba["title"], "changes": len(ba["dbc"]["changes"])},
+        "b": {"path": path_b, "title": bb["title"], "changes": len(bb["dbc"]["changes"])},
+        "added": added,
+        "removed": removed,
+        "modified": modified,
+        "unchanged_count": unchanged,
+    }
 
 
 def build_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict:
@@ -1814,7 +2707,10 @@ def build_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict:
     )
     apply_spec_to_builder(pb, spec)
     magic, comp_mode = fmf_pack._parse_mode(mode)
-    return pb.write_fmf(out_path, magic=magic, comp_mode=comp_mode)
+    res = pb.write_fmf(out_path, magic=magic, comp_mode=comp_mode)
+    if pb.refs:
+        res["refs"] = dict(pb.refs)
+    return res
 
 
 def pack_from_lossless_json(bundle: dict, out_path: str, mode: str = "afe0") -> dict:
@@ -1894,11 +2790,15 @@ def cmd_inspect(fmf_path: str, limit: int = 30):
         return
     print("Summary:", ", ".join(f"{x['tag']}={_fmt_val(x['type'], x['value'], x['tag'])}" for x in dbc["summary"]))
     print(f"Changes: {len(dbc['changes'])} (showing up to {limit})")
+    name_cache = {}
     for i, ch in enumerate(dbc["changes"][:limit]):
         d = {x["tag"]: x for x in ch}
         dt = d.get("dtty", {}).get("value")
         tname = sc["tables"].get(str(dt), f"table#{dt}")
         duni = d.get("duni", {}).get("value")
+        uid_val = duni[1] if isinstance(duni, list) and len(duni) == 2 else None
+        ent_lbl = _lookup_display_label(dt, uid_val, name_cache) if isinstance(uid_val, int) else ""
+        ent_note = f" ({ent_lbl})" if ent_lbl else ""
         pr_raw = d.get("prty", {}).get("value")
         pr_code = u32_to_fourcc(pr_raw) if isinstance(pr_raw, int) else str(pr_raw)
         pr_name = sc["fields"].get(pr_code, {}).get("name", "")
@@ -1907,7 +2807,7 @@ def cmd_inspect(fmf_path: str, limit: int = 30):
         od = d.get("odvl")
         od_s = f" (old={_fmt_val(od['type'], od['value'], 'odvl')})" if od else ""
         lbl = f"{pr_code}({pr_name})" if pr_name else pr_code
-        print(f"  [{i:4d}] {tname} uid={duni} | {lbl} = {nw_s}{od_s}")
+        print(f"  [{i:4d}] {tname} uid={duni}{ent_note} | {lbl} = {nw_s}{od_s}")
 
 
 def main():
@@ -1942,11 +2842,13 @@ def main():
             json.dump(bundle, f, ensure_ascii=False, indent=2)
         print(f"Exported {args.fmf} -> {args.out_json}")
     elif args.cmd == "import-json":
-        bundle = json.load(open(args.in_json, encoding="utf-8"))
+        with open(args.in_json, encoding="utf-8") as f:
+            bundle = json.load(f)
         res = pack_from_lossless_json(bundle, args.out_fmf, mode=args.mode)
         print(f"Packed {res['out_path']} ({res['fmf_size']}B, dbc={res['dbc_size']}B, aom={res['aom_size']}B)")
     elif args.cmd == "build":
-        spec = json.load(open(args.spec_json, encoding="utf-8"))
+        with open(args.spec_json, encoding="utf-8") as f:
+            spec = json.load(f)
         res = build_from_spec(spec, args.out_fmf, mode=args.mode)
         print(
             f"Built {res['out_path']} ({res['fmf_size']}B, dbc={res['dbc_size']}B, "

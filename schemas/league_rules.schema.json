@@ -194,6 +194,13 @@
         }
       }
     },
+    "edit_players": { "$ref": "db_patch.schema.json#/properties/edit_players" },
+    "edit_clubs": { "$ref": "db_patch.schema.json#/properties/edit_clubs" },
+    "edit_staff": { "$ref": "db_patch.schema.json#/properties/edit_staff" },
+    "edit_stadiums": { "$ref": "db_patch.schema.json#/properties/edit_stadiums" },
+    "edit_comps": { "$ref": "db_patch.schema.json#/properties/edit_comps" },
+    "edit_nations": { "$ref": "db_patch.schema.json#/properties/edit_nations" },
+    "bulk_squad_edits": { "$ref": "db_patch.schema.json#/properties/bulk_squad_edits" },
     "edits": { "$ref": "db_patch.schema.json#/properties/edits" },
     "transfers": { "$ref": "db_patch.schema.json#/properties/transfers" },
     "loans": { "$ref": "db_patch.schema.json#/properties/loans" },
