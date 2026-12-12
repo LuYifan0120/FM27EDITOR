@@ -8,7 +8,7 @@ FM27EDITOR 是面向 **Football Manager 27 (FM27)** 的纯 Python 离线 `.fmf` 
 
 | 路径 | 职责 |
 | --- | --- |
-| `fm27.py` | 统一 CLI 入口（`doctor` / `init` / `find` / `schema` / `build` / `test` / `inspect`） |
+| `fm27.py` | 统一 CLI 入口（`doctor` / `init` / `find` / `squad` / `info` / `schema` / `validate` / `build` / `merge` / `diff` / `test` / `inspect` / `export-json` / `import-json`） |
 | `mcp_server.py` | 极薄 MCP Server（供无终端纯聊天客户端直接调用；核心逻辑为纯 Python 函数，未装 `mcp` 包也可导入单测） |
 | `skills/fm27-editor/SKILL.md` | 标准 Agent Skill，指导 AI 按 SOP 将自然语言需求编成经过验证的 `.fmf` |
 | `schemas/*.schema.json` | 数据库补丁与联赛/杯赛/洲际/国际规则的机器可读 JSON Schema |
@@ -16,7 +16,11 @@ FM27EDITOR 是面向 **Football Manager 27 (FM27)** 的纯 Python 离线 `.fmf` 
 | `tools/fmf_pack.py` | `.fmf` 打包（每条目随机 16B AES-128-CTR key/IV，支持 `afe0`/`afe3`/`fmf0`/`fmf3`）与可选 `FM27Simulator.exe` 校验 |
 | `tools/dbc_codec.py` | `.dbc` TLV 与 `_data/details.aom` 100% 无损编解码器 + `PatchBuilder` 数据库全功能高层 API |
 | `tools/fm27_rules.py` | `LeagueRuleBuilder`（国家联赛/分组/附加赛/子分区/杯赛/超级杯）、`TournamentRuleBuilder`（洲际 `ftye=5` / 国际 `ftye=6`）与 11 项规则测试器 `test_rules()` |
-| `tools/fm27_schema.py` | 从本机官方 Editor 27 提取并索引 22 张表、33 组枚举、2187 个数据库 FourCC |
+| `tools/fm27_schema.py` | 从本机官方 Editor 27 提取并索引 22 张表、33 组枚举、2187 个数据库 FourCC（内置核心表 ID 回退，无 Editor 27 也可正常构建） |
+| `tools/fm27_db_catalog.py` | 内置 140+ 已验证 FM27 数据库 FourCC 目录（精确 `dtty`/类型/值域/中英文名），驱动离线 `schema` 检索与 `PatchBuilder` 编译期防错守卫 |
+| `tools/fm27_db_verify.py` | 11 项数据库补丁语义、跨字段一致性与实库 UID 校验器（接入 `fm27.py build/test/merge` 与 `mcp_server.py`） |
+| `tools/fm27_validate.py` | 零依赖构建前 JSON 规格校验器（检查 Schema 键名、FourCC、表类型、日期/颜色/范围、实库 UID/同名歧义、冬歇期拆分与升降级守恒） |
+| `tools/fm27_ucl_template.py` | 基于 `rlgr + fles` 模板生成欧冠（UCL）规则包并支持 `--host-package` 宿主国家切换 |
 | `tools/fm27_db_index.py` | Steam 多库自动探测 + 解析本机 `2700_fm` 数据库为离线 SQLite 实体名 → UID 索引 |
 | `examples/` | 已验证的 JSON 规格与成品 `.fmf` 示例 |
 | `tests/test_all.py` | 全量自动化单元测试套件（不依赖游戏安装目录也能跑完核心测试） |

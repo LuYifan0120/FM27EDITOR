@@ -8,6 +8,7 @@ Usage:
 """
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,8 +17,13 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
 
 import dbc_codec
+import fm27_db_catalog
 import fm27_db_index
+import fm27_db_verify
 import fm27_rules
+import fm27_schema
+import fm27_ucl_template
+import fm27_validate
 import fmf_decrypt
 import fmf_pack
 
@@ -53,6 +59,71 @@ class TestFMFContainer(unittest.TestCase):
                     self.assertEqual(f.read(), sample_dbc)
                 with open(os.path.join(ext_dir, "_data", "details.aom"), "rb") as f:
                     self.assertEqual(f.read(), sample_aom)
+
+    def test_zero_multi_and_nested_folder_tree_repack(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Zero-folder and multi-folder archives (regression test for TOC sub_count layout)
+            for label, folders in [
+                ("zero", []),
+                ("two", [
+                    (b"alpha", [(b"one", b".txt", b"hello-1", 1700000000, 1700000000)]),
+                    (b"beta", [(b"two", b".txt", b"hello-2", 1700000000, 1700000000)]),
+                ]),
+            ]:
+                blob = fmf_pack.build_fmf(
+                    title=b"MultiFolder",
+                    top_entries=[(b"root", b".bin", b"root-bytes", 1700000000, 1700000000)],
+                    folder_entries=folders,
+                    magic=b"afe.",
+                    comp_mode=0,
+                )
+                fp = os.path.join(td, f"{label}.fmf")
+                with open(fp, "wb") as f:
+                    f.write(blob)
+                ext = os.path.join(td, f"ext_{label}")
+                fmf_decrypt.extract_archive(fp, ext, flat=False, quiet=True)
+                with open(os.path.join(ext, "root.bin"), "rb") as f:
+                    self.assertEqual(f.read(), b"root-bytes")
+                for fname, items in folders:
+                    for name, ext_b, plain, _, _ in items:
+                        with open(os.path.join(ext, fname.decode(), (name + ext_b).decode()), "rb") as f:
+                            self.assertEqual(f.read(), plain)
+
+            # 2. Deeply nested folder tree preserved across repack_fmf with replacement
+            tree = {
+                "name": b"NestedTree",
+                "files": [(b"top", b".dat", b"TOP", 1700000000, 1700000000)],
+                "subfolders": [
+                    {
+                        "name": b"lvl1",
+                        "files": [(b"a", b".xml", b"<a/>", 1700000000, 1700000000)],
+                        "subfolders": [
+                            {
+                                "name": b"lvl2",
+                                "files": [(b"b", b".xml", b"<b/>", 1700000000, 1700000000)],
+                                "subfolders": [],
+                            }
+                        ],
+                    }
+                ],
+            }
+            src_fmf = os.path.join(td, "nested.fmf")
+            rep_fmf = os.path.join(td, "nested_repacked.fmf")
+            with open(src_fmf, "wb") as f:
+                f.write(fmf_pack.build_fmf_from_tree(tree, magic=b"fmf.", comp_mode=3))
+            fmf_pack.repack_fmf(
+                src_fmf,
+                rep_fmf,
+                replacements={"lvl1/lvl2/b.xml": b"<b updated='1'/>"},
+                magic=b"afe.",
+                comp_mode=3,
+            )
+            ext_rep = os.path.join(td, "ext_nested")
+            fmf_decrypt.extract_archive(rep_fmf, ext_rep, flat=False, quiet=True)
+            with open(os.path.join(ext_rep, "lvl1", "a.xml"), "rb") as f:
+                self.assertEqual(f.read(), b"<a/>")
+            with open(os.path.join(ext_rep, "lvl1", "lvl2", "b.xml"), "rb") as f:
+                self.assertEqual(f.read(), b"<b updated='1'/>")
 
 
 class TestDBCCodec(unittest.TestCase):
@@ -294,6 +365,80 @@ class TestDBCCodec(unittest.TestCase):
             raw2 = dbc_codec.encode_dbc_raw(dbc_codec.parse_dbc_raw(raw1))
             self.assertEqual(raw1, raw2)
 
+    def test_string_value_types_color_normalization_and_schema_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1. load_schema on missing path must use BUILTIN_TABLES without writing empty stub JSON
+            missing_schema = os.path.join(td, "nonexistent_schema.json")
+            sc = fm27_schema.load_schema(missing_schema)
+            self.assertFalse(os.path.exists(missing_schema))
+            self.assertIn("3", sc["tables"])
+            self.assertEqual(sc["tables"]["3"], "Club")
+
+            # 2. String value_type, #RRGGBB 6-char color normalization, table aliases, and club_id/nation_id keys
+            spec = {
+                "title": "Typed Edits and Relations Test",
+                "edits": [
+                    {"table": "player", "uid": 2000100001, "field": "PCAB", "value": 185, "value_type": "int"},
+                    {"table": "comp", "uid": 130930, "field": "crep", "value": 190, "value_type": "u16"},
+                    {"table": "national_team", "uid": 110, "field": "NYRt", "value": 175, "value_type": "i32"},
+                    {"table": "Club", "uid": 1736, "field": "Ccol", "color": "#CC0000"},
+                    {"table": "Person", "uid": 2000100001, "field": "Pdob", "value": "2005-06-15", "value_type": "date"},
+                    {"table": "Club", "uid": 1736, "field": "Cnam", "value": "Renamed FC", "value_type": "string"},
+                ],
+                "create_players": [
+                    {
+                        "first_name": "Lin",
+                        "second_name": "Yu",
+                        "dob": "2008-03-04",
+                        "nation_id": 110,
+                        "club_id": 1736,
+                        "home_grown_clubs": [{"club_id": 1736, "type": 1}],
+                        "home_grown_nations": [{"nation_id": 110, "type": 1}],
+                        "favourite_clubs": [{"club_id": 1736, "level": 90}],
+                        "disliked_clubs": [{"club_id": 1738, "level": 75}],
+                    }
+                ],
+            }
+            out_fmf = os.path.join(td, "typed.fmf")
+            res = dbc_codec.build_from_spec(spec, out_fmf)
+            self.assertGreater(res["changes"], 20)
+            bundle = dbc_codec.extract_fmf_docs(out_fmf)
+            # Verify 6-char #CC0000 normalized to 8-char 4-byte color 'cc0000ff'
+            col_change = next(
+                {f["tag"]: f for f in ch}
+                for ch in bundle["dbc"]["changes"]
+                if {f["tag"]: f["value"] for f in ch}.get("prty") == dbc_codec.fourcc_to_u32("Ccol")
+            )
+            self.assertEqual(col_change["nwvl"]["type"], dbc_codec.TYPE_COLOR)
+            self.assertEqual(col_change["nwvl"]["value"], "cc0000ff")
+            raw1 = dbc_codec.encode_dbc_raw(bundle["dbc"])
+            self.assertEqual(raw1, dbc_codec.encode_dbc_raw(dbc_codec.parse_dbc_raw(raw1)))
+
+            # Invalid hex color must raise ValueError rather than corrupting binary output
+            pb = dbc_codec.PatchBuilder("Bad Color")
+            with self.assertRaises(ValueError):
+                pb.edit_field("Club", 1736, "Ccol", color="#12345")
+
+    def test_lang_db_nations_parser_both_formats(self):
+        def _pstr(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return len(b).to_bytes(4, "little") + b
+
+        hdr = b"\x03\x01tad.\xae\x0e" + (1).to_bytes(4, "little")
+        rec_common = (
+            (110).to_bytes(4, "little")
+            + _pstr("China PR") + b"\xff"
+            + _pstr("China") + b"\xff"
+            + _pstr("CHN")
+            + _pstr("Chinese") + b"\x00"
+        )
+        # New FM27 build (with nickname + 1B)
+        new_blob = hdr + rec_common + _pstr("Team Dragon") + b"\xff"
+        self.assertEqual(fm27_db_index._parse_nations(new_blob)[110], ("China PR", "China", "CHN"))
+        # Legacy build (without nickname)
+        old_blob = hdr + rec_common
+        self.assertEqual(fm27_db_index._parse_nations(old_blob)[110], ("China PR", "China", "CHN"))
+
 
 class TestLeagueRulesAndValidator(unittest.TestCase):
     def test_promotion_playoff_and_sub_divisions_rules(self):
@@ -443,7 +588,7 @@ class TestLeagueRulesAndValidator(unittest.TestCase):
                 }
             ],
             "edits": [
-                {"table": "Competition", "uid": 1301385, "field": "Crpt", "value": 200, "type": "int"},
+                {"table": "Competition", "uid": 1301385, "field": "crep", "value": 200, "type": "int"},
             ],
         }
         with tempfile.TemporaryDirectory() as td:
@@ -513,6 +658,95 @@ class TestLeagueRulesAndValidator(unittest.TestCase):
             res = fm27_rules.test_rules(broken, run_simulator=False)
             self.assertFalse(res["ok"])
             self.assertGreaterEqual(len(res["errors"]), 3)
+
+    def test_ucl_template_rehost_and_aom_metadata(self):
+        # Build a synthetic rlgr+fles UCL template with nation-ref, club-ref, and scalar DB changes
+        host_src = os.path.join(EXAMPLES_DIR, "csl_cross_year.fmf")
+        base_bundle = dbc_codec.extract_fmf_docs(host_src)
+        meta = {f["tag"]: f for f in base_bundle["dbc"]["meta"]}
+        # Change template rlgr nation to 796 (Spain) and append a UCL comp entry (uid=1301394)
+        for f in meta["rlgr"]["value"]:
+            if f["tag"] == "nati":
+                f["value"] = 796
+        ucl_rec = {
+            "flag": 1,
+            "type": dbc_codec.TYPE_RECORD,
+            "value": [
+                {"tag": "ftye", "type": dbc_codec.TYPE_U8, "value": 1},
+                {"tag": "type", "type": dbc_codec.TYPE_U8, "value": 12},
+                {"tag": "comp", "type": dbc_codec.TYPE_RECORD, "value": [
+                    {"tag": "comp", "type": dbc_codec.TYPE_UID_PAIR, "value": [1301394, 1301394]},
+                    {"tag": "DBID", "type": dbc_codec.TYPE_I32, "value": 1301394},
+                ]},
+                {"tag": "stgs", "type": dbc_codec.TYPE_LIST, "value": []},
+            ],
+        }
+        meta["fles"]["value"].append(ucl_rec)
+        # Add 3 different DB change shapes: nation-ref, club-ref, and scalar int
+        base_bundle["dbc"]["changes"] = [
+            [
+                {"tag": "dtty", "type": dbc_codec.TYPE_U8, "value": 1},
+                {"tag": "duni", "type": dbc_codec.TYPE_UID_PAIR, "value": [100, 100]},
+                {"tag": "prty", "type": dbc_codec.TYPE_U32, "value": dbc_codec.fourcc_to_u32("Pnti")},
+                {"tag": "nwvl", "type": dbc_codec.TYPE_RECORD, "value": [
+                    {"tag": "Nnat", "type": dbc_codec.TYPE_UID_PAIR, "value": [796, 796]},
+                    {"tag": "DBID", "type": dbc_codec.TYPE_U16, "value": 796},
+                ]},
+            ],
+            [
+                {"tag": "dtty", "type": dbc_codec.TYPE_U8, "value": 1},
+                {"tag": "duni", "type": dbc_codec.TYPE_UID_PAIR, "value": [100, 100]},
+                {"tag": "prty", "type": dbc_codec.TYPE_U32, "value": dbc_codec.fourcc_to_u32("Pcti")},
+                {"tag": "nwvl", "type": dbc_codec.TYPE_RECORD, "value": [
+                    {"tag": "Ttea", "type": dbc_codec.TYPE_UID_PAIR, "value": [1736, 1736]},
+                    {"tag": "DBID", "type": dbc_codec.TYPE_U16, "value": 1736},
+                ]},
+            ],
+            [
+                {"tag": "dtty", "type": dbc_codec.TYPE_U8, "value": 3},
+                {"tag": "duni", "type": dbc_codec.TYPE_UID_PAIR, "value": [1736, 1736]},
+                {"tag": "prty", "type": dbc_codec.TYPE_U32, "value": dbc_codec.fourcc_to_u32("Crep")},
+                {"tag": "nwvl", "type": dbc_codec.TYPE_U16, "value": 9500},
+            ],
+        ]
+        # Give AOM a custom tail to verify binary tail preservation
+        custom_aom = dbc_codec.encode_aom({
+            "header_hex": dbc_codec.AOM_MAGIC.hex(),
+            "handler": dbc_codec.DEFAULT_HANDLER,
+            "title": "Old UCL Template",
+            "mid26_hex": "11" * 26,
+            "author": "OldAuthor",
+            "tail_hex": "deadbeef0102",
+        })
+        base_bundle["aom"] = dbc_codec.parse_aom(custom_aom)
+
+        with tempfile.TemporaryDirectory() as td:
+            tpl_fmf = os.path.join(td, "tpl_ucl.fmf")
+            out_fmf = os.path.join(td, "rehosted_ucl.fmf")
+            dbc_codec.pack_from_lossless_json(base_bundle, tpl_fmf)
+            res = fm27_ucl_template.build_from_template(
+                tpl_fmf, out_fmf, title="UCL Rehosted CN", author="NewAuthor", host_package=host_src
+            )
+            self.assertEqual(res["host_nation"], 110)
+
+            out_bundle = dbc_codec.extract_fmf_docs(out_fmf)
+            self.assertEqual(out_bundle["aom"]["title"], "UCL Rehosted CN")
+            self.assertEqual(out_bundle["aom"]["author"], "NewAuthor")
+            self.assertEqual(out_bundle["aom"]["mid26_hex"], "11" * 26)
+            self.assertEqual(out_bundle["aom"]["tail_hex"], "deadbeef0102")
+
+            # Nation change updated to 110; club change & scalar change preserved untouched
+            ch0_nw = {f["tag"]: f["value"] for f in out_bundle["dbc"]["changes"][0]}["nwvl"]
+            ch1_nw = {f["tag"]: f["value"] for f in out_bundle["dbc"]["changes"][1]}["nwvl"]
+            ch2_nw = {f["tag"]: f["value"] for f in out_bundle["dbc"]["changes"][2]}["nwvl"]
+            self.assertEqual({p["tag"]: p["value"] for p in ch0_nw}["Nnat"], [110, 110])
+            self.assertEqual({p["tag"]: p["value"] for p in ch0_nw}["DBID"], 110)
+            self.assertEqual({p["tag"]: p["value"] for p in ch1_nw}["Ttea"], [1736, 1736])
+            self.assertEqual({p["tag"]: p["value"] for p in ch1_nw}["DBID"], 1736)
+            self.assertEqual(ch2_nw, 9500)
+
+            raw1 = dbc_codec.encode_dbc_raw(out_bundle["dbc"])
+            self.assertEqual(raw1, dbc_codec.encode_dbc_raw(dbc_codec.parse_dbc_raw(raw1)))
 
     @unittest.skipUnless(HAS_SQLITE, "Local SQLite entity index not built")
     def test_rebuild_all_example_specs_from_json(self):
@@ -612,6 +846,97 @@ class TestAIIntegrationAndMCP(unittest.TestCase):
             )
             self.assertTrue(intl_res["ok"])
             self.assertEqual(intl_res["build"]["kind"], "rules")
+            intl_ins = mcp_server.tool_inspect_fmf(intl_fmf)
+            self.assertTrue(intl_ins["has_inrl"])
+            self.assertFalse(intl_ins["has_rlgr"])
+
+    def test_spec_validator_mcp_enum_search_and_cli_commands(self):
+        if REPO_ROOT not in sys.path:
+            sys.path.insert(0, REPO_ROOT)
+        import mcp_server
+
+        # 1. All 3 built-in example specs pass schema/semantic validation with 0 errors
+        for fn in ("test_all_db_features.json", "ai_league_rules_spec.json", "csl_cross_year_spec.json"):
+            res = mcp_server.tool_validate_spec(spec_path=os.path.join(EXAMPLES_DIR, fn), check_db=False)
+            self.assertTrue(res["ok"], f"Example spec {fn} failed validation: {res['errors']}")
+            self.assertEqual(res["warnings"], [], f"Unexpected warnings in {fn}: {res['warnings']}")
+            res_db = mcp_server.tool_validate_spec(spec_path=os.path.join(EXAMPLES_DIR, fn), check_db=True)
+            self.assertTrue(res_db["ok"], f"Example spec {fn} failed live DB validation: {res_db['errors']}")
+
+        # 2. Negative validation catches common AI/user mistakes before build
+        bad_db = {
+            "title": "",
+            "typo_key": 123,
+            "edits": [{"uid": 1, "field": "BAD_LEN", "value_type": "bogus", "color": "#123"}],
+            "create_players": [{"first_name": "A", "second_name": "B", "dob": "2026-02-30", "ca": 250, "pa": -200}],
+        }
+        v_db = fm27_validate.validate_spec(bad_db)
+        self.assertFalse(v_db["ok"])
+        self.assertGreaterEqual(len(v_db["errors"]), 6)
+        self.assertEqual(len(v_db["warnings"]), 2)
+
+        bad_rules = {
+            "title": "Broken Rules",
+            "nation": 110,
+            "season_start": "2027-06-01",
+            "season_end": "2026-08-01",
+            "ignored_dates": [{"start": "12-20", "end": "02-10"}],
+            "divisions": [
+                {"comp": 130930, "level": 0, "teams": 16, "relegation_places": 3},
+                {"comp": 130931, "level": 1, "teams": 16, "promotion_places": 1},
+            ],
+        }
+        v_rl = fm27_validate.validate_spec(bad_rules)
+        self.assertFalse(v_rl["ok"])
+        msgs = " | ".join(e["message"] for e in v_rl["errors"])
+        self.assertIn("Cross-New-Year", msgs)
+        self.assertIn("Promotion/relegation mismatch", msgs)
+
+        # 3. Verify mcp_server.tool_search_schema matches human-readable enum names (not only codes)
+        orig_loader = fm27_rules.load_rules_schema
+        try:
+            fm27_rules.load_rules_schema = lambda path=fm27_rules.RULE_SCHEMA_JSON: {
+                "fields": {},
+                "enums": {"sqsr": {"17": "Maximum Foreign Players In Match Squad"}},
+            }
+            s_res = mcp_server.tool_search_schema("foreign", scope="rules", limit=5)
+            self.assertTrue(s_res["ok"])
+            self.assertEqual(s_res["rule_enum_total"], 1)
+            self.assertEqual(s_res["rule_enums"][0]["matches"][0]["code"], "17")
+        finally:
+            fm27_rules.load_rules_schema = orig_loader
+
+        # 4. Unified CLI end-to-end (validate, export-json, import-json, test --no-sim)
+        cli = os.path.join(REPO_ROOT, "fm27.py")
+        with tempfile.TemporaryDirectory() as td:
+            p_val = subprocess.run(
+                [sys.executable, "-W", "error::ResourceWarning", cli, "validate",
+                 os.path.join(EXAMPLES_DIR, "csl_cross_year_spec.json"), "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_val.returncode, 0, p_val.stderr)
+            self.assertTrue(json.loads(p_val.stdout)["ok"])
+
+            dump_json = os.path.join(td, "csl_dump.json")
+            repacked_fmf = os.path.join(td, "csl_repacked.fmf")
+            p_exp = subprocess.run(
+                [sys.executable, "-W", "error::ResourceWarning", cli, "export-json",
+                 os.path.join(EXAMPLES_DIR, "csl_cross_year.fmf"), dump_json],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_exp.returncode, 0, p_exp.stderr)
+            p_imp = subprocess.run(
+                [sys.executable, "-W", "error::ResourceWarning", cli, "import-json",
+                 dump_json, repacked_fmf, "--mode", "afe3"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_imp.returncode, 0, p_imp.stderr)
+            p_tst = subprocess.run(
+                [sys.executable, "-W", "error::ResourceWarning", cli, "test", repacked_fmf, "--no-sim", "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_tst.returncode, 0, p_tst.stderr)
+            self.assertTrue(json.loads(p_tst.stdout)["ok"])
 
     @unittest.skipUnless(HAS_SQLITE, "Local SQLite entity index not built")
     def test_mcp_find_and_schema_search(self):
@@ -623,13 +948,634 @@ class TestAIIntegrationAndMCP(unittest.TestCase):
         self.assertTrue(f_res["ok"])
         self.assertGreaterEqual(f_res["count"], 1)
 
-        s_res = mcp_server.tool_search_schema("foreign", scope="rules", limit=5)
-        self.assertTrue(s_res["ok"])
-        self.assertGreaterEqual(s_res["rule_total"] + s_res["rule_enum_total"], 1)
+        if fm27_rules.is_full_rules_schema(fm27_rules.load_rules_schema()):
+            s_res = mcp_server.tool_search_schema("foreign", scope="rules", limit=5)
+            self.assertTrue(s_res["ok"])
+            self.assertGreaterEqual(s_res["rule_total"] + s_res["rule_enum_total"], 1)
 
-        s_db = mcp_server.tool_search_schema("finishing", scope="db", entity="player", limit=5)
-        self.assertTrue(s_db["ok"])
-        self.assertGreaterEqual(s_db["db_total"], 1)
+        if fm27_schema.is_full_schema(fm27_schema.load_schema()):
+            s_db = mcp_server.tool_search_schema("finishing", scope="db", entity="player", limit=5)
+            self.assertTrue(s_db["ok"])
+            self.assertGreaterEqual(s_db["db_total"], 1)
+
+
+class TestDBPatchVerifierAndCatalog(unittest.TestCase):
+    def test_builtin_catalog_and_compiler_guards(self):
+        # Built-in catalog exposes core player/club/comp/stadium fields offline without Editor 27
+        sc = fm27_schema.load_schema()
+        self.assertGreaterEqual(len(sc["fields"]), 130)
+        self.assertIn("PDfn", sc["fields"])
+        self.assertIn("Ctlv", sc["fields"])
+        self.assertIn("NYRt", sc["fields"])
+        self.assertEqual(sc["fields"]["NYRt"]["dtty"], 9)
+
+        pb = dbc_codec.PatchBuilder("Compiler Guards Test")
+        # 1. Table mismatch guard
+        with self.assertRaises(ValueError):
+            pb.edit_field("Club", 680, "PCAB", value=195)
+        # 2. Case-typo guard
+        with self.assertRaises(ValueError):
+            pb.edit_field("Person", 2000100001, "pcab", value=180)
+        # 3. Range bound guard
+        with self.assertRaises(ValueError):
+            pb.edit_field("Person", 2000100001, "PCAB", value=250)
+        with self.assertRaises(ValueError):
+            pb.edit_field("Person", 2000100001, "PDfn", value=25)
+        # 4. Auto-coercion for date / color / ref passed via `value`
+        pb.edit_field("Person", 2000100001, "Pcex", value="2030-06-30")
+        pb.edit_field("Club", 680, "Ccol", value="#AA1122")
+        pb.edit_field("Person", 2000100001, "Pcti", value=680)
+        ch_types = [
+            (dbc_codec.u32_to_fourcc({f["tag"]: f["value"] for f in ch}["prty"]),
+             {f["tag"]: f["type"] for f in ch}["nwvl"])
+            for ch in pb.changes
+        ]
+        self.assertEqual(ch_types, [
+            ("Pcex", dbc_codec.TYPE_DATE),
+            ("Ccol", dbc_codec.TYPE_COLOR),
+            ("Pcti", dbc_codec.TYPE_RECORD),
+        ])
+
+        # 5. Auto-routing nation NYRt -> National Team (dtty=9), FIFA/ZH positions, optional nation, collision-free UIDs
+        spec = {
+            "title": "Auto-Route and Position Aliases",
+            "edits": [
+                {"nation": 110, "field": "NYRt", "value": 170},
+            ],
+            "transfers": [
+                {
+                    "uid": 2000100001, "club_id": 680, "join_date": "2026-07-01",
+                    "contract_signed": "2026-07-01", "contract_expiry": "2030-06-30",
+                    "contract_type": "全职", "wage": 90000, "squad_number": 10, "cancel_loan": True,
+                }
+            ],
+            "create_players": [
+                {
+                    "first_name": "Alex", "second_name": "Chen", "dob": "2008-01-02",
+                    "positions": {"CB": 20, "CDM": 16, "中前卫": 14},
+                    "home_grown_clubs": [{"club_id": 680, "type": 2}],
+                },
+                {
+                    "first_name": "Default", "second_name": "Striker", "dob": "2008-04-05",
+                },
+            ],
+            "create_staff": [{"first_name": "Coach", "second_name": "NoNat", "dob": "1982-05-05"}],
+            "create_clubs": [{"name": "NoNat FC"}],
+        }
+        pb2 = dbc_codec.PatchBuilder(spec["title"])
+        dbc_codec.apply_spec_to_builder(pb2, spec)
+        # NYRt edit must have been routed to National Team (dtty=9), not Nation (10)
+        nyrt_ch = next(
+            {f["tag"]: f["value"] for f in ch}
+            for ch in pb2.changes
+            if {f["tag"]: f["value"] for f in ch}.get("prty") == dbc_codec.fourcc_to_u32("NYRt")
+        )
+        self.assertEqual(nyrt_ch["dtty"], 9)
+        # All newly allocated UIDs must be >= 2002200001 (above FM27 2700_fm max UID) and unique
+        addr_uids = [
+            {f["tag"]: f["value"] for f in {f["tag"]: f["value"] for f in ch}["nwvl"]}["duni"][1]
+            for ch in pb2.changes
+            if {f["tag"]: f["value"] for f in ch}.get("prty") == dbc_codec.fourcc_to_u32("ADDR")
+        ]
+        self.assertEqual(len(addr_uids), 4)
+        self.assertEqual(len(set(addr_uids)), 4)
+        self.assertTrue(all(u >= 2002200001 for u in addr_uids))
+        # Phgc must emit hgty=2 explicitly
+        phgc_sub_ids = [
+            dbc_codec.u32_to_fourcc({f["tag"]: f["value"] for f in {f["tag"]: f["value"] for f in ch}["nwvl"]}["id  "])
+            for ch in pb2.changes
+            if {f["tag"]: f["value"] for f in ch}.get("prty") == dbc_codec.fourcc_to_u32("Phgc")
+            and {f["tag"]: f["value"] for f in {f["tag"]: f["value"] for f in ch}["nwvl"]}.get("lsop") == 1
+        ]
+        self.assertIn("hgty", phgc_sub_ids)
+        # Unknown position must raise ValueError
+        with self.assertRaises(ValueError):
+            pb2.create_player("Bad", "Pos", "2008-01-01", positions={"QUARTERBACK": 20})
+
+    def test_10_point_db_verifier_positive_and_negative(self):
+        if REPO_ROOT not in sys.path:
+            sys.path.insert(0, REPO_ROOT)
+        import mcp_server
+
+        # 1. Built-in example DB patch passes all 10 semantic checks (including SQLite UIDs if available)
+        ex_res = fm27_db_verify.verify_db_patch(
+            os.path.join(EXAMPLES_DIR, "test_all_db_features.fmf"),
+            check_db_uids=HAS_SQLITE,
+            run_simulator=False,
+        )
+        self.assertTrue(ex_res["ok"], f"Example DB patch failed 10-point verifier: {ex_res['errors']}")
+        self.assertEqual(ex_res["errors"], [])
+        self.assertEqual(ex_res["warnings"], [])
+
+        # 2. Negative test: intentionally corrupt .dbc records and ensure 10-point verifier catches every defect
+        bad_changes = [
+            # Wrong table: NYRt on Nation(10) instead of National Team(9)
+            [
+                {"tag": "dtty", "type": dbc_codec.TYPE_U8, "value": 10},
+                {"tag": "duni", "type": dbc_codec.TYPE_UID_PAIR, "value": [110, 110]},
+                {"tag": "prty", "type": dbc_codec.TYPE_U32, "value": dbc_codec.fourcc_to_u32("NYRt")},
+                {"tag": "nwvl", "type": dbc_codec.TYPE_U16, "value": 180},
+            ],
+            # Signed U8 overflow on positive field PCAB (-61 instead of 195)
+            [
+                {"tag": "dtty", "type": dbc_codec.TYPE_U8, "value": 1},
+                {"tag": "duni", "type": dbc_codec.TYPE_UID_PAIR, "value": [2000100001, 2000100001]},
+                {"tag": "prty", "type": dbc_codec.TYPE_U32, "value": dbc_codec.fourcc_to_u32("PCAB")},
+                {"tag": "nwvl", "type": dbc_codec.TYPE_U8, "value": -61},
+            ],
+            # Wrong binary type: string instead of TYPE_DATE for Pcex
+            [
+                {"tag": "dtty", "type": dbc_codec.TYPE_U8, "value": 1},
+                {"tag": "duni", "type": dbc_codec.TYPE_UID_PAIR, "value": [2000100001, 2000100001]},
+                {"tag": "prty", "type": dbc_codec.TYPE_U32, "value": dbc_codec.fourcc_to_u32("Pcex")},
+                {"tag": "nwvl", "type": dbc_codec.TYPE_STRING, "value": "2030-06-30"},
+            ],
+            # Wrong binary type: int instead of TYPE_RECORD(Ttea) for Pcti
+            [
+                {"tag": "dtty", "type": dbc_codec.TYPE_U8, "value": 1},
+                {"tag": "duni", "type": dbc_codec.TYPE_UID_PAIR, "value": [2000100001, 2000100001]},
+                {"tag": "prty", "type": dbc_codec.TYPE_U32, "value": dbc_codec.fourcc_to_u32("Pcti")},
+                {"tag": "nwvl", "type": dbc_codec.TYPE_U16, "value": 680},
+            ],
+            # Out of range: PDfn=25 (>20) + contradictory duplicate edit on PDfn
+            [
+                {"tag": "dtty", "type": dbc_codec.TYPE_U8, "value": 1},
+                {"tag": "duni", "type": dbc_codec.TYPE_UID_PAIR, "value": [2000100001, 2000100001]},
+                {"tag": "prty", "type": dbc_codec.TYPE_U32, "value": dbc_codec.fourcc_to_u32("PDfn")},
+                {"tag": "nwvl", "type": dbc_codec.TYPE_U8, "value": 25},
+            ],
+            [
+                {"tag": "dtty", "type": dbc_codec.TYPE_U8, "value": 1},
+                {"tag": "duni", "type": dbc_codec.TYPE_UID_PAIR, "value": [2000100001, 2000100001]},
+                {"tag": "prty", "type": dbc_codec.TYPE_U32, "value": dbc_codec.fourcc_to_u32("PDfn")},
+                {"tag": "nwvl", "type": dbc_codec.TYPE_U8, "value": 18},
+            ],
+        ]
+        bad_bundle = {
+            "title": "Broken DB Patch",
+            "dbc": {
+                "header_hex": dbc_codec.DBC_MAGIC.hex(),
+                "summary": [
+                    {"tag": "dchc", "type": dbc_codec.TYPE_U64, "value": 999},  # wrong count!
+                    {"tag": "desc", "type": dbc_codec.TYPE_STRING, "value": "Broken"},
+                    {"tag": "auth", "type": dbc_codec.TYPE_STRING, "value": "Tester"},
+                ],
+                "meta": [
+                    {"tag": "EdDt", "type": dbc_codec.TYPE_DATE, "value": {"iso": "2026-12-12", "extra": 0}},
+                    {"tag": "svvs", "type": dbc_codec.TYPE_STRING, "value": "2700"},
+                ],
+                "changes": bad_changes,
+            },
+            "aom": {
+                "header_hex": dbc_codec.AOM_MAGIC.hex(),
+                "handler": dbc_codec.DEFAULT_HANDLER,
+                "title": "Broken DB Patch",
+                "mid26_hex": "00" * 26,
+                "author": "Tester",
+                "tail_hex": "00000100",
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            bad_fmf = os.path.join(td, "bad_db.fmf")
+            dbc_codec.pack_from_lossless_json(bad_bundle, bad_fmf)
+            vres = fm27_db_verify.verify_db_patch(bad_fmf, check_db_uids=False, run_simulator=False)
+            self.assertFalse(vres["ok"])
+            self.assertGreaterEqual(len(vres["errors"]), 6)
+            self.assertGreaterEqual(len(vres["warnings"]), 1)
+
+            # 3. MCP tool_build_fmf rejects invalid DB spec before writing any file
+            blocked_fmf = os.path.join(td, "should_not_exist.fmf")
+            mcp_bad = mcp_server.tool_build_fmf(
+                out_fmf=blocked_fmf,
+                spec={
+                    "title": "Invalid Spec",
+                    "edits": [{"table": "Club", "uid": 680, "field": "PCAB", "value": 250}],
+                },
+                run_test=True,
+                check_db_uids=False,
+            )
+            self.assertFalse(mcp_bad["ok"])
+            self.assertFalse(os.path.exists(blocked_fmf))
+            self.assertGreaterEqual(len(mcp_bad["validation"]["errors"]), 2)
+
+        # 4. Live SQLite UID checks catch hallucinated UIDs (when local SQLite exists)
+        if HAS_SQLITE:
+            with tempfile.TemporaryDirectory() as td:
+                ghost_fmf = os.path.join(td, "ghost_uid.fmf")
+                pb_g = dbc_codec.PatchBuilder("Ghost UID")
+                pb_g.edit_field("Club", 999999999, "Crep", value=8000)
+                pb_g.write_fmf(ghost_fmf)
+                gres = fm27_db_verify.verify_db_patch(ghost_fmf, check_db_uids=True, run_simulator=False)
+                self.assertFalse(gres["ok"])
+                self.assertTrue(any("999999999" in e["message"] for e in gres["errors"]))
+
+    def test_symbolic_ref_multi_entity_patch_and_full_15_section_validation(self):
+        # 1. Interconnected multi-entity patch using $ref across stadiums, clubs, players, staff, kits, rivals, edits
+        spec = {
+            "title": "AI Dream Club Full Creation",
+            "author": "FM27AI",
+            "create_stadiums": [
+                {"ref": "star_arena", "name": "Shanghai Star Arena", "city_id": 128046, "capacity": 65000},
+            ],
+            "create_clubs": [
+                {
+                    "ref": "star_fc",
+                    "name": "Shanghai Star FC",
+                    "short_name": "SH Star",
+                    "nation_id": 110,
+                    "city_id": 128046,
+                    "stadium": "$star_arena",
+                    "comp_id": 130931,
+                    "reputation": 7200,
+                    "balance": 80000000,
+                    "transfer_budget": 40000000,
+                    "facilities": {"Ctlv": 18, "Cyfb": 18},
+                }
+            ],
+            "create_players": [
+                {
+                    "ref": "wk_striker",
+                    "first_name": "Hao",
+                    "second_name": "Lin",
+                    "dob": "2008-06-18",
+                    "nation_id": 110,
+                    "club": "$star_fc",
+                    "ca": 125,
+                    "pa": -95,
+                    "positions": {"CF": 20, "LW": 16},
+                    "home_grown_clubs": [{"club": "$star_fc", "type": 1}],
+                    "favourite_clubs": [{"club": "$star_fc", "level": 95}],
+                }
+            ],
+            "create_staff": [
+                {
+                    "ref": "head_coach",
+                    "first_name": "Ming",
+                    "second_name": "Xu",
+                    "dob": "1979-02-14",
+                    "nation_id": 110,
+                    "club": "$star_fc",
+                    "role": "主教练",
+                    "ca": 150,
+                    "pa": 170,
+                }
+            ],
+            "club_kits": [
+                {"club": "$star_fc", "kit_slot": "home", "part": "shirt", "fg_color": "#0044CC", "bg_color": "#FFFFFF"},
+                {"club": "$star_fc", "kit_slot": "away", "part": "shirt", "fg_color": "#FFD700", "bg_color": "#111111"},
+            ],
+            "club_rivals": [
+                {"club": "$star_fc", "rival_club_id": 23292170, "level": 90, "no_transfers": True},
+            ],
+            "club_affiliations": [
+                {"club": "$star_fc", "affiliated_club_id": 414, "type": 16, "play_friendlies": True},
+            ],
+            "edits": [
+                {"club": "$star_fc", "field": "Ccol", "value": "#0044CC"},
+                {"player": "$wk_striker", "field": "Pwei", "value": 74},
+            ],
+        }
+        v_res = fm27_validate.validate_spec(spec, check_db=HAS_SQLITE)
+        self.assertTrue(v_res["ok"], f"$ref spec failed validation: {v_res['errors']}")
+        self.assertEqual(v_res["warnings"], [], f"Unexpected warnings: {v_res['warnings']}")
+
+        with tempfile.TemporaryDirectory() as td:
+            out_fmf = os.path.join(td, "dream_club.fmf")
+            bres = dbc_codec.build_from_spec(spec, out_fmf)
+            self.assertIn("refs", bres)
+            self.assertEqual(set(bres["refs"].keys()), {"star_arena", "star_fc", "wk_striker", "head_coach"})
+            dres = fm27_db_verify.verify_db_patch(out_fmf, check_db_uids=HAS_SQLITE, run_simulator=False)
+            self.assertTrue(dres["ok"], f"$ref patch failed 10-point DB verifier: {dres['errors']}")
+            self.assertEqual(dres["errors"], [])
+            self.assertEqual(dres["warnings"], [])
+
+        # 2. Validation catches unresolved $ref, duplicate ref, and common field typos (e.g. 'CA' -> 'PCAB')
+        bad_ref_spec = {
+            "title": "Bad Refs",
+            "create_clubs": [{"ref": "dup", "name": "A"}, {"ref": "dup", "name": "B"}],
+            "edits": [
+                {"club": "$missing_club", "field": "CA", "value": 180},
+            ],
+            "club_kits": [{"club": "$missing_kit_club", "fg_color": "#FFFFFF", "bg_color": "#000000"}],
+        }
+        vb = fm27_validate.validate_spec(bad_ref_spec, check_db=False)
+        self.assertFalse(vb["ok"])
+        joined = " | ".join(e["message"] for e in vb["errors"])
+        self.assertIn("Duplicate local ref", joined)
+        self.assertIn("$missing_club", joined)
+        self.assertIn("PCAB", joined)
+        self.assertIn("$missing_kit_club", joined)
+
+    @unittest.skipUnless(HAS_SQLITE, "Local SQLite entity index not built")
+    def test_accent_insensitive_search_and_canonical_aliases(self):
+        # Diacritic-insensitive superstar lookups
+        mbappe = fm27_db_index.lookup_entity("player", "Mbappe", limit=3)
+        self.assertTrue(mbappe and mbappe[0]["uid"] == 85139014, f"Expected Kylian Mbappé #1, got {mbappe}")
+        vini = fm27_db_index.lookup_entity("player", "Vinicius", limit=3)
+        self.assertTrue(vini and vini[0]["uid"] == 19302146, f"Expected Vinícius Júnior #1, got {vini}")
+        modric = fm27_db_index.lookup_entity("player", "Modric", limit=3)
+        self.assertTrue(modric and modric[0]["uid"] == 653054, f"Expected Luka Modrić #1, got {modric}")
+
+        # Canonical EN/ZH club & competition aliases (including unlicensed FM27 R. Madrid / A. Madrid)
+        for kind, query, expected_uid in [
+            ("club", "皇马", 1736),
+            ("club", "Real Madrid", 1736),
+            ("club", "马竞", 1687),
+            ("club", "Atletico Madrid", 1687),
+            ("club", "巴萨", 1708),
+            ("club", "曼联", 680),
+            ("club", "曼城", 679),
+            ("club", "拜仁", 915),
+            ("club", "大巴黎", 868),
+            ("club", "国米", 1135),
+            ("comp", "英超", 11),
+            ("comp", "西甲", 67),
+            ("comp", "欧冠", 1301394),
+            ("comp", "中超", 130931),
+            ("comp", "中甲", 131126),
+        ]:
+            self.assertEqual(
+                fm27_db_index.resolve_uid(kind, query),
+                expected_uid,
+                f"Alias {kind}:{query!r} resolved to wrong UID",
+            )
+            chk = fm27_db_index.check_name_resolution(kind, query)
+            self.assertEqual(chk["status"], "exact", f"Canonical alias {query!r} should resolve as exact")
+
+        # Staff search filters to psty IN (1, 3)
+        staff_hits = fm27_db_index.lookup_entity("staff", "Guardiola", limit=5)
+        self.assertTrue(staff_hits and all(h["psty"] in (1, 3) for h in staff_hits))
+        # Chinese canonical person aliases
+        self.assertEqual(fm27_db_index.resolve_uid("player", "姆巴佩"), 85139014)
+        self.assertEqual(fm27_db_index.resolve_uid("player", "哈兰德"), 29179241)
+        self.assertEqual(fm27_db_index.resolve_uid("player", "武磊"), 1016974)
+        self.assertEqual(fm27_db_index.resolve_uid("staff", "瓜迪奥拉"), 1120)
+
+    def test_declarative_edit_players_edit_clubs_and_cross_field_checks(self):
+        # 1. High-level edit_players & edit_clubs with EN/ZH attrs, positions, traits, facilities.all
+        spec = {
+            "title": "High-Level Declarative DB Patch",
+            "edit_players": [
+                {
+                    "uid": 85139014,
+                    "ca": 195,
+                    "pa": 199,
+                    "wage": 350000,
+                    "join_date": "2024-07-01",
+                    "contract_expiry": "2030-06-30",
+                    "positions": {"LW": 20, "中锋": 20},
+                    "attributes": {"finishing": 20, "速度": 20, "off_the_ball": 19, "PDcp": 19},
+                    "traits": ["推射死角", "反越位"],
+                    "remove_traits": ["避免使用逆足"],
+                    "home_grown_clubs": [{"club_id": 1736, "type": 1}],
+                }
+            ],
+            "edit_clubs": [
+                {
+                    "uid": 1736,
+                    "reputation": 9900,
+                    "balance": 600000000,
+                    "transfer_budget": 350000000,
+                    "color": "#FFFFFF",
+                    "facilities": {"all": 20},
+                }
+            ],
+            "create_players": [
+                {
+                    "first_name": "Zhe",
+                    "second_name": "Wang",
+                    "dob": "2009-03-15",
+                    "nation_id": 110,
+                    "club_id": 1736,
+                    "ca": 120,
+                    "pa": -95,
+                    "positions": {"CAM": 20},
+                    "attributes": {"射门": 16, "passing": 18, "vision": 18},
+                }
+            ],
+        }
+        v_ok = fm27_validate.validate_spec(spec, check_db=HAS_SQLITE)
+        self.assertTrue(v_ok["ok"], f"Declarative spec failed validation: {v_ok['errors']}")
+        self.assertEqual(v_ok["warnings"], [], f"Unexpected warnings: {v_ok['warnings']}")
+
+        with tempfile.TemporaryDirectory() as td:
+            out_fmf = os.path.join(td, "declarative.fmf")
+            dbc_codec.build_from_spec(spec, out_fmf)
+            dres = fm27_db_verify.verify_db_patch(out_fmf, check_db_uids=HAS_SQLITE, run_simulator=False)
+            self.assertTrue(dres["ok"], f"Declarative patch failed 11-point verifier: {dres['errors']}")
+            self.assertEqual(dres["errors"], [])
+            self.assertEqual(dres["warnings"], [])
+
+        # 2. Cross-field validation catches CA > PA, stadium seating > capacity, inverted loan/contract dates
+        bad_cross = {
+            "title": "Cross-Field Errors",
+            "edit_players": [
+                {"uid": 85139014, "ca": 190, "pa": 160, "join_date": "2028-07-01", "contract_expiry": "2026-06-30"}
+            ],
+            "loans": [
+                {"uid": 85139014, "club_id": 680, "start_date": "2027-07-01", "end_date": "2026-06-30"}
+            ],
+            "create_stadiums": [
+                {"name": "Impossible Arena", "capacity": 40000, "seating": 50000, "expansion": 30000}
+            ],
+        }
+        vb = fm27_validate.validate_spec(bad_cross, check_db=False)
+        self.assertFalse(vb["ok"])
+        self.assertGreaterEqual(len(vb["errors"]), 5)
+
+        # 3. 11-point binary DB verifier also catches CA > PA, stadium seating > capacity, and inverted dates directly on .fmf
+        pb_bad = dbc_codec.PatchBuilder("Binary Cross-Field Broken")
+        pb_bad.edit_field("Person", 85139014, "PCAB", value=190)
+        pb_bad.edit_field("Person", 85139014, "PPAB", value=160)
+        pb_bad.edit_field("Person", 85139014, "PLsd", date="2027-07-01")
+        pb_bad.edit_field("Person", 85139014, "PLed", date="2026-06-30")
+        pb_bad.edit_field("Person", 85139014, "Pion", value=True)
+        pb_bad.edit_field("Stadium", 1000, "Scpy", value=40000)
+        pb_bad.edit_field("Stadium", 1000, "Sscy", value=45000)
+        pb_bad.edit_field("Stadium", 1000, "Secy", value=35000)
+        with tempfile.TemporaryDirectory() as td:
+            bad_fmf = os.path.join(td, "cross_bad.fmf")
+            pb_bad.write_fmf(bad_fmf)
+            cres = fm27_db_verify.verify_db_patch(bad_fmf, check_db_uids=False, run_simulator=False)
+            self.assertFalse(cres["ok"])
+            self.assertGreaterEqual(len(cres["errors"]), 4)
+            self.assertGreaterEqual(len(cres["warnings"]), 1)
+
+    def test_squad_info_merge_and_dry_run_cli(self):
+        if REPO_ROOT not in sys.path:
+            sys.path.insert(0, REPO_ROOT)
+        import mcp_server
+
+        cli = os.path.join(REPO_ROOT, "fm27.py")
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Merge two independent DB .fmf patches and verify combined output
+            p1 = os.path.join(td, "part1.fmf")
+            p2 = os.path.join(td, "part2.fmf")
+            merged = os.path.join(td, "merged.fmf")
+            dbc_codec.build_from_spec(
+                {"title": "Part 1", "edit_players": [{"uid": 85139014, "ca": 195, "pa": 199}]},
+                p1,
+            )
+            dbc_codec.build_from_spec(
+                {"title": "Part 2", "edit_clubs": [{"uid": 1736, "balance": 500000000, "facilities": {"training": 20}}]},
+                p2,
+            )
+            mres = mcp_server.tool_merge_db_fmf(
+                [p1, p2], merged, title="Merged Patch", check_db_uids=HAS_SQLITE
+            )
+            self.assertTrue(mres["ok"], f"Merged patch failed verifier: {mres}")
+            self.assertEqual(mres["merge"]["changes"], 4)
+
+            # 2. Dry-run CLI builds & verifies without writing output file
+            spec_file = os.path.join(td, "dry_spec.json")
+            dry_out = os.path.join(td, "never_written.fmf")
+            with open(spec_file, "w", encoding="utf-8") as f:
+                json.dump({"title": "Dry Run Test", "edit_clubs": [{"uid": 1736, "reputation": 9800}]}, f)
+            p_dry = subprocess.run(
+                [sys.executable, "-W", "error::ResourceWarning", cli, "build", spec_file, dry_out, "--dry-run"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_dry.returncode, 0, p_dry.stderr)
+            self.assertFalse(os.path.exists(dry_out))
+
+            # 3. Live SQLite squad & info queries via MCP & CLI
+            if HAS_SQLITE:
+                sq = mcp_server.tool_club_squad("曼联", include_staff=True, limit=25)
+                self.assertTrue(sq["ok"])
+                self.assertEqual(sq["club"]["uid"], 680)
+                self.assertGreaterEqual(sq["count"], 10)
+
+                inf = mcp_server.tool_entity_info("player", "姆巴佩")
+                self.assertTrue(inf["ok"])
+                self.assertEqual(inf["entity"]["uid"], 85139014)
+
+                p_sq = subprocess.run(
+                    [sys.executable, "-W", "error::ResourceWarning", cli, "squad", "皇马", "--limit", "5"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_sq.returncode, 0, p_sq.stderr)
+                self.assertIn("uid=1736", p_sq.stdout)
+
+    def test_all_declarative_editors_and_bulk_squad_edits(self):
+        spec = {
+            "title": "All Declarative Editors Test",
+            "edit_staff": [
+                {
+                    "uid": 1120,
+                    "ca": 195,
+                    "pa": 200,
+                    "role": "主教练",
+                    "wage": 250000,
+                    "join_date": "2024-07-01",
+                    "contract_expiry": "2029-06-30",
+                }
+            ],
+            "edit_stadiums": [
+                {"uid": 1000, "capacity": 85000, "seating": 85000, "expansion": 95000},
+            ],
+            "edit_comps": [
+                {"uid": 130931, "reputation": 175},
+            ],
+            "edit_nations": [
+                {"uid": 110, "short_name": "China", "youth_rating": 175, "reputation": 8200},
+            ],
+        }
+        if HAS_SQLITE:
+            spec["bulk_squad_edits"] = [
+                {
+                    "club": "曼联",
+                    "min_birth_year": 2004,
+                    "max_ca": 150,
+                    "ca_delta": 5,
+                    "pa_min": 165,
+                    "contract_expiry": "2030-06-30",
+                    "attributes": {"determination": 17},
+                }
+            ]
+        v_res = fm27_validate.validate_spec(spec, check_db=HAS_SQLITE)
+        self.assertTrue(v_res["ok"], f"Declarative all-entity spec failed validation: {v_res['errors']}")
+        self.assertEqual(v_res["warnings"], [], f"Unexpected warnings: {v_res['warnings']}")
+
+        with tempfile.TemporaryDirectory() as td:
+            out_fmf = os.path.join(td, "all_decl.fmf")
+            bres = dbc_codec.build_from_spec(spec, out_fmf)
+            self.assertGreaterEqual(bres["changes"], 12)
+            bundle = dbc_codec.extract_fmf_docs(out_fmf)
+            # Verify edit_nations routed Nsna -> dtty=10 and NYRt/Nrep -> dtty=9 automatically
+            prty_dtty = {
+                dbc_codec.u32_to_fourcc({f["tag"]: f["value"] for f in ch}["prty"]): {f["tag"]: f["value"] for f in ch}["dtty"]
+                for ch in bundle["dbc"]["changes"]
+            }
+            self.assertEqual(prty_dtty["Nsna"], 10)
+            self.assertEqual(prty_dtty["NYRt"], 9)
+            self.assertEqual(prty_dtty["Nrep"], 9)
+            self.assertEqual(prty_dtty["crep"], 25)
+            dres = fm27_db_verify.verify_db_patch(out_fmf, check_db_uids=HAS_SQLITE, run_simulator=False)
+            self.assertTrue(dres["ok"], f"All-entity patch failed 11-point verifier: {dres['errors']}")
+            self.assertEqual(dres["errors"], [])
+            self.assertEqual(dres["warnings"], [])
+
+    def test_merge_dedupe_and_diff_db_fmf(self):
+        if REPO_ROOT not in sys.path:
+            sys.path.insert(0, REPO_ROOT)
+        import mcp_server
+
+        cli = os.path.join(REPO_ROOT, "fm27.py")
+        with tempfile.TemporaryDirectory() as td:
+            a_fmf = os.path.join(td, "a.fmf")
+            b_fmf = os.path.join(td, "b.fmf")
+            m_keep = os.path.join(td, "m_keep.fmf")
+            m_dedupe = os.path.join(td, "m_dedupe.fmf")
+
+            dbc_codec.build_from_spec(
+                {
+                    "title": "Patch A",
+                    "edit_players": [{"uid": 85139014, "ca": 193, "pa": 199}],
+                    "edit_clubs": [{"uid": 1736, "reputation": 9500}],
+                },
+                a_fmf,
+            )
+            dbc_codec.build_from_spec(
+                {
+                    "title": "Patch B",
+                    "edit_players": [{"uid": 85139014, "ca": 196, "pa": 199}],
+                    "edit_clubs": [{"uid": 680, "balance": 500000000}],
+                },
+                b_fmf,
+            )
+
+            # Merge without dedupe keeps both PCAB edits (triggers duplicate warning)
+            r_keep = mcp_server.tool_merge_db_fmf(
+                [a_fmf, b_fmf], m_keep, title="Keep", dedupe=False, check_db_uids=HAS_SQLITE
+            )
+            self.assertTrue(r_keep["ok"])
+            self.assertEqual(r_keep["merge"]["changes"], 6)
+            self.assertGreaterEqual(len(r_keep["test"]["warnings"]), 1)
+
+            # Merge with dedupe collapses duplicate PCAB & PPAB cleanly (last-write-wins: PCAB=196, 0 warnings)
+            r_dd = mcp_server.tool_merge_db_fmf(
+                [a_fmf, b_fmf], m_dedupe, title="Deduped", dedupe=True, check_db_uids=HAS_SQLITE
+            )
+            self.assertTrue(r_dd["ok"])
+            self.assertEqual(r_dd["merge"]["deduped_count"], 2)
+            self.assertEqual(r_dd["merge"]["changes"], 4)
+            self.assertEqual(r_dd["test"]["warnings"], [])
+
+            # Diff A vs B via MCP & CLI
+            d_mcp = mcp_server.tool_diff_db_fmf(a_fmf, b_fmf, resolve_names=HAS_SQLITE)
+            self.assertTrue(d_mcp["ok"])
+            self.assertEqual(d_mcp["unchanged_count"], 1)  # PPAB=199
+            self.assertEqual(len(d_mcp["modified"]), 1)    # PCAB: 193 -> 196
+            self.assertEqual(len(d_mcp["added"]), 1)       # Club 680 Ccba
+            self.assertEqual(len(d_mcp["removed"]), 1)     # Club 1736 Crep
+
+            p_diff = subprocess.run(
+                [sys.executable, "-W", "error::ResourceWarning", cli, "diff", a_fmf, b_fmf, "--json"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_diff.returncode, 0, p_diff.stderr)
+            d_cli = json.loads(p_diff.stdout)
+            self.assertEqual(len(d_cli["modified"]), 1)
 
 
 if __name__ == "__main__":
