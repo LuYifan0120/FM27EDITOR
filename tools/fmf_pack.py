@@ -69,42 +69,35 @@ def encode_entry(plain: bytes, encrypted: bool = True, comp_mode: int = 0,
     return struct.pack("<II", 16, 16) + key + iv + ct
 
 
-def build_fmf(title: bytes, top_entries, folder_entries,
-              magic: bytes = b"afe.", comp_mode: int = 0,
-              hdr_u64: int = 0x11) -> bytes:
-    """Build a complete FM27 .fmf container.
-
-    top_entries:    [(name_bytes, ext_bytes, plain_bytes, t1, t2), ...]
-    folder_entries: [(folder_name_bytes, [(name, ext, plain, t1, t2), ...]), ...]
-    """
-    if magic not in (b"afe.", b"fmf."):
-        raise ValueError(f"magic must be b'afe.' or b'fmf.', got {magic!r}")
-    encrypted = magic == b"afe."
-
-    payload = bytearray()
-    toc = bytearray()
-    toc += _pack_str(title)
-    toc += struct.pack("<I", len(top_entries))
-    for name, ext, plain, t1, t2 in top_entries:
+def _encode_tree_node(node: dict, payload: bytearray, toc: bytearray,
+                      encrypted: bool, comp_mode: int):
+    """Recursively encode a folder tree node `{name, files, subfolders}` into payload & TOC."""
+    toc += _pack_str(node["name"])
+    files = node.get("files", [])
+    toc += struct.pack("<I", len(files))
+    for name, ext, plain, t1, t2 in files:
         rel = len(payload)
         chunk = encode_entry(plain, encrypted=encrypted, comp_mode=comp_mode)
         payload += chunk
         toc += _pack_str(name) + _pack_str(ext) + struct.pack(
             "<5Q", rel, len(chunk), len(plain), t1, t2
         )
+    subfolders = node.get("subfolders", [])
+    toc += struct.pack("<I", len(subfolders))
+    for sub in subfolders:
+        _encode_tree_node(sub, payload, toc, encrypted=encrypted, comp_mode=comp_mode)
 
-    toc += struct.pack("<I", len(folder_entries))
-    for fname, items in folder_entries:
-        toc += _pack_str(fname)
-        toc += struct.pack("<I", len(items))
-        for name, ext, plain, t1, t2 in items:
-            rel = len(payload)
-            chunk = encode_entry(plain, encrypted=encrypted, comp_mode=comp_mode)
-            payload += chunk
-            toc += _pack_str(name) + _pack_str(ext) + struct.pack(
-                "<5Q", rel, len(chunk), len(plain), t1, t2
-            )
-    toc += struct.pack("<I", 0)
+
+def build_fmf_from_tree(root_node: dict, magic: bytes = b"afe.", comp_mode: int = 0,
+                        hdr_u64: int = 0x11) -> bytes:
+    """Build a complete FM27 .fmf container from an arbitrary-depth folder tree."""
+    if magic not in (b"afe.", b"fmf."):
+        raise ValueError(f"magic must be b'afe.' or b'fmf.', got {magic!r}")
+    encrypted = magic == b"afe."
+
+    payload = bytearray()
+    toc = bytearray()
+    _encode_tree_node(root_node, payload, toc, encrypted=encrypted, comp_mode=comp_mode)
 
     toc_z = z.ZstdCompressor(level=3).compress(bytes(toc))
     hdr = (
@@ -116,12 +109,32 @@ def build_fmf(title: bytes, top_entries, folder_entries,
     return hdr + bytes(payload) + trailer
 
 
+def build_fmf(title: bytes, top_entries, folder_entries,
+              magic: bytes = b"afe.", comp_mode: int = 0,
+              hdr_u64: int = 0x11) -> bytes:
+    """Build a complete FM27 .fmf container.
+
+    top_entries:    [(name_bytes, ext_bytes, plain_bytes, t1, t2), ...]
+    folder_entries: [(folder_name_bytes, [(name, ext, plain, t1, t2), ...]), ...]
+    """
+    root_node = {
+        "name": title,
+        "files": list(top_entries),
+        "subfolders": [
+            {"name": fname, "files": list(items), "subfolders": []}
+            for fname, items in folder_entries
+        ],
+    }
+    return build_fmf_from_tree(root_node, magic=magic, comp_mode=comp_mode, hdr_u64=hdr_u64)
+
+
 def repack_fmf(in_path: str, out_path: str, replacements: dict = None,
                magic: bytes = b"afe.", comp_mode: int = 0,
                rename_jpg_to_image: bool = False) -> dict:
     """Decrypt all entries of `in_path`, apply optional replacements, and write `out_path`.
 
-    replacements maps entry full name (e.g. '_data/details.aom' or 'foo.dbc') -> new bytes.
+    Preserves arbitrary recursive folder trees. `replacements` maps entry relative path
+    (e.g. '_data/details.aom', 'nested/dir/foo.xml', or 'foo.dbc') -> new bytes.
     """
     replacements = replacements or {}
     info = fmf_decrypt.parse_archive(in_path)
@@ -130,47 +143,42 @@ def repack_fmf(in_path: str, out_path: str, replacements: dict = None,
     src_enc = info["magic"] == b"afe."
     src_mode = info["comp_mode"]
 
-    top_out = []
-    for name, ext, rel, span, raw, t1, t2 in info["top_entries"]:
-        key_name = (name + ext).decode("utf-8", "replace")
-        if key_name in replacements:
-            pt = replacements[key_name]
-        else:
-            pt = fmf_decrypt.decrypt_entry(
-                payload[rel:rel + span], raw, encrypted=src_enc, comp_mode=src_mode
-            )
-        out_name = b"image" if (rename_jpg_to_image and ext == b".jpg") else name
-        top_out.append((out_name, ext, pt, t1, t2))
+    top_out_summary = []
+    folder_out_summary = []
 
-    folder_out = []
-    for fname, items in info["folder_entries"]:
-        out_items = []
-        for name, ext, rel, span, raw, t1, t2 in items:
-            key_name = (fname + b"/" + name + ext).decode("utf-8", "replace")
+    def _convert_node(node: dict, prefix: bytes = b"") -> dict:
+        out_files = []
+        for name, ext, rel, span, raw, t1, t2 in node["files"]:
+            rel_path_b = (prefix + b"/" + name + ext) if prefix else (name + ext)
+            key_name = rel_path_b.decode("utf-8", "replace")
             if key_name in replacements:
                 pt = replacements[key_name]
             else:
                 pt = fmf_decrypt.decrypt_entry(
                     payload[rel:rel + span], raw, encrypted=src_enc, comp_mode=src_mode
                 )
-            out_items.append((name, ext, pt, t1, t2))
-        folder_out.append((fname, out_items))
+            out_name = b"image" if (not prefix and rename_jpg_to_image and ext == b".jpg") else name
+            out_files.append((out_name, ext, pt, t1, t2))
+            if not prefix:
+                top_out_summary.append((out_name + ext, pt))
+            else:
+                folder_out_summary.append((prefix + b"/" + out_name + ext, pt))
+        out_subs = []
+        for sub in node["subfolders"]:
+            sub_prefix = (prefix + b"/" + sub["name"]) if prefix else sub["name"]
+            out_subs.append(_convert_node(sub, sub_prefix))
+        return {"name": node["name"], "files": out_files, "subfolders": out_subs}
 
-    out_bytes = build_fmf(
-        info["title"], top_out, folder_out, magic=magic, comp_mode=comp_mode
-    )
+    out_tree = _convert_node(info["tree"])
+    out_bytes = build_fmf_from_tree(out_tree, magic=magic, comp_mode=comp_mode)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "wb") as f:
         f.write(out_bytes)
     return {
         "out_path": out_path,
         "size": len(out_bytes),
-        "top_entries": [(n + e, pt) for n, e, pt, _, _ in top_out],
-        "folder_entries": [
-            (fn + b"/" + n + e, pt)
-            for fn, items in folder_out
-            for n, e, pt, _, _ in items
-        ],
+        "top_entries": top_out_summary,
+        "folder_entries": folder_out_summary,
     }
 
 
@@ -289,7 +297,7 @@ def main():
     p_rep = sub.add_parser("repack", help="Repack an existing .fmf with optional replacements")
     p_rep.add_argument("input", help="Source .fmf path")
     p_rep.add_argument("output", help="Destination .fmf path")
-    p_rep.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0"])
+    p_rep.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
     p_rep.add_argument("--replace", action="append", default=[],
                        help="Replace entry: entry_name=local_file (e.g. _data/details.aom=new.aom)")
     p_rep.add_argument("--rename-jpg", action="store_true",
@@ -304,7 +312,8 @@ def main():
         repls = {}
         for item in args.replace:
             k, v = item.split("=", 1)
-            repls[k] = open(v, "rb").read()
+            with open(v, "rb") as rf:
+                repls[k] = rf.read()
         magic, comp_mode = _parse_mode(args.mode)
         res = repack_fmf(
             args.input, args.output, replacements=repls,

@@ -6,8 +6,58 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 
+import fm27_db_catalog
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCHEMA_JSON_PATH = os.path.join(REPO_ROOT, "work", "schema", "fm27_schema.json")
+
+# Verified core FM27 database table IDs (`dbts` enum) so PatchBuilder and unit tests
+# work cleanly on fresh clones even when official Editor 27 XMLs are not extracted.
+BUILTIN_TABLES = {
+    "0": "Award",
+    "1": "Person",
+    "2": "City",
+    "3": "Club",
+    "9": "National Team",
+    "10": "Nation",
+    "21": "Stadium",
+    "25": "Competition",
+    "55": "Database (Add/Remove Record)",
+}
+
+
+def has_extracted_xmls(xml_root: str = None) -> bool:
+    """Return True if official Editor 27 database XMLs have been extracted locally."""
+    root = xml_root or _resolve_xml_root()
+    return os.path.isfile(os.path.join(root, "db enums.xml")) or os.path.isdir(os.path.join(root, "database"))
+
+
+def is_full_schema(schema: dict) -> bool:
+    """Return True if `schema` contains extracted Editor 27 XML definitions (beyond built-in catalog)."""
+    return isinstance(schema, dict) and len(schema.get("fields", {})) > len(fm27_db_catalog.BUILTIN_FIELDS) + 50
+
+
+def _ensure_builtin_defaults(schema: dict) -> dict:
+    tables = schema.setdefault("tables", {})
+    for k, v in BUILTIN_TABLES.items():
+        tables.setdefault(k, v)
+    fields = schema.setdefault("fields", {})
+    for code, info in fm27_db_catalog.BUILTIN_FIELDS.items():
+        fields.setdefault(code, dict(info))
+    schema.setdefault("enums", {})
+    by_entity = schema.setdefault("by_entity", {})
+    builtin_by_ent = fm27_db_catalog.build_by_entity()
+    for ent, entries in builtin_by_ent.items():
+        existing = by_entity.setdefault(ent, [])
+        existing_codes = {item.get("code") for item in existing}
+        for item in entries:
+            if item["code"] not in existing_codes:
+                existing.append(item)
+                existing_codes.add(item["code"])
+    schema.setdefault("entities", {})
+    for ent, entries in by_entity.items():
+        schema["entities"].setdefault(ent, len(entries))
+    return schema
 
 
 def _resolve_xml_root() -> str:
@@ -52,8 +102,9 @@ def _parse_enum_list(list_el):
     return vals
 
 
-def build_schema(xml_root: str = None, out_json: str = SCHEMA_JSON_PATH) -> dict:
+def build_schema(xml_root: str = None, out_json: str = SCHEMA_JSON_PATH, write_empty: bool = False) -> dict:
     xml_root = xml_root or _resolve_xml_root()
+    has_xml = has_extracted_xmls(xml_root)
     enums = {}
     tables = {}
     fields_by_code = {}
@@ -155,29 +206,26 @@ def build_schema(xml_root: str = None, out_json: str = SCHEMA_JSON_PATH) -> dict
                     fields_by_code[code] = entry
             fields_by_entity[entity] = ent_fields
 
-    # Add special DB meta operations
-    tables.setdefault("55", "Database (Add/Remove Record)")
-    fields_by_code.setdefault("ADDR", {"code": "ADDR", "name": "Add Record", "type": "record", "entity": "database"})
-    fields_by_code.setdefault("REMR", {"code": "REMR", "name": "Remove Record", "type": "record", "entity": "database"})
-
-    schema = {
+    # Merge verified built-in FM27 core tables and DB meta operations
+    schema = _ensure_builtin_defaults({
         "tables": tables,
         "enums": enums,
         "fields": fields_by_code,
         "entities": {k: len(v) for k, v in fields_by_entity.items()},
         "by_entity": fields_by_entity,
-    }
-    os.makedirs(os.path.dirname(out_json), exist_ok=True)
-    with open(out_json, "w", encoding="utf-8") as f:
-        json.dump(schema, f, ensure_ascii=False, indent=2)
+    })
+    if has_xml or write_empty:
+        os.makedirs(os.path.dirname(out_json), exist_ok=True)
+        with open(out_json, "w", encoding="utf-8") as f:
+            json.dump(schema, f, ensure_ascii=False, indent=2)
     return schema
 
 
 def load_schema(path: str = SCHEMA_JSON_PATH) -> dict:
     if not os.path.exists(path):
-        return build_schema(out_json=path)
+        return build_schema(out_json=path, write_empty=False)
     with open(path, encoding="utf-8") as f:
-        return json.load(f)
+        return _ensure_builtin_defaults(json.load(f))
 
 
 def main():

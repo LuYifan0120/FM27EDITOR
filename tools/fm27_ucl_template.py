@@ -18,9 +18,9 @@ DEFAULT_TEMPLATE = os.path.join(
 )
 
 
-def _patch_aom_title(raw: bytes, title: str) -> bytes | None:
-    """Replace only the AOM title, preserving the unknown binary tail."""
-    if len(raw) < 8 or raw[:6] != b"\x03\x01moa.":
+def _patch_aom_metadata(raw: bytes, title: str, author: str = None) -> bytes | None:
+    """Replace AOM title (and optionally author), preserving mid26 and unknown binary tail."""
+    if len(raw) < 12 or raw[:6] != b"\x03\x01moa.":
         return None
     o = 8
     h_len = struct.unpack_from("<I", raw, o)[0]
@@ -28,11 +28,36 @@ def _patch_aom_title(raw: bytes, title: str) -> bytes | None:
     if o + 4 > len(raw):
         return None
     t_len = struct.unpack_from("<I", raw, o)[0]
+    t_start = o
     o += 4
     if o + t_len > len(raw):
         return None
-    new = title.encode("utf-8")
-    return raw[:o - 4] + struct.pack("<I", len(new)) + new + raw[o + t_len:]
+    o += t_len
+    new_title = title.encode("utf-8")
+    if author is None:
+        return raw[:t_start] + struct.pack("<I", len(new_title)) + new_title + raw[o:]
+    if o + 26 + 4 > len(raw):
+        return raw[:t_start] + struct.pack("<I", len(new_title)) + new_title + raw[o:]
+    mid26 = raw[o:o + 26]
+    o += 26
+    a_len = struct.unpack_from("<I", raw, o)[0]
+    o += 4
+    if o + a_len > len(raw):
+        return raw[:t_start] + struct.pack("<I", len(new_title)) + new_title + raw[t_start + 4 + t_len:]
+    tail = raw[o + a_len:]
+    new_author = author.encode("utf-8")
+    return (
+        raw[:t_start]
+        + struct.pack("<I", len(new_title)) + new_title
+        + mid26
+        + struct.pack("<I", len(new_author)) + new_author
+        + tail
+    )
+
+
+def _patch_aom_title(raw: bytes, title: str) -> bytes | None:
+    """Replace only the AOM title, preserving the unknown binary tail."""
+    return _patch_aom_metadata(raw, title, author=None)
 
 
 def _fmap(fields):
@@ -68,21 +93,30 @@ def _rehost(bundle, host_path, comp_uid=1301394):
     hs = _fmap(host["dbc"]["summary"])
     ucl = copy.deepcopy(_find_ucl_record(tm, comp_uid))
     host_rlgr = copy.deepcopy(hm["rlgr"])
-    nation = next(x["value"] for x in host_rlgr["value"] if x["tag"] == "nati")
+    nation_raw = next(x["value"] for x in host_rlgr["value"] if x["tag"] == "nati")
+    nation = _uid(nation_raw)
     tm["rlgr"]["value"] = host_rlgr["value"]
     tm["fles"]["value"] = copy.deepcopy(hm["fles"]["value"]) + [ucl]
     if "rlgr" in ts and "rlgr" in hs:
         ts["rlgr"]["value"] = copy.deepcopy(hs["rlgr"]["value"])
     for change in bundle["dbc"]["changes"]:
         fields = change.get("value", change) if isinstance(change, dict) else change
+        if not isinstance(fields, list):
+            continue
         for field in fields:
-            if field.get("tag") != "nwvl":
+            if not isinstance(field, dict) or field.get("tag") != "nwvl":
+                continue
+            if field.get("type") != dbc_codec.TYPE_RECORD or not isinstance(field.get("value"), list):
+                continue
+            if not any(isinstance(p, dict) and p.get("tag") == "Nnat" for p in field["value"]):
                 continue
             for part in field["value"]:
+                if not isinstance(part, dict):
+                    continue
                 if part.get("tag") == "Nnat":
                     part["value"] = [nation, nation]
                 elif part.get("tag") == "DBID":
-                    part["value"] = nation
+                    part["type"], part["value"] = dbc_codec.compact_int_typed(nation)
     return nation
 
 
@@ -108,7 +142,7 @@ def build_from_template(template_path: str, out_path: str,
     bundle["title"] = title
     aom = bundle.get("aom") or {}
     raw = bytes.fromhex(aom["raw_hex"]) if aom.get("raw_hex") else None
-    patched = _patch_aom_title(raw, title) if raw else None
+    patched = _patch_aom_metadata(raw, title, author=author) if raw else None
     if patched is not None:
         aom["raw_hex"] = patched.hex()
         aom["title"] = title

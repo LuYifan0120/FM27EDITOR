@@ -68,8 +68,24 @@ def _parse_enum_list(lst):
     return out
 
 
-def build_rules_schema(xml_root: str = None, out_json: str = RULE_SCHEMA_JSON) -> dict:
+def has_extracted_rule_xmls(xml_root: str = None) -> bool:
+    """Return True if official Editor 27 rule-group XMLs exist locally."""
+    root = xml_root or _resolve_rule_xml_root()
+    if not os.path.isdir(root):
+        return False
+    for _dp, _dirs, fns in os.walk(root):
+        if any(fn.endswith(".xml") for fn in fns):
+            return True
+    return False
+
+
+def is_full_rules_schema(schema: dict) -> bool:
+    return isinstance(schema, dict) and (len(schema.get("fields", {})) > 0 or len(schema.get("enums", {})) > 0)
+
+
+def build_rules_schema(xml_root: str = None, out_json: str = RULE_SCHEMA_JSON, write_empty: bool = False) -> dict:
     xml_root = xml_root or _resolve_rule_xml_root()
+    has_xml = has_extracted_rule_xmls(xml_root)
     enums = {}
     fields = {}
     sections = {}
@@ -131,15 +147,16 @@ def build_rules_schema(xml_root: str = None, out_json: str = RULE_SCHEMA_JSON) -
         "fields": fields,
         "sections": sections,
     }
-    os.makedirs(os.path.dirname(out_json), exist_ok=True)
-    with open(out_json, "w", encoding="utf-8") as f:
-        json.dump(schema, f, ensure_ascii=False, indent=2)
+    if has_xml or write_empty:
+        os.makedirs(os.path.dirname(out_json), exist_ok=True)
+        with open(out_json, "w", encoding="utf-8") as f:
+            json.dump(schema, f, ensure_ascii=False, indent=2)
     return schema
 
 
 def load_rules_schema(path: str = RULE_SCHEMA_JSON) -> dict:
     if not os.path.exists(path):
-        return build_rules_schema(out_json=path)
+        return build_rules_schema(out_json=path, write_empty=False)
     with open(path, encoding="utf-8") as f:
         return json.load(f)
 
@@ -195,7 +212,7 @@ def cmd_inspect_rules(fmf_path: str, max_depth: int = 4, max_items: int = 6):
     print(f"Archive: {bundle['title']}")
     meta = bundle["dbc"]["meta"]
     for f in meta:
-        if f["tag"] in ("verf", "rlgr", "fles"):
+        if f["tag"] in ("verf", "rlgr", "ctrl", "inrl", "fles"):
             _dump_annotated(sc, [f], 0, max_depth=max_depth, max_items=max_items)
 
 
@@ -2462,10 +2479,12 @@ def _lookup_entity_name(kind: str, uid: int) -> str:
         if not os.path.exists(fm27_db_index.DEFAULT_SQLITE_PATH):
             return f"uid={uid}"
         conn = sqlite3.connect(fm27_db_index.DEFAULT_SQLITE_PATH)
-        row = conn.execute(
-            "SELECT name_zh, name_en FROM entities WHERE kind = ? AND uid = ?", (kind, uid)
-        ).fetchone()
-        conn.close()
+        try:
+            row = conn.execute(
+                "SELECT name_zh, name_en FROM entities WHERE kind = ? AND uid = ?", (kind, uid)
+            ).fetchone()
+        finally:
+            conn.close()
         if row:
             return f"{row[0] or row[1]} ({uid})"
     except Exception:
@@ -2481,10 +2500,12 @@ def _entity_exists(kind: str, uid: int) -> bool:
         if not os.path.exists(fm27_db_index.DEFAULT_SQLITE_PATH):
             return True
         conn = sqlite3.connect(fm27_db_index.DEFAULT_SQLITE_PATH)
-        row = conn.execute(
-            "SELECT 1 FROM entities WHERE kind = ? AND uid = ?", (kind, uid)
-        ).fetchone()
-        conn.close()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM entities WHERE kind = ? AND uid = ?", (kind, uid)
+            ).fetchone()
+        finally:
+            conn.close()
         return row is not None
     except Exception:
         return True
@@ -2723,7 +2744,7 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
     for lvl, yr, cid, cname, cm in sorted(active_divs, key=lambda x: (x[0], x[1])):
         is_latest_ver = (unique_active_by_cid[cid][1] == yr)
         fxri = cm.get("fxri", {}).get("value")
-        if isinstance(fxri, int) and fxri != 255 and fxri >= len(fxrl):
+        if isinstance(fxri, int) and fxri not in (-1, 255) and (fxri < 0 or fxri >= len(fxrl)):
             _err(cname, f"fxri={fxri} 越界（fxrl 仅定义了 {len(fxrl)} 项）")
 
         stgs = cm.get("stgs", {}).get("value", [])
@@ -3256,7 +3277,8 @@ def main():
                 print(f"Editor 27 not found at {EDITOR_EXE_PATH}")
         sys.exit(0 if res["ok"] else 1)
     elif args.cmd == "build":
-        spec = json.load(open(args.spec_json, encoding="utf-8"))
+        with open(args.spec_json, encoding="utf-8") as f:
+            spec = json.load(f)
         res = build_rules_from_spec(spec, args.out_fmf, mode=args.mode)
         print(
             f"Built {res['out_path']} ({res['fmf_size']}B, dbc={res['dbc_size']}B, "

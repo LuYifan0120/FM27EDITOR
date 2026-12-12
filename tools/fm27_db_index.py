@@ -9,16 +9,115 @@ Reads directly from the local Football Manager 27 database (2700_fm, read-only):
 import argparse
 import io
 import os
+import re
 import sqlite3
 import struct
 import sys
 import time
+import unicodedata
 import zstandard as z
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fmf_decrypt
 
-import re
+
+_LATIN_EXTRA_TRANS = str.maketrans({
+    "đ": "d", "Đ": "d",
+    "ð": "d", "Ð": "d",
+    "ł": "l", "Ł": "l",
+    "ø": "o", "Ø": "o",
+    "ı": "i", "İ": "i",
+    "ß": "ss",
+    "æ": "ae", "Æ": "ae",
+    "œ": "oe", "Œ": "oe",
+    "þ": "th", "Þ": "th",
+})
+
+
+def fold_ascii(s: str) -> str:
+    """Accent-insensitive lowercase folding (e.g. 'Kylian Mbappé' -> 'kylian mbappe', 'Modrić' -> 'modric')."""
+    if not s:
+        return ""
+    s = s.translate(_LATIN_EXTRA_TRANS)
+    norm = unicodedata.normalize("NFKD", s)
+    return "".join(ch for ch in norm if not unicodedata.combining(ch)).lower().strip()
+
+
+# Verified canonical FM27 2700_fm aliases for common EN/ZH fan names & unlicensed club abbreviations
+CANONICAL_ENTITY_ALIASES = {
+    "club": {
+        "real madrid": 1736, "real madrid cf": 1736, "r. madrid": 1736, "皇马": 1736, "皇家马德里": 1736,
+        "atletico madrid": 1687, "atletico de madrid": 1687, "a. madrid": 1687, "马竞": 1687, "马德里竞技": 1687,
+        "barcelona": 1708, "fc barcelona": 1708, "barca": 1708, "巴萨": 1708, "巴塞罗那": 1708,
+        "manchester united": 680, "man utd": 680, "man united": 680, "曼联": 680,
+        "manchester city": 679, "man city": 679, "曼城": 679,
+        "liverpool": 676, "liverpool fc": 676, "利物浦": 676, "红军": 676,
+        "arsenal": 602, "arsenal fc": 602, "阿森纳": 602, "枪手": 602,
+        "chelsea": 630, "chelsea fc": 630, "切尔西": 630, "蓝军": 630,
+        "tottenham": 728, "tottenham hotspur": 728, "spurs": 728, "热刺": 728, "托特纳姆热刺": 728,
+        "psg": 868, "paris sg": 868, "paris saint-germain": 868, "paris saint germain": 868, "大巴黎": 868, "巴黎圣日耳曼": 868,
+        "bayern": 915, "bayern munich": 915, "fc bayern": 915, "fc bayern munchen": 915, "拜仁": 915, "拜仁慕尼黑": 915,
+        "dortmund": 907, "bvb": 907, "borussia dortmund": 907, "多特": 907, "多特蒙德": 907,
+        "juventus": 1139, "juve": 1139, "尤文": 1139, "尤文图斯": 1139,
+        "inter": 1135, "inter milan": 1135, "internazionale": 1135, "国米": 1135, "国际米兰": 1135,
+        "ac milan": 1099, "milan": 1099, "ac米兰": 1099,
+        "shanghai port": 23292170, "上海海港": 23292170, "海港": 23292170,
+        "shanghai shenhua": 414, "上海申花": 414, "申花": 414,
+        "beijing guoan": 406, "北京国安": 406, "国安": 406,
+        "shandong taishan": 116403, "山东泰山": 116403, "泰山": 116403,
+        "chengdu rongcheng": 23447397, "成都蓉城": 23447397, "蓉城": 23447397,
+    },
+    "comp": {
+        "premier league": 11, "epl": 11, "english premier league": 11, "英超": 11, "英超联赛": 11,
+        "la liga": 67, "laliga": 67, "spanish first division": 67, "西甲": 67, "西甲联赛": 67,
+        "bundesliga": 22, "德甲": 22, "德甲联赛": 22,
+        "serie a": 32, "italian serie a": 32, "意甲": 32, "意甲联赛": 32,
+        "ligue 1": 16, "法甲": 16, "法甲联赛": 16,
+        "ucl": 1301394, "champions league": 1301394, "uefa champions league": 1301394, "欧冠": 1301394, "欧冠联赛": 1301394,
+        "uel": 1301396, "europa league": 1301396, "uefa europa league": 1301396, "欧联": 1301396, "欧联杯": 1301396,
+        "world cup": 1301385, "fifa world cup": 1301385, "世界杯": 1301385,
+        "csl": 130931, "chinese super league": 130931, "中超": 130931, "中超联赛": 130931,
+        "中甲": 131126, "中甲联赛": 131126,
+        "中乙": 130932, "中乙联赛": 130932,
+        "足协杯": 135941, "中国足协杯": 135941,
+        "中国超级杯": 135942, "中国超霸杯": 135942,
+    },
+}
+
+# Verified FM27 2700_fm UIDs for widely used Chinese star & manager names
+CANONICAL_PERSON_ALIASES = {
+    "姆巴佩": 85139014, "基利安姆巴佩": 85139014,
+    "哈兰德": 29179241, "埃尔林哈兰德": 29179241,
+    "亚马尔": 2000256231, "拉明亚马尔": 2000256231,
+    "维尼修斯": 19302146, "小熊": 19302146,
+    "贝林厄姆": 29232937,
+    "梅西": 7458500, "里奥梅西": 7458500,
+    "c罗": 735216, "克里斯蒂亚诺罗纳尔多": 735216,
+    "莫德里奇": 653054, "魔笛": 653054,
+    "萨卡": 28122642,
+    "佩德里": 67293495,
+    "罗德里": 67217524,
+    "凯恩": 28049320, "哈里凯恩": 28049320,
+    "萨拉赫": 98028755,
+    "德布劳内": 18004457,
+    "范戴克": 37024025, "范迪克": 37024025,
+    "莱万": 719601, "莱万多夫斯基": 719601,
+    "维尔茨": 91193048,
+    "穆西亚拉": 28124579,
+    "帕尔默": 28120042,
+    "武磊": 1016974,
+    "王钰栋": 2000303600,
+    "韦世豪": 23187219,
+    "张玉宁": 23221070,
+    "瓜迪奥拉": 1120,
+    "安切洛蒂": 20178,
+    "克洛普": 9318,
+    "穆里尼奥": 4211801,
+    "弗里克": 884970,
+    "阿隆索": 811316, "哈维阿隆索": 811316,
+    "阿尔特塔": 6701089,
+    "恩里克": 1123, "路易斯恩里克": 1123,
+}
 
 
 def detect_steam_libraries() -> list:
@@ -93,7 +192,8 @@ NULL_DATE = b"\x01\x00\x6c\x07"
 
 
 def _load_embedded_fmf(path: str) -> dict:
-    b = open(path, "rb").read()
+    with open(path, "rb") as f:
+        b = f.read()
     fmf = b[12:]
     toff = 9 + struct.unpack_from("<Q", fmf, 9)[0]
     cm = fmf[25]
@@ -135,15 +235,26 @@ def _parse_clubs(d: bytes) -> dict:
 
 
 def _parse_nations(d: bytes) -> dict:
-    cnt = struct.unpack_from("<I", d, 8)[0]; o = 12; rows = {}
-    for _ in range(cnt):
-        uid = struct.unpack_from("<I", d, o)[0]; o += 4
-        name, o = _rdstr(d, o); o += 1
-        short, o = _rdstr(d, o); o += 1
-        three, o = _rdstr(d, o)
-        _nat, o = _rdstr(d, o); o += 1
-        rows[uid] = (name, short, three)
-    return rows
+    """Parse lang_db nations table (`9.dat`), supporting both 5-string (with nickname) and legacy 4-string layouts."""
+    cnt = struct.unpack_from("<I", d, 8)[0]
+    for has_nickname in (True, False):
+        o = 12
+        rows = {}
+        try:
+            for _ in range(cnt):
+                uid = struct.unpack_from("<I", d, o)[0]; o += 4
+                name, o = _rdstr(d, o); o += 1
+                short, o = _rdstr(d, o); o += 1
+                three, o = _rdstr(d, o)
+                _nat, o = _rdstr(d, o); o += 1
+                if has_nickname:
+                    _nick, o = _rdstr(d, o); o += 1
+                rows[uid] = (name, short, three)
+            if o == len(d):
+                return rows
+        except (struct.error, IndexError):
+            continue
+    raise ValueError(f"Unable to parse nations table (cnt={cnt}, len={len(d)})")
 
 
 def _parse_comps(d: bytes) -> dict:
@@ -187,8 +298,10 @@ def _parse_awards(d: bytes) -> dict:
 
 
 def _parse_basic_people(db_dir: str) -> list:
+    with open(os.path.join(db_dir, "basic_people_db.dat"), "rb") as f:
+        bp_data = f.read()
     bp_raw = z.ZstdDecompressor().stream_reader(
-        io.BytesIO(open(os.path.join(db_dir, "basic_people_db.dat"), "rb").read()[12:]),
+        io.BytesIO(bp_data[12:]),
         read_across_frames=True,
     ).read()
     pcnt = struct.unpack_from("<I", bp_raw, 0)[0]
@@ -232,8 +345,10 @@ def _parse_basic_people(db_dir: str) -> list:
 
 def _extract_people_names(db_dir: str, basic_rows: list, names: dict) -> dict:
     """Pure-Python O(M) single-pass scan of people_db.dat (~4s, zero extra dependencies)."""
+    with open(os.path.join(db_dir, "people_db.dat"), "rb") as f:
+        pp_data = f.read()
     pp_raw = z.ZstdDecompressor().stream_reader(
-        io.BytesIO(open(os.path.join(db_dir, "people_db.dat"), "rb").read()[12:]),
+        io.BytesIO(pp_data[12:]),
         read_across_frames=True,
     ).read()
     pcnt = len(basic_rows)
@@ -328,95 +443,127 @@ def build_index(db_dir: str = DEFAULT_DB_DIR, out_sqlite: str = DEFAULT_SQLITE_P
     ]
 
     conn = sqlite3.connect(out_sqlite)
-    cur = conn.cursor()
-    cur.executescript("""
-        PRAGMA journal_mode = OFF;
-        PRAGMA synchronous = OFF;
-        CREATE TABLE entities (
-            kind TEXT NOT NULL,
-            dtty INTEGER NOT NULL,
-            uid INTEGER NOT NULL,
-            name_en TEXT,
-            short_en TEXT,
-            code TEXT,
-            name_zh TEXT,
-            short_zh TEXT,
-            PRIMARY KEY (kind, uid)
-        );
-        CREATE TABLE people (
-            uid INTEGER PRIMARY KEY,
-            row_idx INTEGER,
-            psty INTEGER,
-            first_name TEXT,
-            second_name TEXT,
-            common_name TEXT,
-            full_name TEXT,
-            display_name TEXT,
-            nation_uid INTEGER,
-            club_uid INTEGER,
-            ca INTEGER,
-            pa INTEGER,
-            birth_year INTEGER
-        );
-    """)
+    try:
+        cur = conn.cursor()
+        cur.executescript("""
+            PRAGMA journal_mode = OFF;
+            PRAGMA synchronous = OFF;
+            CREATE TABLE entities (
+                kind TEXT NOT NULL,
+                dtty INTEGER NOT NULL,
+                uid INTEGER NOT NULL,
+                name_en TEXT,
+                short_en TEXT,
+                code TEXT,
+                name_zh TEXT,
+                short_zh TEXT,
+                name_fold TEXT,
+                short_fold TEXT,
+                PRIMARY KEY (kind, uid)
+            );
+            CREATE TABLE people (
+                uid INTEGER PRIMARY KEY,
+                row_idx INTEGER,
+                psty INTEGER,
+                first_name TEXT,
+                second_name TEXT,
+                common_name TEXT,
+                full_name TEXT,
+                display_name TEXT,
+                disp_fold TEXT,
+                full_fold TEXT,
+                sn_fold TEXT,
+                nation_uid INTEGER,
+                club_uid INTEGER,
+                ca INTEGER,
+                pa INTEGER,
+                birth_year INTEGER
+            );
+        """)
 
-    for kind, dtty, suffix, fn_parse in table_specs:
-        en_map = fn_parse(_get_entry(lng, f"8_{suffix}"))
-        zh_map = fn_parse(_get_entry(lng, f"1000002_{suffix}"))
-        batch = []
-        for uid, (en_full, en_short, code) in en_map.items():
-            zh_full, zh_short, _ = zh_map.get(uid, ("", "", ""))
-            batch.append((kind, dtty, uid, en_full, en_short, code, zh_full, zh_short))
-        cur.executemany("INSERT OR REPLACE INTO entities VALUES (?,?,?,?,?,?,?,?)", batch)
-        print(f"  Indexed {kind:8s}: {len(batch):7d} rows ({time.time()-t0:.1f}s)")
+        for kind, dtty, suffix, fn_parse in table_specs:
+            en_map = fn_parse(_get_entry(lng, f"8_{suffix}"))
+            zh_map = fn_parse(_get_entry(lng, f"1000002_{suffix}"))
+            batch = []
+            for uid, (en_full, en_short, code) in en_map.items():
+                zh_full, zh_short, _ = zh_map.get(uid, ("", "", ""))
+                batch.append((
+                    kind, dtty, uid, en_full, en_short, code, zh_full, zh_short,
+                    fold_ascii(en_full), fold_ascii(en_short),
+                ))
+            cur.executemany("INSERT OR REPLACE INTO entities VALUES (?,?,?,?,?,?,?,?,?,?)", batch)
+            print(f"  Indexed {kind:8s}: {len(batch):7d} rows ({time.time()-t0:.1f}s)")
 
-    # Load person name tables
-    names = {}
-    for idx_i in (0, 1, 2):
-        d = _get_entry(cli, f"name_table_extra_{idx_i}.dat")
-        cnt = struct.unpack_from("<I", d, 8)[0]; o = 12; tbl = {}
-        for _ in range(cnt):
-            nid = struct.unpack_from("<I", d, o)[0]; o += 4
-            s, o = _rdstr(d, o)
-            tbl[nid] = s
-        names[idx_i] = tbl
-    print(f"  Loaded person name tables ({time.time()-t0:.1f}s)")
+        # Load person name tables
+        names = {}
+        for idx_i in (0, 1, 2):
+            d = _get_entry(cli, f"name_table_extra_{idx_i}.dat")
+            cnt = struct.unpack_from("<I", d, 8)[0]; o = 12; tbl = {}
+            for _ in range(cnt):
+                nid = struct.unpack_from("<I", d, o)[0]; o += 4
+                s, o = _rdstr(d, o)
+                tbl[nid] = s
+            names[idx_i] = tbl
+        print(f"  Loaded person name tables ({time.time()-t0:.1f}s)")
 
-    basic_rows = _parse_basic_people(db_dir)
-    print(f"  Parsed basic_people_db.dat: {len(basic_rows)} people ({time.time()-t0:.1f}s)")
+        basic_rows = _parse_basic_people(db_dir)
+        print(f"  Parsed basic_people_db.dat: {len(basic_rows)} people ({time.time()-t0:.1f}s)")
 
-    pnames = _extract_people_names(db_dir, basic_rows, names)
-    print(f"  Extracted people_db.dat names: {len(pnames)} named people ({time.time()-t0:.1f}s)")
+        pnames = _extract_people_names(db_dir, basic_rows, names)
+        print(f"  Extracted people_db.dat names: {len(pnames)} named people ({time.time()-t0:.1f}s)")
 
-    pbatch = []
-    for ridx, uid, psty, nat_uid, club_uid, ca, pa, yr in basic_rows:
-        fn_s, sn_s, cn_s, full_s = pnames.get(ridx, ("", "", "", ""))
-        disp = cn_s or (f"{fn_s} {sn_s}".strip()) or full_s
-        pbatch.append((
-            uid, ridx, psty, fn_s, sn_s, cn_s, full_s, disp,
-            None if nat_uid == 0xFFFFFFFF else nat_uid,
-            None if club_uid == 0xFFFFFFFF else club_uid,
-            ca if ca <= 200 else 0,
-            pa if pa <= 200 else 0,
-            yr,
-        ))
-    cur.executemany("INSERT OR REPLACE INTO people VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", pbatch)
+        pbatch = []
+        for ridx, uid, psty, nat_uid, club_uid, ca, pa, yr in basic_rows:
+            fn_s, sn_s, cn_s, full_s = pnames.get(ridx, ("", "", "", ""))
+            disp = cn_s or (f"{fn_s} {sn_s}".strip()) or full_s
+            pbatch.append((
+                uid, ridx, psty, fn_s, sn_s, cn_s, full_s, disp,
+                fold_ascii(disp), fold_ascii(full_s), fold_ascii(sn_s),
+                None if nat_uid == 0xFFFFFFFF else nat_uid,
+                None if club_uid == 0xFFFFFFFF else club_uid,
+                ca if ca <= 200 else 0,
+                pa if pa <= 200 else 0,
+                yr,
+            ))
+        cur.executemany("INSERT OR REPLACE INTO people VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", pbatch)
 
-    print("  Building indexes...")
-    cur.executescript("""
-        CREATE INDEX idx_ent_en ON entities(kind, name_en COLLATE NOCASE);
-        CREATE INDEX idx_ent_sh ON entities(kind, short_en COLLATE NOCASE);
-        CREATE INDEX idx_ent_zh ON entities(kind, name_zh);
-        CREATE INDEX idx_ent_shz ON entities(kind, short_zh);
-        CREATE INDEX idx_ppl_disp ON people(display_name COLLATE NOCASE);
-        CREATE INDEX idx_ppl_full ON people(full_name COLLATE NOCASE);
-        CREATE INDEX idx_ppl_sn ON people(second_name COLLATE NOCASE);
-        CREATE INDEX idx_ppl_club ON people(club_uid);
-        CREATE INDEX idx_ppl_ca ON people(ca DESC);
-    """)
-    conn.commit()
-    conn.close()
+        print("  Building indexes...")
+        cur.executescript("""
+            CREATE INDEX idx_ent_en ON entities(kind, name_en COLLATE NOCASE);
+            CREATE INDEX idx_ent_sh ON entities(kind, short_en COLLATE NOCASE);
+            CREATE INDEX idx_ent_fold ON entities(kind, name_fold);
+            CREATE INDEX idx_ent_shf ON entities(kind, short_fold);
+            CREATE INDEX idx_ent_zh ON entities(kind, name_zh);
+            CREATE INDEX idx_ent_shz ON entities(kind, short_zh);
+            CREATE INDEX idx_ppl_disp ON people(display_name COLLATE NOCASE);
+            CREATE INDEX idx_ppl_full ON people(full_name COLLATE NOCASE);
+            CREATE INDEX idx_ppl_dfold ON people(disp_fold);
+            CREATE INDEX idx_ppl_ffold ON people(full_fold);
+            CREATE INDEX idx_ppl_sfold ON people(sn_fold);
+            CREATE INDEX idx_ppl_sn ON people(second_name COLLATE NOCASE);
+            CREATE INDEX idx_ppl_club ON people(club_uid);
+            CREATE INDEX idx_ppl_ca ON people(ca DESC);
+        """)
+        conn.commit()
+    finally:
+        conn.close()
     print(f"Done! Built {out_sqlite} ({os.path.getsize(out_sqlite)/(1024*1024):.1f} MB) in {time.time()-t0:.1f}s")
+
+
+def _has_fold_columns(conn: sqlite3.Connection, table: str, col: str) -> bool:
+    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    return col in cols
+
+
+def _canonical_alias_uid(kind: str, query: str):
+    q = query.strip()
+    if kind in ("player", "person", "staff"):
+        key = q.lower().replace("·", "").replace(" ", "")
+        return CANONICAL_PERSON_ALIASES.get(key)
+    tbl = CANONICAL_ENTITY_ALIASES.get(kind)
+    if not tbl:
+        return None
+    return tbl.get(q.lower()) or tbl.get(fold_ascii(q))
 
 
 def lookup_entity(kind: str, query: str, sqlite_path: str = DEFAULT_SQLITE_PATH,
@@ -424,66 +571,297 @@ def lookup_entity(kind: str, query: str, sqlite_path: str = DEFAULT_SQLITE_PATH,
     if not os.path.exists(sqlite_path):
         raise FileNotFoundError(f"Index not built yet: {sqlite_path}. Run: python tools/fm27_db_index.py build")
     conn = sqlite3.connect(sqlite_path)
-    cur = conn.cursor()
-    q = query.strip()
+    try:
+        cur = conn.cursor()
+        q = query.strip()
+        qf = fold_ascii(q)
 
-    if kind in ("player", "person", "staff"):
-        # Rank exact display_name / full_name first, then LIKE, ordered by CA DESC
-        psty_filter = "AND p.psty IN (2, 3)" if kind == "player" else ""
-        club_filter = f"AND p.club_uid = {int(club_uid)}" if club_uid is not None else ""
-        sql = f"""
-            SELECT p.uid, p.display_name, p.full_name, p.ca, p.pa, p.birth_year,
-                   c.short_en, c.short_zh, n.name_en, n.name_zh, p.club_uid, p.nation_uid, p.psty,
-                   CASE
-                     WHEN LOWER(p.display_name) = LOWER(?) THEN 0
-                     WHEN LOWER(p.full_name) = LOWER(?) THEN 1
-                     WHEN LOWER(p.second_name) = LOWER(?) THEN 2
-                     ELSE 3
-                   END AS rank
-            FROM people p
-            LEFT JOIN entities c ON c.kind = 'club' AND c.uid = p.club_uid
-            LEFT JOIN entities n ON n.kind = 'nation' AND n.uid = p.nation_uid
-            WHERE (p.display_name LIKE ? OR p.full_name LIKE ?) {psty_filter} {club_filter}
-            ORDER BY rank ASC, p.ca DESC, p.uid ASC
-            LIMIT ?
-        """
-        like = f"%{q}%"
-        rows = cur.execute(sql, (q, q, q, like, like, limit)).fetchall()
+        if kind in ("player", "person", "staff"):
+            if kind == "player":
+                psty_filter = "AND p.psty IN (2, 3)"
+            elif kind == "staff":
+                psty_filter = "AND p.psty IN (1, 3)"
+            else:
+                psty_filter = ""
+            club_filter = f"AND p.club_uid = {int(club_uid)}" if club_uid is not None else ""
+
+            alias_uid = _canonical_alias_uid(kind, q)
+            if alias_uid is not None:
+                arow = cur.execute(
+                    f"""
+                    SELECT p.uid, p.display_name, p.full_name, p.ca, p.pa, p.birth_year,
+                           c.short_en, c.short_zh, n.name_en, n.name_zh, p.club_uid, p.nation_uid, p.psty
+                    FROM people p
+                    LEFT JOIN entities c ON c.kind = 'club' AND c.uid = p.club_uid
+                    LEFT JOIN entities n ON n.kind = 'nation' AND n.uid = p.nation_uid
+                    WHERE p.uid = ? {psty_filter} {club_filter}
+                    """,
+                    (alias_uid,),
+                ).fetchone()
+                if arow:
+                    return [{
+                        "uid": arow[0], "name": arow[1], "full_name": arow[2], "ca": arow[3], "pa": arow[4],
+                        "birth_year": arow[5], "club_en": arow[6], "club_zh": arow[7],
+                        "nation_en": arow[8], "nation_zh": arow[9], "club_uid": arow[10],
+                        "nation_uid": arow[11], "psty": arow[12],
+                    }]
+
+            has_fold = _has_fold_columns(conn, "people", "disp_fold")
+            if not has_fold:
+                conn.create_function("fm_fold", 1, fold_ascii)
+                df_expr, ff_expr, sf_expr = "fm_fold(p.display_name)", "fm_fold(p.full_name)", "fm_fold(p.second_name)"
+            else:
+                df_expr, ff_expr, sf_expr = "p.disp_fold", "p.full_fold", "p.sn_fold"
+
+            # Single-word queries (e.g. 'Mbappe', 'Modric', 'Vinicius', 'Haaland') rank exact
+            # mononym/surname/first-word matches equally and sort by CA DESC so world-class stars rank #1.
+            if " " not in qf:
+                rank_sql = f"""
+                    CASE
+                      WHEN {df_expr} = ? OR {ff_expr} = ? OR {sf_expr} = ? OR {df_expr} LIKE ? THEN 0
+                      ELSE 1
+                    END AS rank
+                """
+                rank_params = (qf, qf, qf, f"{qf} %")
+            else:
+                rank_sql = f"""
+                    CASE
+                      WHEN {df_expr} = ? THEN 0
+                      WHEN {ff_expr} = ? THEN 1
+                      WHEN {sf_expr} = ? THEN 2
+                      ELSE 3
+                    END AS rank
+                """
+                rank_params = (qf, qf, qf)
+
+            sql = f"""
+                SELECT p.uid, p.display_name, p.full_name, p.ca, p.pa, p.birth_year,
+                       c.short_en, c.short_zh, n.name_en, n.name_zh, p.club_uid, p.nation_uid, p.psty,
+                       {rank_sql}
+                FROM people p
+                LEFT JOIN entities c ON c.kind = 'club' AND c.uid = p.club_uid
+                LEFT JOIN entities n ON n.kind = 'nation' AND n.uid = p.nation_uid
+                WHERE ({df_expr} LIKE ? OR {ff_expr} LIKE ? OR {sf_expr} LIKE ?) {psty_filter} {club_filter}
+                ORDER BY rank ASC, p.ca DESC, p.uid ASC
+                LIMIT ?
+            """
+            like = f"%{qf}%"
+            rows = cur.execute(sql, (*rank_params, like, like, like, limit)).fetchall()
+            return [
+                {
+                    "uid": r[0], "name": r[1], "full_name": r[2], "ca": r[3], "pa": r[4],
+                    "birth_year": r[5], "club_en": r[6], "club_zh": r[7],
+                    "nation_en": r[8], "nation_zh": r[9], "club_uid": r[10],
+                    "nation_uid": r[11], "psty": r[12],
+                }
+                for r in rows
+            ]
+        else:
+            ent_kind = "nation" if kind == "national_team" else kind
+            alias_uid = _canonical_alias_uid(ent_kind, q)
+            out = []
+            seen_uids = set()
+            if alias_uid is not None:
+                arow = cur.execute(
+                    "SELECT uid, name_en, short_en, code, name_zh, short_zh FROM entities WHERE kind = ? AND uid = ?",
+                    (ent_kind, alias_uid),
+                ).fetchone()
+                if arow:
+                    seen_uids.add(arow[0])
+                    out.append({
+                        "uid": arow[0], "name_en": arow[1], "short_en": arow[2], "code": arow[3],
+                        "name_zh": arow[4], "short_zh": arow[5],
+                    })
+                    if len(out) >= limit:
+                        return out
+
+            has_fold = _has_fold_columns(conn, "entities", "name_fold")
+            if not has_fold:
+                conn.create_function("fm_fold", 1, fold_ascii)
+                nf_expr, sf_expr = "fm_fold(name_en)", "fm_fold(short_en)"
+            else:
+                nf_expr, sf_expr = "name_fold", "short_fold"
+
+            # Prefer canonical men's UIDs (< 2_000_000_000) and exact matches over fuzzy/women's duplicates
+            sql = f"""
+                SELECT uid, name_en, short_en, code, name_zh, short_zh,
+                       CASE
+                         WHEN ({nf_expr} = ? OR {sf_expr} = ? OR name_zh = ? OR short_zh = ?) AND uid < 2000000000 THEN 0
+                         WHEN {nf_expr} = ? OR {sf_expr} = ? OR name_zh = ? OR short_zh = ? THEN 1
+                         WHEN uid < 2000000000 THEN 2
+                         ELSE 3
+                       END AS rank
+                FROM entities
+                WHERE kind = ?
+                  AND ({nf_expr} LIKE ? OR {sf_expr} LIKE ? OR name_zh LIKE ? OR short_zh LIKE ?)
+                ORDER BY rank ASC, uid ASC
+                LIMIT ?
+            """
+            like_f = f"%{qf}%"
+            like_z = f"%{q}%"
+            rows = cur.execute(
+                sql,
+                (qf, qf, q, q, qf, qf, q, q, ent_kind, like_f, like_f, like_z, like_z, limit + len(seen_uids)),
+            ).fetchall()
+            for r in rows:
+                if r[0] in seen_uids:
+                    continue
+                seen_uids.add(r[0])
+                out.append({
+                    "uid": r[0], "name_en": r[1], "short_en": r[2], "code": r[3],
+                    "name_zh": r[4], "short_zh": r[5],
+                })
+                if len(out) >= limit:
+                    break
+            return out
+    finally:
         conn.close()
-        return [
+
+
+def get_entity_detail(kind: str, uid: int, sqlite_path: str = DEFAULT_SQLITE_PATH) -> dict:
+    """Return full SQLite record for an entity or person UID, or None if not found."""
+    if not os.path.isfile(sqlite_path):
+        raise FileNotFoundError(f"Index not built yet: {sqlite_path}. Run: python fm27.py init")
+    conn = sqlite3.connect(sqlite_path)
+    try:
+        cur = conn.cursor()
+        if kind in ("player", "person", "staff"):
+            r = cur.execute(
+                """
+                SELECT p.uid, p.display_name, p.full_name, p.first_name, p.second_name, p.common_name,
+                       p.ca, p.pa, p.birth_year, p.psty, p.club_uid, p.nation_uid,
+                       c.name_en, c.name_zh, n.name_en, n.name_zh
+                FROM people p
+                LEFT JOIN entities c ON c.kind = 'club' AND c.uid = p.club_uid
+                LEFT JOIN entities n ON n.kind = 'nation' AND n.uid = p.nation_uid
+                WHERE p.uid = ?
+                """,
+                (int(uid),),
+            ).fetchone()
+            if not r:
+                return None
+            return {
+                "kind": "person", "uid": r[0], "name": r[1], "full_name": r[2],
+                "first_name": r[3], "second_name": r[4], "common_name": r[5],
+                "ca": r[6], "pa": r[7], "birth_year": r[8], "psty": r[9],
+                "club_uid": r[10], "nation_uid": r[11],
+                "club_en": r[12], "club_zh": r[13], "nation_en": r[14], "nation_zh": r[15],
+            }
+        ent_kind = "nation" if kind == "national_team" else kind
+        r = cur.execute(
+            "SELECT uid, dtty, name_en, short_en, code, name_zh, short_zh FROM entities WHERE kind = ? AND uid = ?",
+            (ent_kind, int(uid)),
+        ).fetchone()
+        if not r:
+            return None
+        return {
+            "kind": ent_kind, "uid": r[0], "dtty": r[1],
+            "name_en": r[2], "short_en": r[3], "code": r[4],
+            "name_zh": r[5], "short_zh": r[6],
+        }
+    finally:
+        conn.close()
+
+
+def list_club_squad(club_name_or_uid, include_staff: bool = False, limit: int = 100,
+                    sqlite_path: str = DEFAULT_SQLITE_PATH) -> dict:
+    """List all players (and optionally staff) currently contracted to a club in 2700_fm SQLite."""
+    club_uid = resolve_uid("club", club_name_or_uid, sqlite_path=sqlite_path)
+    club_info = get_entity_detail("club", club_uid, sqlite_path=sqlite_path)
+    conn = sqlite3.connect(sqlite_path)
+    try:
+        psty_sql = "AND p.psty IN (1, 2, 3)" if include_staff else "AND p.psty IN (2, 3)"
+        rows = conn.execute(
+            f"""
+            SELECT p.uid, p.display_name, p.full_name, p.ca, p.pa, p.birth_year, p.psty,
+                   n.name_en, n.name_zh, p.nation_uid
+            FROM people p
+            LEFT JOIN entities n ON n.kind = 'nation' AND n.uid = p.nation_uid
+            WHERE p.club_uid = ? {psty_sql}
+            ORDER BY CASE WHEN p.psty IN (2, 3) THEN 0 ELSE 1 END, p.ca DESC, p.uid ASC
+            LIMIT ?
+            """,
+            (club_uid, limit),
+        ).fetchall()
+        members = [
             {
                 "uid": r[0], "name": r[1], "full_name": r[2], "ca": r[3], "pa": r[4],
-                "birth_year": r[5], "club_en": r[6], "club_zh": r[7],
-                "nation_en": r[8], "nation_zh": r[9], "club_uid": r[10],
-                "nation_uid": r[11], "psty": r[12],
+                "birth_year": r[5], "psty": r[6],
+                "role_type": "player" if r[6] in (2, 3) else "staff",
+                "nation_en": r[7], "nation_zh": r[8], "nation_uid": r[9],
             }
             for r in rows
         ]
-    else:
-        # Rank exact match (EN or ZH) first, and prefer lower UID (men's / canonical club) over 2e9 women's duplicates
-        sql = """
-            SELECT uid, name_en, short_en, code, name_zh, short_zh,
-                   CASE
-                     WHEN LOWER(name_en) = LOWER(?) OR LOWER(short_en) = LOWER(?)
-                       OR name_zh = ? OR short_zh = ? THEN 0
-                     ELSE 1
-                   END AS rank
-            FROM entities
-            WHERE kind = ?
-              AND (name_en LIKE ? OR short_en LIKE ? OR name_zh LIKE ? OR short_zh LIKE ?)
-            ORDER BY rank ASC, uid ASC
-            LIMIT ?
-        """
-        like = f"%{q}%"
-        rows = cur.execute(sql, (q, q, q, q, kind, like, like, like, like, limit)).fetchall()
+        return {"club": club_info or {"uid": club_uid}, "count": len(members), "members": members}
+    finally:
         conn.close()
-        return [
-            {
-                "uid": r[0], "name_en": r[1], "short_en": r[2], "code": r[3],
-                "name_zh": r[4], "short_zh": r[5],
-            }
-            for r in rows
+
+
+def entity_exists(kind: str, uid: int, sqlite_path: str = DEFAULT_SQLITE_PATH) -> bool:
+    """Return True if `uid` exists in the given entity kind (`player`/`person`/`staff`/`club`/...) in SQLite."""
+    if not os.path.isfile(sqlite_path):
+        return True
+    conn = sqlite3.connect(sqlite_path)
+    try:
+        if kind in ("player", "person", "staff"):
+            row = conn.execute("SELECT 1 FROM people WHERE uid = ?", (int(uid),)).fetchone()
+        else:
+            ent_kind = "nation" if kind == "national_team" else kind
+            row = conn.execute(
+                "SELECT 1 FROM entities WHERE kind = ? AND uid = ?", (ent_kind, int(uid))
+            ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def check_name_resolution(kind: str, name_or_id, sqlite_path: str = DEFAULT_SQLITE_PATH,
+                          club_uid: int = None) -> dict:
+    """Resolve an entity name or UID and report exact/fuzzy/ambiguous/missing status."""
+    if isinstance(name_or_id, int):
+        exists = entity_exists(kind, name_or_id, sqlite_path=sqlite_path)
+        return {"status": "uid_ok" if exists else "uid_missing", "uid": name_or_id, "candidates": []}
+    s = str(name_or_id).strip()
+    if s.lstrip("-").isdigit():
+        uid = int(s)
+        exists = entity_exists(kind, uid, sqlite_path=sqlite_path)
+        return {"status": "uid_ok" if exists else "uid_missing", "uid": uid, "candidates": []}
+    if not os.path.isfile(sqlite_path):
+        return {"status": "no_index", "uid": None, "candidates": []}
+    ent_kind = "nation" if kind == "national_team" else kind
+    alias_uid = _canonical_alias_uid(ent_kind, s)
+    if alias_uid is not None and entity_exists(ent_kind, alias_uid, sqlite_path=sqlite_path):
+        return {"status": "exact", "uid": alias_uid, "candidates": []}
+    hits = lookup_entity(kind, s, sqlite_path=sqlite_path, limit=5, club_uid=club_uid)
+    if not hits:
+        return {"status": "not_found", "uid": None, "candidates": []}
+    qf = fold_ascii(s)
+    if kind in ("player", "person", "staff"):
+        exact = [h for h in hits if fold_ascii(h["name"] or "") == qf or fold_ascii(h["full_name"] or "") == qf]
+        if len(exact) == 1 and hits[0]["uid"] == exact[0]["uid"]:
+            return {"status": "exact", "uid": exact[0]["uid"], "candidates": hits[:3]}
+        if len(hits) == 1:
+            return {"status": "fuzzy_unique", "uid": hits[0]["uid"], "candidates": hits}
+        return {"status": "ambiguous", "uid": hits[0]["uid"], "candidates": hits[:3]}
+    else:
+        exact = [
+            h for h in hits
+            if fold_ascii(h["name_en"] or "") == qf
+            or fold_ascii(h["short_en"] or "") == qf
+            or (h["name_zh"] or "") == s
+            or (h["short_zh"] or "") == s
         ]
+        # Filter exact hits to canonical men's UIDs when both men's and women's (2e9+) exist
+        exact_men = [h for h in exact if h["uid"] < 2000000000]
+        if len(exact_men) == 1:
+            return {"status": "exact", "uid": exact_men[0]["uid"], "candidates": hits[:3]}
+        if len(exact) == 1:
+            return {"status": "exact", "uid": exact[0]["uid"], "candidates": hits[:3]}
+        if len(exact) > 1:
+            return {"status": "ambiguous", "uid": exact[0]["uid"], "candidates": exact[:3]}
+        if len(hits) == 1:
+            return {"status": "fuzzy_unique", "uid": hits[0]["uid"], "candidates": hits}
+        return {"status": "ambiguous", "uid": hits[0]["uid"], "candidates": hits[:3]}
 
 
 def resolve_uid(kind: str, name_or_id, sqlite_path: str = DEFAULT_SQLITE_PATH,
