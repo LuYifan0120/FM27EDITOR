@@ -39,6 +39,10 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 
+def _print_json(obj):
+    print(json.dumps(obj, ensure_ascii=True, indent=2))
+
+
 def cmd_doctor(_args):
     paths = fm27_db_index.detect_fm27_paths()
     print("=== FM27EDITOR Environment Doctor ===")
@@ -175,7 +179,7 @@ def cmd_info(args):
     if not detail:
         print(f"No {args.kind} found for uid={uid}")
         sys.exit(1)
-    print(json.dumps(detail, ensure_ascii=False, indent=2))
+    _print_json(detail)
 
 
 def cmd_merge(args):
@@ -205,7 +209,7 @@ def cmd_merge(args):
 def cmd_diff(args):
     res = dbc_codec.diff_db_fmf(args.fmf_a, args.fmf_b, resolve_names=not args.no_names)
     if args.json:
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        _print_json(res)
         return
     print(f"=== FM27 DB Patch Diff ===")
     print(f"  A: {res['a']['title']} ({res['a']['changes']} changes)")
@@ -343,11 +347,11 @@ def cmd_test(args):
     bundle = dbc_codec.extract_fmf_docs(args.fmf)
     meta = {f["tag"]: f for f in bundle["dbc"]["meta"]}
     has_rules = bool(meta.get("fles", {}).get("value")) or any(k in meta for k in ("rlgr", "ctrl", "inrl"))
+    payload = {}
     if has_rules:
         res = fm27_rules.test_rules(args.fmf, run_simulator=not args.no_sim)
-        if args.json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        else:
+        payload["offline"] = res
+        if not args.json:
             fm27_rules._print_test_report(res)
         ok = res["ok"]
     else:
@@ -358,9 +362,8 @@ def cmd_test(args):
             run_simulator=not args.no_sim,
         )
         ok = out["ok"]
-        if args.json:
-            print(json.dumps(out, ensure_ascii=False, indent=2))
-        else:
+        payload["offline"] = out
+        if not args.json:
             fm27_db_verify.print_db_verify_report(out)
 
     if args.verify_values:
@@ -387,9 +390,8 @@ def cmd_test(args):
             save_after_load=bool(args.verify_values),
             expected_values=expected_values,
         )
-        if args.json:
-            print(json.dumps(rres, ensure_ascii=False, indent=2))
-        else:
+        payload["re_verify"] = rres
+        if not args.json:
             print(
                 f"Editor 27 RE verification: ok={rres.get('ok')} "
                 f"load_ok={rres.get('load_ok')} test_rules_ok={rres.get('test_rules_ok')}"
@@ -430,10 +432,13 @@ def cmd_test(args):
             launch=bool(args.open_editor),
             force_launch=bool(args.force_launch),
         )
+        payload["staging"] = st
         if not args.json:
             if st.get("staged_path"):
                 print(f"Staged to Editor 27 data dir: {st['staged_path']}")
             print(f"Editor 27: {st['launch_note']}")
+    if args.json:
+        _print_json(payload)
     sys.exit(0 if ok else 1)
 
 
@@ -441,7 +446,7 @@ def cmd_official(args):
     if args.baseline:
         res = fm27_editor_verify.get_nation_baseline(args.query)
         if args.json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _print_json(res)
             return
         if not res["ok"]:
             print(f"fm27: {res['error']}", file=sys.stderr)
@@ -454,7 +459,7 @@ def cmd_official(args):
     if args.inspect:
         res = fm27_editor_verify.inspect_official_comp(args.query)
         if args.json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            _print_json(res)
             return
         if not res["ok"]:
             print(f"fm27: {res['error']}", file=sys.stderr)
@@ -476,7 +481,7 @@ def cmd_official(args):
 
     res = fm27_editor_verify.search_official_comps(args.query, limit=args.limit)
     if args.json:
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        _print_json(res)
         return
     if not res["ok"]:
         print(f"fm27: {res['error']}", file=sys.stderr)
@@ -505,7 +510,7 @@ def cmd_preset(args):
 def cmd_rules_coverage(args):
     res = fm27_rules.rules_coverage()
     if args.json:
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        _print_json(res)
         return
     print(f"Built: {', '.join(res['built']) or '(none)'}")
     if res["failed"]:
@@ -539,7 +544,7 @@ def cmd_validate(args):
         spec = json.load(f)
     res = fm27_validate.validate_spec(spec, check_db=not args.skip_uid_check)
     if args.json:
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        _print_json(res)
     else:
         status = "PASS (通过)" if res["ok"] else "FAIL (失败)"
         print(f"=== FM27 Spec Validator ({res['kind']}): {status} ===")

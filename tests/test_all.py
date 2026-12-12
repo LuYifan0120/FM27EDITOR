@@ -936,7 +936,7 @@ class TestAIIntegrationAndMCP(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(p_tst.returncode, 0, p_tst.stderr)
-            self.assertTrue(json.loads(p_tst.stdout)["ok"])
+            self.assertTrue(json.loads(p_tst.stdout)["offline"]["ok"])
 
     @unittest.skipUnless(HAS_SQLITE, "Local SQLite entity index not built")
     def test_mcp_find_and_schema_search(self):
@@ -1514,6 +1514,23 @@ class TestDBPatchVerifierAndCatalog(unittest.TestCase):
             self.assertTrue(dres["ok"], f"All-entity patch failed 11-point verifier: {dres['errors']}")
             self.assertEqual(dres["errors"], [])
             self.assertEqual(dres["warnings"], [])
+
+    def test_cli_json_is_single_object(self):
+        cli = os.path.join(REPO_ROOT, "fm27.py")
+        ex = os.path.join(REPO_ROOT, "examples", "test_all_db_features.fmf")
+        proc = subprocess.run(
+            [sys.executable, "-I", cli, "test", ex, "--json", "--no-sim"],
+            cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertIn("offline", data)
+        self.assertTrue(data["offline"]["ok"])
+
+    def test_merge_rejects_output_as_input(self):
+        p = os.path.join(REPO_ROOT, "examples", "test_all_db_features.fmf")
+        with self.assertRaises(ValueError):
+            dbc_codec.merge_db_fmf([p], p, title="x")
 
     def test_merge_dedupe_and_diff_db_fmf(self):
         if REPO_ROOT not in sys.path:

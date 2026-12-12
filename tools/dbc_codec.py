@@ -2636,6 +2636,9 @@ def merge_db_fmf(fmf_paths: list, out_path: str, title: str,
     """
     if not fmf_paths:
         raise ValueError("Provide at least one .fmf path to merge")
+    out_abs = os.path.abspath(out_path)
+    if any(os.path.abspath(p) == out_abs for p in fmf_paths):
+        raise ValueError(f"Merge output must not be one of the input patches: {out_abs}")
     merged_changes = []
     per_file = []
     for p in fmf_paths:

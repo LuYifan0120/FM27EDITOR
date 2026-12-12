@@ -439,6 +439,8 @@ def _validate_db_sections(spec: Dict[str, Any], _err, _warn, use_db: bool = Fals
                 sugg = fm27_db_catalog.suggest_fourcc(fld)
                 if sugg:
                     _err(f"{p}.field", f"FourCC mismatch {fld!r}; official FM27 FourCC is {sugg!r}")
+                elif fld not in (fm27_schema.load_schema().get("fields") or {}):
+                    _err(f"{p}.field", f"Unknown FourCC {fld!r} (not in official FM27 field schema)")
             else:
                 dtty = _resolve_spec_table_dtty(ed)
                 if dtty != -1 and dtty != finfo["dtty"]:
@@ -1062,6 +1064,16 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
             )
         except Exception as e:
             _err(p, str(e))
+
+    for i, fr in enumerate(spec.get("fixture_rules", []) or []):
+        p = f"$.fixture_rules[{i}]"
+        if not isinstance(fr, dict):
+            _err(p, "Fixture rule must be an object")
+            continue
+        for k in ("max_subs", "period", "priority"):
+            v = fr.get(k)
+            if v is not None and (not isinstance(v, int) or isinstance(v, bool)):
+                _err(f"{p}.{k}", f"must be an integer, got {v!r}")
 
     for i, o in enumerate(spec.get("advanced_overrides", []) or []):
         _check_raw_override(o, f"$.advanced_overrides[{i}]")
