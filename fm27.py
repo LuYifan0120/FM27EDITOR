@@ -411,6 +411,15 @@ def cmd_test(args):
                     print(f"    mismatch {mm.get('key')}: expected {mm.get('expected')!r}, actual {mm.get('actual')!r}")
                 for mm in vr.get("missing", [])[:5]:
                     print(f"    missing {mm.get('key')}: expected {mm.get('expected')!r}")
+                rr = vr.get("rules")
+                if rr and (rr.get("checked") or rr.get("mismatched_count") or rr.get("missing_count")):
+                    print(
+                        f"  rule values: {rr.get('matched')}/{rr.get('checked')} matched, "
+                        f"missing={rr.get('missing_count')}, mismatched={rr.get('mismatched_count')} "
+                        f"(extra={rr.get('extra_count')})"
+                    )
+                    for mm in rr.get("mismatched", [])[:5]:
+                        print(f"    rule mismatch {mm.get('path')}: expected {mm.get('expected')!r}, actual {mm.get('actual')!r}")
                 if vr.get("error"):
                     print(f"    value error: {vr['error']}")
         ok = bool(rres.get("ok"))

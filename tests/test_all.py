@@ -1966,7 +1966,7 @@ class TestEditorReVerifyModule(unittest.TestCase):
         pb.add_raw_change(1, 123, 123, "PCAB", dbc_codec.TYPE_U8, 196)
         self.assertEqual(
             pb.value_manifest[-1],
-            {"dtty": 1, "duni": [123, 123], "prty": "PCAB", "value": 196},
+            {"dtty": 1, "duni": [123, 123], "prty": "PCAB", "kind": "scalar", "value": 196},
         )
 
     def test_value_comparator_detects_signed_truncation(self):
@@ -1993,6 +1993,52 @@ class TestEditorReVerifyModule(unittest.TestCase):
         rep2 = fm27_editor_re_verify.compare_patch_values(bundle, bundle, expected_values=good)
         self.assertTrue(rep2["ok"])
         self.assertEqual(rep2["matched"], 1)
+
+    def test_list_value_comparator(self):
+        import fm27_editor_re_verify
+
+        def change(list_tag, field, value, val_type=17):
+            return [
+                {"tag": "dtty", "type": 17, "value": 3},
+                {"tag": "duni", "type": 15, "value": [680, 680]},
+                {"tag": "prty", "type": 2, "value": int.from_bytes(list_tag.encode(), "big")},
+                {"tag": "nwvl", "type": 10, "value": [
+                    {"tag": "id  ", "type": 2, "value": int.from_bytes(field.encode(), "big")},
+                    {"tag": "valu", "type": val_type, "value": value},
+                    {"tag": "lsop", "type": 17, "value": 1},
+                ]},
+            ]
+
+        bundle = {"dbc": {"changes": [change("Tko1", "ksfg", "cc0000ff", 13)]}}
+        manifest = [{
+            "dtty": 3, "duni": [680, 680], "prty": "Tko1", "kind": "list",
+            "field_prty": "ksfg", "field_kind": "color", "value": "cc0000ff",
+        }]
+        rep = fm27_editor_re_verify.compare_patch_values(bundle, bundle, expected_values=manifest)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["list_matched"], 1)
+
+        bad = dict(manifest[0], value="00ff00ff")
+        rep2 = fm27_editor_re_verify.compare_patch_values(bundle, bundle, expected_values=[bad])
+        self.assertFalse(rep2["ok"])
+        self.assertEqual(rep2["list_missing_count"], 1)
+
+    def test_rule_value_comparator(self):
+        import fm27_editor_re_verify
+
+        def meta(ftye_type, ftye_val):
+            return {"fles": {"tag": "fles", "type": 11, "value": [
+                {"tag": "ftye", "type": ftye_type, "value": ftye_val},
+                {"tag": "name", "type": 26, "value": "X"},
+            ]}}
+
+        rep = fm27_editor_re_verify.compare_rule_values(meta(17, 4), meta(2, 4), ["fles"])
+        self.assertTrue(rep["ok"])
+        self.assertGreater(rep["matched"], 0)
+
+        rep2 = fm27_editor_re_verify.compare_rule_values(meta(17, 4), meta(2, 5), ["fles"])
+        self.assertFalse(rep2["ok"])
+        self.assertEqual(rep2["mismatched_count"], 1)
 
     def test_mcp_tool_missing_file(self):
         import mcp_server

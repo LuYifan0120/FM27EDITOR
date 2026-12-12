@@ -503,6 +503,37 @@ def _ref_record(ref_tag: str, target_id: int) -> dict:
     ])
 
 
+def _extract_ref_uid(val) -> Optional[int]:
+    """Return the first UID pair target inside a TYPE_RECORD value, or None."""
+    if isinstance(val, list):
+        for f in val:
+            if isinstance(f, dict) and f.get("type") == TYPE_UID_PAIR:
+                v = f.get("value")
+                if isinstance(v, list) and v:
+                    return v[-1]
+    return None
+
+
+def _classify_value(vtype: int, val):
+    """Normalize a value into (kind, comparable value) for value verification."""
+    scalar = {
+        TYPE_BOOL, TYPE_I8, TYPE_U8, TYPE_I16, TYPE_U16,
+        TYPE_I32, TYPE_U32, TYPE_I64, TYPE_U64,
+        TYPE_F32, TYPE_F64, TYPE_STRING,
+    }
+    if vtype in scalar:
+        return ("float" if isinstance(val, float) else "scalar"), val
+    if vtype == TYPE_DATE and isinstance(val, dict):
+        return "date", val.get("iso")
+    if vtype == TYPE_COLOR:
+        return "color", val
+    if vtype == TYPE_RECORD:
+        return "ref", _extract_ref_uid(val)
+    if vtype == TYPE_NULL:
+        return "null", None
+    return "other", val
+
+
 class PatchBuilder:
     """High-level builder for FM27 database patches (.dbc + details.aom + .fmf)."""
 
@@ -577,15 +608,49 @@ class PatchBuilder:
             TYPE_I32, TYPE_U32, TYPE_I64, TYPE_U64,
             TYPE_F32, TYPE_F64, TYPE_STRING,
         }
-        if nwvl_type in _scalar_types and not any(
-            isinstance(f, dict) and f.get("tag") == "lsop" for f in (extra_fields or [])
-        ):
-            self.value_manifest.append({
-                "dtty": dtty,
-                "duni": [db_id, uid],
-                "prty": prty,
-                "value": nwvl_val,
-            })
+        if not any(isinstance(f, dict) and f.get("tag") == "lsop" for f in (extra_fields or [])):
+            list_field = None
+            if nwvl_type == TYPE_RECORD and isinstance(nwvl_val, list):
+                nf = {f.get("tag"): f for f in nwvl_val if isinstance(f, dict)}
+                if (
+                    nf.get("lsop", {}).get("value") == 1
+                    and isinstance(nf.get("id  "), dict)
+                    and isinstance(nf.get("valu"), dict)
+                ):
+                    field_code = u32_to_fourcc(nf["id  "].get("value"))
+                    fk, fv = _classify_value(nf["valu"].get("type"), nf["valu"].get("value"))
+                    list_field = (field_code, fk, fv)
+            if list_field is not None:
+                self.value_manifest.append({
+                    "dtty": dtty,
+                    "duni": [db_id, uid],
+                    "prty": prty,
+                    "kind": "list",
+                    "field_prty": list_field[0],
+                    "field_kind": list_field[1],
+                    "value": list_field[2],
+                })
+            else:
+                kind = None
+                val = nwvl_val
+                if nwvl_type in _scalar_types:
+                    kind = "scalar"
+                elif nwvl_type == TYPE_DATE and isinstance(nwvl_val, dict):
+                    kind, val = "date", nwvl_val.get("iso")
+                elif nwvl_type == TYPE_COLOR:
+                    kind = "color"
+                elif nwvl_type == TYPE_RECORD:
+                    kind, val = "ref", _extract_ref_uid(nwvl_val)
+                elif nwvl_type == TYPE_NULL:
+                    kind, val = "null", None
+                if kind and (kind != "ref" or val is not None):
+                    self.value_manifest.append({
+                        "dtty": dtty,
+                        "duni": [db_id, uid],
+                        "prty": prty,
+                        "kind": kind,
+                        "value": val,
+                    })
 
     def _lookup_old_person(self, uid: int):
         try:

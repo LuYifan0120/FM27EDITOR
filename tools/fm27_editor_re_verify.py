@@ -44,6 +44,7 @@ import contextlib
 import hashlib
 import io
 import json
+from collections import Counter
 import os
 import re
 import shutil
@@ -636,14 +637,236 @@ def _fourcc_u32(v: Any) -> int:
     raise ValueError(f"prty must be an int or 4-char FourCC, got {v!r}")
 
 
-def _manifest_map(entries: List[Dict[str, Any]]) -> Dict[Tuple[Any, Any, Any], Any]:
-    out: Dict[Tuple[Any, Any, Any], Any] = {}
+def _manifest_map(entries: List[Dict[str, Any]]) -> Dict[Tuple[Any, Any, Any], Tuple[str, Any]]:
+    out: Dict[Tuple[Any, Any, Any], Tuple[str, Any]] = {}
     for e in entries:
         duni = e.get("duni")
         if isinstance(duni, list):
             duni = tuple(duni)
-        out[(e.get("dtty"), duni, _fourcc_u32(e.get("prty")))] = e.get("value")
+        kind = e.get("kind") or "scalar"
+        if kind == "list":
+            continue
+        out[(e.get("dtty"), duni, _fourcc_u32(e.get("prty")))] = (
+            kind,
+            e.get("value"),
+        )
     return out
+
+
+def _ref_uid_from_value(val: Any) -> Optional[int]:
+    if isinstance(val, list):
+        for f in val:
+            if isinstance(f, dict) and f.get("type") == dbc_codec.TYPE_UID_PAIR:
+                v = f.get("value")
+                if isinstance(v, list) and v:
+                    return v[-1]
+    return None
+
+
+def _color_norm(v: Any) -> Any:
+    if isinstance(v, str):
+        return v.strip().lower().lstrip("#")
+    if isinstance(v, int):
+        return f"{v & 0xFFFFFFFF:08x}"
+    return v
+
+
+def _fourcc_str(v: Any) -> Any:
+    if isinstance(v, str):
+        return v
+    try:
+        return dbc_codec.u32_to_fourcc(v)
+    except Exception:
+        return v
+
+
+def _classify_saved_value(vtype: Any, val: Any) -> Tuple[str, Any]:
+    scalar = {
+        dbc_codec.TYPE_BOOL, dbc_codec.TYPE_I8, dbc_codec.TYPE_U8,
+        dbc_codec.TYPE_I16, dbc_codec.TYPE_U16, dbc_codec.TYPE_I32,
+        dbc_codec.TYPE_U32, dbc_codec.TYPE_I64, dbc_codec.TYPE_U64,
+        dbc_codec.TYPE_F32, dbc_codec.TYPE_F64, dbc_codec.TYPE_STRING,
+    }
+    if vtype in scalar:
+        return ("float" if isinstance(val, float) else "scalar"), val
+    if vtype == dbc_codec.TYPE_DATE and isinstance(val, dict):
+        return "date", val.get("iso")
+    if vtype == dbc_codec.TYPE_COLOR:
+        return "color", val
+    if vtype == dbc_codec.TYPE_RECORD:
+        return "ref", _ref_uid_from_value(val)
+    if vtype == dbc_codec.TYPE_NULL:
+        return "null", None
+    return "other", val
+
+
+def _value_key(kind: str, value: Any) -> Any:
+    if kind == "date":
+        return ("date", value)
+    if kind == "color":
+        return ("color", _color_norm(value))
+    if kind == "ref":
+        return ("ref", value)
+    if kind == "null":
+        return ("null", None)
+    if kind == "float":
+        try:
+            return ("float", round(float(value), 4))
+        except (TypeError, ValueError):
+            return ("float", value)
+    if isinstance(value, (dict, list)):
+        return (kind, json.dumps(value, sort_keys=True, ensure_ascii=True))
+    return (kind, value)
+
+
+RULE_IGNORE_TAGS = {
+    "rdui", "vers", "dchc", "EdDt", "svvs", "beta", "rvc", "odvl", "rts ",
+}
+
+
+def compare_rule_values(original_meta: Dict[str, Any], saved_meta: Dict[str, Any],
+                        rule_keys: List[str]) -> Dict[str, Any]:
+    """Deep-compare official-saved rule structures with the input patch.
+
+    Value types and volatile bookkeeping tags are ignored; every rule value leaf
+    must survive the official editor's load/save cycle.
+    """
+    stats = {"checked": 0, "matched": 0, "mismatch": 0, "missing": 0, "extra": 0}
+    diffs: List[Dict[str, Any]] = []
+
+    def cmp(x: Any, y: Any, path: str):
+        if isinstance(x, dict) and isinstance(y, dict):
+            if "tag" in x or "tag" in y:
+                if x.get("tag") in RULE_IGNORE_TAGS:
+                    return
+                if x.get("tag") != y.get("tag"):
+                    stats["mismatch"] += 1
+                    if len(diffs) < 20:
+                        diffs.append({"path": path, "expected": x.get("tag"), "actual": y.get("tag")})
+                    return
+                cmp(x.get("value"), y.get("value"), path + "/value")
+                return
+            for k in sorted(set(x) | set(y)):
+                if k in RULE_IGNORE_TAGS:
+                    continue
+                if k not in y:
+                    stats["missing"] += 1
+                    if len(diffs) < 20:
+                        diffs.append({"path": path + "/" + str(k), "expected": "present", "actual": "missing"})
+                elif k not in x:
+                    stats["extra"] += 1
+                else:
+                    cmp(x[k], y[k], path + "/" + str(k))
+        elif isinstance(x, list) and isinstance(y, list):
+            if len(x) != len(y):
+                stats["mismatch"] += 1
+                if len(diffs) < 20:
+                    diffs.append({"path": path, "expected": f"len={len(x)}", "actual": f"len={len(y)}"})
+            for i in range(min(len(x), len(y))):
+                cmp(x[i], y[i], f"{path}[{i}]")
+        else:
+            stats["checked"] += 1
+            if _raw_values_equal(x, y):
+                stats["matched"] += 1
+            else:
+                stats["mismatch"] += 1
+                if len(diffs) < 20:
+                    diffs.append({"path": path, "expected": x, "actual": y})
+
+    for key in rule_keys:
+        if key not in saved_meta:
+            stats["missing"] += 1
+            diffs.append({"path": key, "expected": "present", "actual": "missing"})
+            continue
+        cmp(original_meta[key], saved_meta[key], key)
+    return {
+        "ok": stats["mismatch"] == 0 and stats["missing"] == 0,
+        "checked": stats["checked"],
+        "matched": stats["matched"],
+        "mismatched_count": stats["mismatch"],
+        "missing_count": stats["missing"],
+        "extra_count": stats["extra"],
+        "mismatched": diffs,
+    }
+
+
+def _list_entries_from_bundle(bundle: Dict[str, Any]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for ch in bundle.get("dbc", {}).get("changes", []):
+        f = {x.get("tag"): x for x in ch if isinstance(x, dict)}
+        nw = f.get("nwvl")
+        if not isinstance(nw, dict) or nw.get("type") != dbc_codec.TYPE_RECORD:
+            continue
+        nv = nw.get("value")
+        if not isinstance(nv, list):
+            continue
+        nf = {x.get("tag"): x for x in nv if isinstance(x, dict)}
+        if nf.get("lsop", {}).get("value") != 1:
+            continue
+        idf, vf = nf.get("id  "), nf.get("valu")
+        if not isinstance(idf, dict) or not isinstance(vf, dict):
+            continue
+        kind, val = _classify_saved_value(vf.get("type"), vf.get("value"))
+        duni = f.get("duni", {}).get("value")
+        out.append({
+            "dtty": f.get("dtty", {}).get("value"),
+            "duni": tuple(duni) if isinstance(duni, list) else duni,
+            "list_tag": _fourcc_str(f.get("prty", {}).get("value")),
+            "field_prty": _fourcc_str(idf.get("value")),
+            "kind": kind,
+            "value": val,
+        })
+    return out
+
+
+def _manifest_list_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for e in entries:
+        if e.get("kind") != "list":
+            continue
+        duni = e.get("duni")
+        out.append({
+            "dtty": e.get("dtty"),
+            "duni": tuple(duni) if isinstance(duni, list) else duni,
+            "list_tag": e.get("prty"),
+            "field_prty": e.get("field_prty"),
+            "kind": e.get("field_kind") or "scalar",
+            "value": e.get("value"),
+        })
+    return out
+
+
+def _compare_list_entries(
+    expected: List[Dict[str, Any]], saved: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    def key(e: Dict[str, Any]):
+        return (
+            e.get("dtty"), e.get("duni"), e.get("list_tag"),
+            e.get("field_prty"), e.get("kind"), _value_key(e.get("kind"), e.get("value")),
+        )
+    saved_counter = Counter(key(e) for e in saved)
+    matched = 0
+    missing: List[Dict[str, Any]] = []
+    for e in expected:
+        k = key(e)
+        if saved_counter[k] > 0:
+            saved_counter[k] -= 1
+            matched += 1
+        else:
+            missing.append({
+                "dtty": e.get("dtty"), "duni": e.get("duni"),
+                "list_tag": e.get("list_tag"), "field_prty": e.get("field_prty"),
+                "kind": e.get("kind"), "value": e.get("value"),
+            })
+    extra = sum(saved_counter.values())
+    return {
+        "ok": not missing,
+        "checked": len(expected),
+        "matched": matched,
+        "missing_count": len(missing),
+        "extra": extra,
+        "missing": missing[:20],
+    }
 
 
 def _raw_values_equal(expected: Any, actual: Any) -> bool:
@@ -690,39 +913,80 @@ def compare_patch_values(
     if expected_values is not None:
         original: Dict[Tuple[Any, Any, Any], Any] = _manifest_map(expected_values)
         expected_label = "intended"
-        def _eq(expected: Any, saved: Tuple[Any, Any]) -> bool:
-            return _raw_values_equal(expected, saved[1])
+
+        def _eq(expected: Tuple[str, Any], saved: Tuple[Any, Any]) -> bool:
+            kind, ev = expected
+            sv = saved[1]
+            if kind == "date":
+                return ev == (sv.get("iso") if isinstance(sv, dict) else None)
+            if kind == "color":
+                return _color_norm(ev) == _color_norm(sv)
+            if kind == "ref":
+                return ev == _ref_uid_from_value(sv)
+            if kind == "null":
+                return saved[0] == 0 or sv is None
+            return _raw_values_equal(ev, sv)
+
         def _actual(saved: Tuple[Any, Any]) -> Any:
-            return saved[1]
+            sv = saved[1]
+            if isinstance(sv, dict) and "iso" in sv:
+                return sv.get("iso")
+            if isinstance(sv, list):
+                return _ref_uid_from_value(sv) if _ref_uid_from_value(sv) is not None else list(saved)
+            return sv
+
+        def _expected_display(expected: Tuple[str, Any]) -> Any:
+            return expected[1]
     else:
         original = _scalar_map(original_bundle)
         expected_label = "patch"
+
         def _eq(expected: Tuple[Any, Any], saved: Tuple[Any, Any]) -> bool:
             return _values_equal(expected, saved)
+
         def _actual(saved: Tuple[Any, Any]) -> Any:
             return list(saved)
+
+        def _expected_display(expected: Tuple[Any, Any]) -> Any:
+            return expected
 
     matched = 0
     missing: List[Dict[str, Any]] = []
     mismatched: List[Dict[str, Any]] = []
     for key, expected in original.items():
         if key not in saved_map:
-            missing.append({"key": list(key), "expected": expected})
+            missing.append({"key": list(key), "expected": _expected_display(expected)})
         elif _eq(expected, saved_map[key]):
             matched += 1
         else:
-            mismatched.append({"key": list(key), "expected": expected, "actual": _actual(saved_map[key])})
+            mismatched.append({
+                "key": list(key),
+                "expected": _expected_display(expected),
+                "actual": _actual(saved_map[key]),
+            })
     extra = len(set(saved_map) - set(original))
+    list_expected = (
+        _manifest_list_entries(expected_values)
+        if expected_values is not None
+        else _list_entries_from_bundle(original_bundle)
+    )
+    list_saved = _list_entries_from_bundle(saved_bundle)
+    list_rep = _compare_list_entries(list_expected, list_saved)
     return {
-        "ok": not missing and not mismatched,
+        "ok": (not missing and not mismatched) and list_rep["ok"],
         "source": expected_label,
         "checked": len(original),
         "matched": matched,
         "missing_count": len(missing),
         "mismatched_count": len(mismatched),
         "saved_extra": extra,
+        "list_checked": list_rep["checked"],
+        "list_matched": list_rep["matched"],
+        "list_missing_count": list_rep["missing_count"],
+        "list_extra": list_rep["extra"],
         "missing": missing[:20],
         "mismatched": mismatched[:20],
+        "list_missing": list_rep["missing"],
     }
 
 
@@ -950,6 +1214,19 @@ def verify_with_editor_re(
                     input_sha = hashlib.sha256(rf.read()).hexdigest()
                 with open(saved_path, "rb") as rf:
                     saved_sha = hashlib.sha256(rf.read()).hexdigest()
+                orig_aom = orig_bundle.get("aom") or {}
+                saved_aom = saved_bundle.get("aom") or {}
+                aom_ok = (
+                    orig_aom.get("title") == saved_aom.get("title")
+                    and orig_aom.get("author") == saved_aom.get("author")
+                )
+                value_report["aom"] = {
+                    "ok": aom_ok,
+                    "input_title": orig_aom.get("title"),
+                    "saved_title": saved_aom.get("title"),
+                    "input_author": orig_aom.get("author"),
+                    "saved_author": saved_aom.get("author"),
+                }
                 value_report.update({
                     "save_ret": payload.get("save_ret"),
                     "save_error": payload.get("save_error"),
@@ -958,6 +1235,33 @@ def verify_with_editor_re(
                     "input_sha256": input_sha,
                     "saved_sha256": saved_sha,
                 })
+                if not aom_ok:
+                    value_report["ok"] = False
+                    value_report.setdefault(
+                        "error", "Official-saved AOM title/author differs from the input patch."
+                    )
+                try:
+                    orig_meta = {
+                        f.get("tag"): f for f in orig_bundle.get("dbc", {}).get("meta", [])
+                        if isinstance(f, dict)
+                    }
+                    saved_meta = {
+                        f.get("tag"): f for f in saved_bundle.get("dbc", {}).get("meta", [])
+                        if isinstance(f, dict)
+                    }
+                    rule_keys = [k for k in ("fles", "rlgr", "ctrl", "inrl") if k in orig_meta]
+                    if rule_keys:
+                        rule_rep = compare_rule_values(orig_meta, saved_meta, rule_keys)
+                        value_report["rules"] = rule_rep
+                        if not rule_rep["ok"]:
+                            value_report["ok"] = False
+                            value_report.setdefault(
+                                "error",
+                                "Official-saved rule values differ from the input patch.",
+                            )
+                except Exception as e:
+                    value_report["rules"] = {"ok": False, "error": f"Rule value comparison failed: {e}"}
+                    value_report["ok"] = False
                 if saved_sha == input_sha and value_report["checked"] > 0:
                     value_report["ok"] = False
                     value_report["error"] = "Editor did not rewrite the archive on Save Editor Data (savd)."

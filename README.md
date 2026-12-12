@@ -30,7 +30,7 @@
 | `tools/fm27_db_verify.py` | **11 项数据库补丁语义校验器**（无损往返、`dchc`/头部、有符号紧凑整型溢出、表-字段匹配、二进制值类型与引用标签、值域、`ADDR`/`REMR` 生命周期与 UID/`db_id` 一致性、`lsop` 列表结构、实库 SQLite UID 存在性、重复冲突编辑、跨字段一致性 `CA<=PA`/球场容量/日期先后） |
 | `tools/fm27_validate.py` | 零额外依赖的构建前 JSON 规格校验器（校验字段键名、FourCC、表类型、日期/颜色/CA-PA 范围、实库 UID/同名歧义、跨年冬歇期拆分与升降级守恒） |
 | `tools/fm27_ucl_template.py` | 基于已验证 `rlgr + fles` 模板的欧冠（UCL）规则包生成器，支持 `--host-package` 切换宿主国家与 AOM 元数据无损修补 |
-| `tests/test_all.py` | 端到端自动化单元测试套件（42 项测试：容器四模式与多/嵌套目录树打包、有符号整数边界与 U8/U16 负数解码、9 字节 dbc header 校验、AOM 原始字节保留、0x19/0x52 规则组值类型、字符串 `value_type` 与颜色规范化、内置字段目录与编译期类型/表/范围守卫、全套声明式 `edit_players`/`edit_clubs`/`edit_staff`/`edit_stadiums`/`edit_comps`/`edit_nations` 与 `bulk_squad_edits`、跨新建实体 `$ref` 联动、15+ 段全量 Spec 校验、11 项 DB 语义校验器含跨字段一致性正负向测试、重音折叠检索与中英文常用别名、`squad`/`info`/`merge --dedupe`/`diff`/`--dry-run`、无 Editor 27 回退、FM27 新旧版 `lang_db.dat` 国家表解析、UCL 模板宿主重绑、闰年日期、无损 round-trip、新建全实体、租借/未来转会/球衣/附属/死敌/喜恶/履历/语言、附加赛与多分区子联赛、洲际与国际大赛、联赛规则正负向测试、统一 CLI 与 MCP 工具链全测） |
+| `tests/test_all.py` | 端到端自动化单元测试套件（44 项测试：容器四模式与多/嵌套目录树打包、有符号整数边界与 U8/U16 负数解码、9 字节 dbc header 校验、AOM 原始字节保留、0x19/0x52 规则组值类型、字符串 `value_type` 与颜色规范化、内置字段目录与编译期类型/表/范围守卫、全套声明式 `edit_players`/`edit_clubs`/`edit_staff`/`edit_stadiums`/`edit_comps`/`edit_nations` 与 `bulk_squad_edits`、跨新建实体 `$ref` 联动、15+ 段全量 Spec 校验、11 项 DB 语义校验器含跨字段一致性正负向测试、重音折叠检索与中英文常用别名、`squad`/`info`/`merge --dedupe`/`diff`/`--dry-run`、无 Editor 27 回退、FM27 新旧版 `lang_db.dat` 国家表解析、UCL 模板宿主重绑、闰年日期、无损 round-trip、新建全实体、租借/未来转会/球衣/附属/死敌/喜恶/履历/语言、附加赛与多分区子联赛、洲际与国际大赛、联赛规则正负向测试、统一 CLI 与 MCP 工具链全测） |
 
 ## 内置成品示例 (`examples/`)
 
@@ -85,6 +85,7 @@ python fm27.py test examples/csl_cross_year.fmf
 # 官方 Editor 27 真机验证：纯逆向进程内加载 + Rules -> Test Rules（零 GUI 自动化，输入始终用临时副本）
 python fm27.py test examples/csl_cross_year.fmf --re-verify --re-timeout 180
 # 逐字段值校验：官方 Save Editor Data 回写后，按 build 生成的 <fmf>.values.json 比对每个意图值
+# 覆盖标量/引用/日期/颜色/null/列表项（球衣/附属/死敌/关系/履历/语言/青训）、AOM 标题作者与规则值
 python fm27.py test out_db.fmf --verify-values --re-timeout 180
 python tools/fm27_editor_re_verify.py examples/csl_cross_year.fmf
 python fm27.py inspect examples/test_all_db_features.fmf --limit 30
