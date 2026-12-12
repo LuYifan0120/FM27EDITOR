@@ -562,6 +562,15 @@ def _feature_extra_afgf(cfg: dict) -> dict:
     ]}
 
 
+def _nation_ref_named(uid: int, tag: str) -> list:
+    db_t, db_v = dbc_codec.compact_int_typed(int(uid))
+    return [
+        _fld("id  ", dbc_codec.TYPE_U32, dbc_codec.fourcc_to_u32(tag)),
+        _fld("Nnat", dbc_codec.TYPE_UID_PAIR, [uid, uid]),
+        _fld("DBID", db_t, db_v),
+    ]
+
+
 def _nation_ref(uid: int) -> list:
     return [
         _fld("id  ", dbc_codec.TYPE_U32, 0x6E617469),  # 'nati'
@@ -2802,7 +2811,8 @@ class TournamentRuleBuilder:
                        team_source_id: int = None,
                        continent=None,
                        round_dates: list = None,
-                       host_nations: list = None, extra_fields: list = None):
+                       host_nations: list = None, extra_fields: list = None,
+                       host_stadiums: list = None):
         comp_uid = fm27_db_index.resolve_uid("comp", comp)
         default_ctype = 12 if self.scope == "continent" else 6
         default_ygap = 1 if self.scope == "continent" else 4
@@ -2848,6 +2858,7 @@ class TournamentRuleBuilder:
             "continent_uid": cont_uid,
             "round_dates": round_dates or [],
             "host_nations": [fm27_db_index.resolve_uid("nation", n) for n in (host_nations or [])],
+            "host_stadiums": list(host_stadiums or []),
             "extra_fields": list(extra_fields or []),
         })
 
@@ -3307,9 +3318,9 @@ class TournamentRuleBuilder:
                 _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(t["comp_uid"])),
                 _fld("Cdpc", dbc_codec.TYPE_LIST, []),
                 _fld("styr", dbc_codec.TYPE_U64, t["base_year"]),
-                *self._build_host_fields(t),
                 _fld("stgs", dbc_codec.TYPE_LIST, stages),
                 _fld("fxds", dbc_codec.TYPE_LIST, fxds),
+                *self._build_host_fields(t),
                 _cint("fxri", t_idx),
                 _fld("levl", dbc_codec.TYPE_U8, 0),
                 _fld("dcin", dbc_codec.TYPE_U8, 0),
@@ -3342,17 +3353,21 @@ class TournamentRuleBuilder:
         hosts = t.get("host_nations") or []
         if not hosts:
             return []
-        rec = [_fld("nati", dbc_codec.TYPE_RECORD, _nation_ref(hosts[0]))]
-        for idx, uid in enumerate(hosts[1:3], start=2):
-            rec.append(_fld(f"nat{idx}", dbc_codec.TYPE_RECORD, _nation_ref(uid)))
-        rec.extend([
-            _fld("year", dbc_codec.TYPE_U64, t["base_year"]),
-            _fld("Chsl", dbc_codec.TYPE_LIST, []),
-            _fld("natl", dbc_codec.TYPE_LIST, [
-                _litem(dbc_codec.TYPE_RECORD, [_fld("Nnat", dbc_codec.TYPE_UID_PAIR, [u, u])])
-                for u in hosts
-            ]),
-        ])
+        rec = [_fld("nati", dbc_codec.TYPE_RECORD, _nation_ref_named(hosts[0], "nati"))]
+        if len(hosts) > 1:
+            rec.append(_fld("CHst", dbc_codec.TYPE_LIST, []))
+            rec.append(_fld("nat2", dbc_codec.TYPE_RECORD, _nation_ref_named(hosts[1], "nat2")))
+        if len(hosts) > 2:
+            rec.append(_fld("nat3", dbc_codec.TYPE_RECORD, _nation_ref_named(hosts[2], "nat3")))
+        rec.append(_fld("year", dbc_codec.TYPE_U16, int(t["base_year"])))
+        rec.append(_fld("Chsl", dbc_codec.TYPE_LIST, [
+            _litem(dbc_codec.TYPE_RECORD, [_fld("stad", dbc_codec.TYPE_UID_PAIR, [u, u])])
+            for u in (t.get("host_stadiums") or [])
+        ]))
+        rec.append(_fld("natl", dbc_codec.TYPE_LIST, [
+            _litem(dbc_codec.TYPE_RECORD, [_fld("Nnat", dbc_codec.TYPE_UID_PAIR, [u, u])])
+            for u in hosts
+        ]))
         return [_fld("hstn", dbc_codec.TYPE_LIST, [_litem(dbc_codec.TYPE_RECORD, rec)])]
 
     def _build_inrl_record(self) -> list:

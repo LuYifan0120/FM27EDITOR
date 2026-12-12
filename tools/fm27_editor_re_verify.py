@@ -758,10 +758,37 @@ def compare_rule_values(original_meta: Dict[str, Any], saved_meta: Dict[str, Any
                 else:
                     cmp(x[k], y[k], path + "/" + str(k))
         elif isinstance(x, list) and isinstance(y, list):
-            if len(x) != len(y):
+            # A record is a list of {tag,type,value} fields; field order is not
+            # semantic. Compare by tag so editor reordering does not false-fail.
+            if (
+                x and y
+                and all(isinstance(i, dict) and isinstance(i.get("tag"), str) for i in x)
+                and all(isinstance(i, dict) and isinstance(i.get("tag"), str) for i in y)
+            ):
+                xm = {i["tag"]: i for i in x}
+                ym = {i["tag"]: i for i in y}
+                if len(xm) == len(x) and len(ym) == len(y):
+                    for tag in xm:
+                        if tag in RULE_IGNORE_TAGS:
+                            continue
+                        if tag not in ym:
+                            stats["missing"] += 1
+                            if len(diffs) < 20:
+                                diffs.append({"path": path + "/" + tag, "expected": "present", "actual": "missing"})
+                        else:
+                            cmp(xm[tag], ym[tag], path + "/" + tag)
+                    for tag in ym:
+                        if tag not in xm and tag not in RULE_IGNORE_TAGS:
+                            stats["extra"] += 1
+                    return
+            if len(y) < len(x):
                 stats["mismatch"] += 1
                 if len(diffs) < 20:
                     diffs.append({"path": path, "expected": f"len={len(x)}", "actual": f"len={len(y)}"})
+            elif len(y) > len(x):
+                # The official editor appends defaults/duplicates when loading some
+                # rule groups; extra list items are not a loss of intended values.
+                stats["extra"] += len(y) - len(x)
             for i in range(min(len(x), len(y))):
                 cmp(x[i], y[i], f"{path}[{i}]")
         else:

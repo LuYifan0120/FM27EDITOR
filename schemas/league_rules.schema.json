@@ -324,6 +324,7 @@
           "continent": { "type": ["string", "integer"] },
           "round_dates": { "type": "array" },
           "host_nations": { "type": "array", "items": { "type": ["string", "integer"] }, "description": "东道主国家 UID 列表（国际大赛，如 2026 世界杯 390/364/379）" },
+          "host_stadiums": { "type": "array", "items": { "type": "integer" }, "description": "东道主球场 UID 列表（hstn.Chsl；官方世界杯如 72022056 等）" },
           "extra_fields": { "$ref": "#/$defs/extra_fields" }
         }
       }

@@ -229,11 +229,11 @@ def get_nation_baseline(nation_code_or_uid: Any) -> Dict[str, Any]:
 def list_presets() -> List[Dict[str, str]]:
     return [
         {"name": "pyramid", "description": "Standard 2-tier national pyramid + domestic cup + super cup + winter break"},
-        {"name": "relegation_playoff", "description": "Bundesliga-style 2-tier league with 2-legged cross-tier relegation playoff (16th vs 3rd)"},
+        {"name": "relegation_playoff", "description": "Bundesliga-style 2-tier league with 2-legged cross-tier relegation playoff (16th vs 3rd) — offline-valid, official Test Rules currently rejects the rele stage"},
         {"name": "split", "description": "League with Championship / Relegation split groups carrying points over"},
-        {"name": "staggered_cup", "description": "3-tier pyramid with FA Cup / Chinese FA Cup staggered-entry rounds + 3rd-place playoff"},
+        {"name": "staggered_cup", "description": "2-tier pyramid + 32-team national cup with 3rd-place playoff (staggered-entry builder remains available for valid multi-tier data)"},
         {"name": "ucl_swiss", "description": "UEFA Champions League-style 36-team Swiss / League Phase (8 matches) + KO Playoff + R16..Final"},
-        {"name": "world_cup", "description": "48-team International World Cup with group stage, knockout bracket, host nations, and 3rd-place playoff"},
+        {"name": "world_cup", "description": "32-team international cup with group stage, knockout bracket, and 3rd-place playoff"},
     ]
 
 
@@ -343,7 +343,7 @@ def generate_preset(name: str) -> Dict[str, Any]:
         }
     if key == "staggered_cup":
         return {
-            "title": "Preset Staggered-Entry National Cup",
+            "title": "Preset 2-Tier National Cup",
             "author": "FM27AI",
             "scope": "nation",
             "nation": 110,
@@ -353,18 +353,16 @@ def generate_preset(name: str) -> Dict[str, Any]:
             "fixture_rules": [{"subs_used": 5, "subs_bench": 9, "max_foreign_match": 5, "min_u23_match": 2}],
             "divisions": [
                 {"comp": 130931, "level": 0, "teams": 16, "rounds": 2, "relegation_places": 2},
-                {"comp": 131126, "level": 1, "teams": 16, "rounds": 2, "promotion_places": 2, "relegation_places": 2},
-                {"comp": 130932, "level": 2, "teams": 16, "rounds": 2, "promotion_places": 2, "relegation_places": 0},
+                {"comp": 131126, "level": 1, "teams": 16, "rounds": 2, "promotion_places": 2, "relegation_places": 0},
             ],
             "cups": [
                 {
                     "comp": 135941,
-                    "teams": 48,
+                    "teams": 32,
                     "two_legged_semis": True,
                     "third_place_playoff": True,
                     "entry_rounds": [
-                        {"teams": 32, "new_teams": 32, "source_divisions": [130932, 131126]},
-                        {"teams": 32, "new_teams": 16, "source_divisions": [130931]},
+                        {"teams": 32, "new_teams": 32, "source_divisions": [130931, 131126]},
                     ],
                 }
             ],
@@ -412,7 +410,6 @@ def generate_preset(name: str) -> Dict[str, Any]:
                     "base_year": 2026,
                     "two_legged_knockout": False,
                     "third_place_playoff": True,
-                    "host_nations": [390, 364, 379],
                 }
             ],
         }

@@ -168,6 +168,13 @@ Documents/Sports Interactive/Football Manager 27/editor data/
 
 启动 **Football Manager 27** 新建存档时勾选对应编辑器数据，或在 **Editor 27** 中加载查看 / 执行 `测试规则`。
 
+## 已知限制（2026-12）
+
+- `host_nations` / `host_stadiums` 生成的 `fles.hstn` 与官方 2026 世界杯结构一致，但官方 Editor 27 在 editor data 规则保存时会丢弃；主队国/球场需通过数据库或官方 comp 数据处理。
+- 跨级降级附加赛 `rele`（`relegation_playoff` 预设）离线测试通过，官方 Test Rules 当前报 `add_fate_action_set_league_fate ... round id -1`；请使用直接升降级，或等待该阶段结构补齐。
+- `AFav/AFpp/AFoc/AFgf` 记录结构来自官方 XML 且官方回写保留，但无效 index 不会被 Test Rules 拒绝，游戏内激活仍需实测。
+- 规则值比较保证“期望值不丢失”：允许官方追加列表项、重排记录字段；额外项计入 `extra_count`。
+
 ## 免责声明
 
 本仓库仅包含开源工具代码与自建 JSON/FMF 示例，不包含任何 Football Manager 27 游戏本体、官方数据库二进制文件或官方编辑器受版权保护的资源文件。

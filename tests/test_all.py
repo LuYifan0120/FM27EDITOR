@@ -2170,6 +2170,17 @@ class TestEditorReVerifyModule(unittest.TestCase):
         self.assertFalse(rep2["ok"])
         self.assertEqual(rep2["mismatched_count"], 1)
 
+        saved_extra = meta(2, 4)
+        saved_extra["fles"]["value"].append({"tag": "extra", "type": 3, "value": True})
+        rep3 = fm27_editor_re_verify.compare_rule_values(meta(17, 4), saved_extra, ["fles"])
+        self.assertTrue(rep3["ok"])
+        self.assertEqual(rep3["extra_count"], 1)
+        reordered = meta(2, 4)
+        reordered["fles"]["value"].reverse()
+        rep4 = fm27_editor_re_verify.compare_rule_values(meta(17, 4), reordered, ["fles"])
+        self.assertTrue(rep4["ok"])
+        self.assertEqual(rep4["mismatched_count"], 0)
+
     def test_mcp_tool_missing_file(self):
         import mcp_server
 

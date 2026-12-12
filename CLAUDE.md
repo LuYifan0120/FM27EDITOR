@@ -28,6 +28,12 @@ FM27EDITOR 是面向 **Football Manager 27 (FM27)** 的纯 Python 离线 `.fmf` 
 | `examples/` | 已验证的 JSON 规格与成品 `.fmf` 示例 |
 | `tests/test_all.py` | 全量自动化单元测试套件（不依赖游戏安装目录也能跑完核心测试） |
 
+## 1.1 已知限制
+
+- `fles.hstn`（host_nations/host_stadiums）结构已对齐官方，但官方 editor-data 规则保存会丢弃；主队国需 DB/comp 数据设置。
+- 跨级降级附加赛 `rele`（`relegation_playoff` 预设）仅离线可用；官方 Test Rules 目前报 round id -1。
+- `AFav/AFpp/AFoc/AFgf` 结构正确且被官方保留，但运行时激活未由 Test Rules 证明。
+
 ## 2. 二进制协议核心不变量（严禁破坏）
 
 1. **`.fmf` 容器加密无隐藏 MAC**：`afe.` 条目布局严格为 `u32 key_len(16) + u32 iv_len(16) + 16B key + 16B IV + AES-128-CTR(ct)`，`span = 40 + len(ct)`。
