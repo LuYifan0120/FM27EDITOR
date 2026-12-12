@@ -241,6 +241,56 @@ def _rule_schema_fields() -> dict:
     return _RAW_RULE_SCHEMA_FIELDS
 
 
+_RULE_UI_TAG_MAP = None
+
+
+def _rule_ui_tag_map() -> dict:
+    """Official long UI field name -> 4-char DBC tag (from editor.exe registration table)."""
+    global _RULE_UI_TAG_MAP
+    if _RULE_UI_TAG_MAP is None:
+        m = {}
+        here = os.path.dirname(os.path.abspath(__file__))
+        repo = os.path.dirname(here)
+        for p in (
+            os.path.join(here, "fm27_rule_field_map.json"),
+            os.path.join(repo, "work", "schema", "ui_field_tag_map.json"),
+        ):
+            if not os.path.isfile(p):
+                continue
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                for k, v in d.items():
+                    if isinstance(v, list):
+                        v = v[0] if v else None
+                    if isinstance(v, str) and len(v) == 4:
+                        m[k] = v
+            except Exception:
+                continue
+        _RULE_UI_TAG_MAP = m
+    return _RULE_UI_TAG_MAP
+
+
+def resolve_rule_field(name: str):
+    """Resolve a 4-char DBC tag or an official long UI field name to (tag, schema_info)."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("Rule field must be a 4-char DBC tag or a known official UI field name.")
+    fields = _rule_schema_fields()
+    mapping = _rule_ui_tag_map()
+    if name in mapping:
+        tag = mapping[name]
+        return tag, (fields.get(name) or fields.get(tag) or {})
+    if len(name) == 4 and name in fields:
+        return name, fields[name]
+    if len(name) == 4:
+        for ui, tag in mapping.items():
+            if tag == name:
+                return name, (fields.get(ui) or {})
+    raise ValueError(
+        f"Unknown rule field {name!r}; use a 4-char DBC tag or a known official UI field name."
+    )
+
+
 def _raw_ref_record(ref_tag: str, uid: int) -> list:
     db_t, db_v = dbc_codec.compact_int_typed(int(uid))
     return [
@@ -256,13 +306,7 @@ def encode_raw_rule_field(tag: str, value, value_type: str = None, ref_tag: str 
     4-char DBC tags are directly encodable. Type inference and enum handling
     come from ``work/schema/fm27_rules_schema.json``.
     """
-    if not isinstance(tag, str) or len(tag) != 4:
-        raise ValueError(
-            f"Raw rule field {tag!r} must be a 4-char DBC tag; long UI names need an explicit mapping."
-        )
-    info = _rule_schema_fields().get(tag)
-    if info is None:
-        raise ValueError(f"Unknown official rule field {tag!r} (not in fm27_rules_schema.json).")
+    tag, info = resolve_rule_field(tag)
 
     t = (value_type or info.get("type") or "").strip().lower()
     if t in ("int", "integer", "month", "time", "cash"):
@@ -934,7 +978,7 @@ class LeagueRuleBuilder:
                          max_loan_match: int = None, max_loan_squad: int = None,
                          min_gks_squad: int = None, max_squad_size: int = None,
                          annual_wage_cap: int = None, foreign_wage_cap: int = None,
-                         custom_sqsr: list = None) -> int:
+                         custom_sqsr: list = None, extra_fields: list = None) -> int:
         idx = len(self.fixture_rules)
         self.fixture_rules.append({
             "subs_used": subs_used,
@@ -961,6 +1005,7 @@ class LeagueRuleBuilder:
             "annual_wage_cap": annual_wage_cap,
             "foreign_wage_cap": foreign_wage_cap,
             "custom_sqsr": list(custom_sqsr or []),
+            "extra_fields": list(extra_fields or []),
         })
         return idx
 
@@ -4231,6 +4276,7 @@ def rules_coverage() -> dict:
     tags4 = [(t, i) for t, i in feature if len(t) == 4]
     long_ui = [(t, i) for t, i in feature if len(t) != 4]
     missing4 = [(t, i) for t, i in tags4 if t not in emitted]
+    ui_map = _rule_ui_tag_map()
     by_source = collections.Counter(i.get("source") for t, i in missing4)
     return {
         "built": built,
@@ -4244,8 +4290,12 @@ def rules_coverage() -> dict:
             for t, i in sorted(missing4, key=lambda x: (x[1].get("source") or "", x[0]))
         ],
         "long_ui_count": len(long_ui),
+        "long_ui_mapped_count": sum(1 for t, _ in long_ui if t in ui_map),
         "long_ui": [
-            {"name": t, "type": i.get("type"), "label": i.get("name"), "source": i.get("source")}
+            {
+                "name": t, "tag": ui_map.get(t), "mapped": t in ui_map,
+                "type": i.get("type"), "label": i.get("name"), "source": i.get("source"),
+            }
             for t, i in long_ui
         ],
         "missing_by_source": dict(by_source.most_common()),

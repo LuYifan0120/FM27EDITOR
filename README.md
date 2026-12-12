@@ -102,8 +102,10 @@ python fm27.py rules-coverage --json
 # 在 JSON 规格中加入：
 #   "advanced_overrides": [
 #     {"path": "fles[0]", "tag": "OvSY", "value": 2025},
-#     {"path": "fles[0].comps[0]", "tag": "vwon", "value": true}
+#     {"path": "fles[0].comps[0]", "tag": "vwon", "value": true},
+#     {"path": "fles[0]", "tag": "end_date", "value": "2027-05-30"}  # 长 UI 名自动映射到 endt
 #   ]
+#   长 UI 名称 → 4 字符 DBC 标签映射见 tools/fm27_rule_field_map.json（65/65 已覆盖）
 
 # 查询本机 Editor 27 官方 1,347 份赛事规则库（sicomps/comps.dbc）与国家队数基线（basic_comps）
 python fm27.py official --baseline chn

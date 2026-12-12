@@ -519,7 +519,10 @@ def cmd_rules_coverage(args):
         print(f"  {cnt:3d}  {src}")
     for item in res["missing_4char"][:40]:
         print(f"  {item['tag']:4s} {str(item['type']):22s} {str(item['name'])[:55]}  [{item['source']}]")
-    print(f"Long UI names (need explicit tag mapping): {res['long_ui_count']}")
+    print(
+        f"Long UI names mapped: {res.get('long_ui_mapped_count', 0)}/{res['long_ui_count']} "
+        f"(unmapped: {res['long_ui_count'] - res.get('long_ui_mapped_count', 0)})"
+    )
 
 
 def cmd_inspect(args):

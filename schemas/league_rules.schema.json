@@ -285,7 +285,7 @@
         "required": ["path", "tag"],
         "properties": {
           "path": { "type": "string", "description": "Dotted/indexed path to a record, e.g. fles[0] or fles[0].comps[0]" },
-          "tag": { "type": "string", "minLength": 4, "maxLength": 4, "description": "Official 4-char DBC tag from fm27_rules_schema.json" },
+          "tag": { "type": "string", "description": "Official 4-char DBC tag, or a long UI field name resolved via fm27_rule_field_map.json" },
           "value": {},
           "value_type": { "type": "string", "description": "Optional explicit encoder type: int/bool/string/date/color/real/ref/record/list" },
           "type": { "type": "string", "description": "Alias for value_type" },

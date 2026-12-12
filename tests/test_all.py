@@ -1885,8 +1885,12 @@ class TestAdvancedLeagueRulesAndPresets(unittest.TestCase):
         f = fm27_rules.encode_raw_rule_field("OvSY", 2025)
         self.assertEqual(f["value"], 2025)
         self.assertTrue(fm27_rules.encode_raw_rule_field("vwon", True)["value"])
+        d = fm27_rules.encode_raw_rule_field("end_date", "2026-01-01")
+        self.assertEqual(d["tag"], "endt")
+        self.assertEqual(d["value"]["iso"], "2026-01-01")
+        self.assertEqual(fm27_rules.encode_raw_rule_field("priority", 1)["tag"], "prio")
         with self.assertRaises(ValueError):
-            fm27_rules.encode_raw_rule_field("end_date", "2026-01-01")
+            fm27_rules.encode_raw_rule_field("not_a_field", 1)
 
         meta = [{"tag": "fles", "type": 11, "value": [
             {"flag": 1, "type": 10, "value": [{"tag": "ftye", "type": 17, "value": 4}]}
@@ -1905,6 +1909,7 @@ class TestAdvancedLeagueRulesAndPresets(unittest.TestCase):
         self.assertGreater(cov["tag4_count"], 0)
         self.assertIn("pyramid", cov["built"])
         self.assertIsInstance(cov["missing_4char"], list)
+        self.assertEqual(cov["long_ui_mapped_count"], cov["long_ui_count"])
 
 
 class TestEditorReVerifyModule(unittest.TestCase):

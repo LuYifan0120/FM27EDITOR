@@ -983,8 +983,8 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
         tag = o.get("tag")
         if not isinstance(path, str) or not path:
             _err(f"{p}.path", "must be a non-empty string")
-        if not isinstance(tag, str) or len(tag) != 4:
-            _err(f"{p}.tag", "must be a 4-char DBC tag")
+        if not isinstance(tag, str) or not tag:
+            _err(f"{p}.tag", "must be a 4-char DBC tag or a known official UI field name")
             return
         try:
             fm27_rules.encode_raw_rule_field(
