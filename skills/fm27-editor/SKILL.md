@@ -59,14 +59,25 @@ python fm27.py schema "foreign" --scope rules
 先用 `fm27.py validate` 预校验 JSON 规格（检查键名拼写、FourCC 大小写与所属表、数值范围、实库 UID 存在性与同名歧义），再执行 `fm27.py build`（会自动运行 10 项 DB 语义校验器或 11 项规则测试器）：
 
 ```bash
+# 查看/生成内置高阶规则预设（pyramid/relegation_playoff/split/staggered_cup/ucl_swiss/world_cup）
+python fm27.py preset --list
+python fm27.py preset ucl_swiss --out my_ucl_spec.json
+
+# 查询官方 Editor 27 赛事规则库（sicomps/comps.dbc）与官方 basic_comps 队数基线
+python fm27.py official --baseline chn
+python fm27.py official comp_ger_first_1437 --inspect
+
 # 构建前预校验（含实库 UID 与同名歧义检查）
 python fm27.py validate my_spec.json
 
 # 干跑验证（完整编译并过 11 项 DB 校验，不写入输出文件）
 python fm27.py build my_spec.json my_patch.fmf --dry-run
 
-# 构建并自动运行 11 项 DB 语义校验 / 11 项规则测试
+# 构建并自动运行 11 项 DB 语义校验 / 高级规则测试（含瑞士轮 cftp、跨级升降级附加赛、分轮次杯赛守恒）
 python fm27.py build my_spec.json my_patch.fmf --no-sim
+
+# 仅将通过验证的 .fmf 暂存到本机 editor data/（不弹窗打扰游戏），或 --open-editor 安全拉起官方 Editor 27
+python fm27.py test my_patch.fmf --stage-editor
 
 # 合并多个 DB 补丁（--dedupe 自动按后者覆盖去重）并运行 11 项校验
 python fm27.py merge combined.fmf patch_a.fmf patch_b.fmf --title "Combined DB Patch" --dedupe
@@ -90,10 +101,11 @@ python fm27.py build my_spec.json my_patch.fmf --no-sim --install
 
 ## 3. 必避的 7 个常见坑
 
-1. **升降级必须严格守恒**：上级联赛的 `relegation_places` 必须等于下级联赛的 `promotion_places + (1 if promotion_playoff_teams >= 2 else 0)`（或多分区子联赛之和）；最底层活跃联赛若设了降级，务必通过 `lower_comp` 指定非激活承接联赛（如中乙 `130932`）。
+1. **升降级必须严格守恒**：上级联赛的 `relegation_places` 必须等于下级联赛的 `promotion_places + (1 if promotion_playoff_teams >= 2 else 0)`（或多分区子联赛之和）；若使用德甲式跨级升降级附加赛，在上级联赛配置 `relegation_playoff_places`（工具会自动生成官方 `rele` 阶段与双向 `mnpl..mxpl` 区间）；最底层活跃联赛若设了降级，务必通过 `lower_comp` 指定非激活承接联赛（如中乙 `130932`）。
 2. **冬歇期跨元旦必须拆段**：`ignored_dates` 的 `start`/`end` 为 `MM-DD`，跨年冬歇期要拆成 `12-20..12-31` 与 `01-01..02-10` 两段，且杯赛 `round_dates` 不要落入冬歇期内。
-3. **杯赛参赛队数不超过来源联赛总队数**：且推荐为 2 的幂（8/16/32/64）。
-4. **新建球员随机潜力（负 PA）**：`-85`、`-9`、`-95`、`-10` 均直接写负整数；正数范围 `1..200`。工具底层会自动用官方 `0x11`（有符号 int8）和 `0x12`（有符号 int16）安全编码，切勿手动修改字节类型。
-5. **同名球员消歧与实库 UID**：查人或写 `transfers`/`loans`/`edits` 时，若存在重名请同时传 `player_club` / `from_club` 或直接用 `fm27.py find` 查出的 `uid`（球员名在数据库中为拉丁/英文名，请用英文名或 UID）。
-6. **国家青训与国家队声望表类型**：`NYRt`（青训评分）与 `Nrep`（国家队声望）属于 `National Team` 表（`dtty=9`）而非 `Nation` 表（`dtty=10`）；若不写 `table`，工具会自动识别，但手写 `table` 时务必写 `"National Team"`。
-7. **大洲 UID 速查**：`Africa=1`、`Asia=2`、`Europe=3`、`North America=4`、`Oceania=5`、`South America=6`。
+3. **杯赛参赛队数与分轮次加入**：单轮全进时参赛队数不超过来源联赛总队数（推荐 2 的幂）；使用足协杯/足总杯式 `entry_rounds` 分轮次加入时，每轮须满足 `上轮晋级队数 + new_teams == teams` 且最终能两两淘汰到 2 队决赛（可选 `third_place_playoff: true` 自动生成官方 `stnm=19` 三四名决赛）。
+4. **瑞士轮 / 新版欧冠联赛阶段 (`format: "league_phase"`)**：`teams` 与 `league_phase_matches` 须为偶数（`2 <= matches <= teams - 2`），且 `direct_knockout_teams + playoff_knockout_teams // 2` 须为 2 的幂（如 36 队 8 轮、前 8 直通 16 强 + 9~24 名附加赛）；底层自动用图论 2-因子偶环定向生成严格主客平衡（每队恰 `M/2` 主 `M/2` 客、零重复对手）的官方 `cftp` 对阵表。
+5. **新建球员随机潜力（负 PA）**：`-85`、`-9`、`-95`、`-10` 均直接写负整数；正数范围 `1..200`。工具底层会自动用官方 `0x11`（有符号 int8）和 `0x12`（有符号 int16）安全编码，切勿手动修改字节类型。
+6. **同名球员消歧与实库 UID**：查人或写 `transfers`/`loans`/`edits` 时，若存在重名请同时传 `player_club` / `from_club` 或直接用 `fm27.py find` 查出的 `uid`（球员名在数据库中为拉丁/英文名，请用英文名或 UID）。
+7. **国家青训与国家队声望表类型**：`NYRt`（青训评分）与 `Nrep`（国家队声望）属于 `National Team` 表（`dtty=9`）而非 `Nation` 表（`dtty=10`）；若不写 `table`，工具会自动识别，但手写 `table` 时务必写 `"National Team"`。
+8. **大洲 UID 速查**：`Africa=1`、`Asia=2`、`Europe=3`、`North America=4`、`Oceania=5`、`South America=6`。

@@ -325,29 +325,244 @@ def _resolve_continent_uid(val) -> int:
     raise ValueError(f"无法解析大洲标识: {val!r}（支持 Africa/Asia/Europe/North America/Oceania/South America 或 1..6）")
 
 
+# Verified official FM27 `srrl` tiebreaker enum IDs (from work/schema/format/rule group/enums.xml)
+TIEBREAKER_ALIASES = {
+    "gd": 0, "goal_difference": 0, "净胜球": 0,
+    "gf": 1, "goals_for": 1, "进球数": 1, "总进球": 1,
+    "wins": 2, "games_won": 2, "胜场": 2, "胜场数": 2,
+    "h2h": 3, "own_match": 3, "胜负关系": 3, "相互战绩": 3,
+    "away_goals": 5, "goals_for_away": 5, "客场进球": 5,
+    "seeding": 6, "种子排名": 6,
+    "coefficient": 7, "uefa_club_coefficient": 7, "欧战积分": 7,
+    "h2h_finished": 11, "own_match_when_finished": 11,
+    "h2h_away_goals": 14, "goals_for_away_own_match": 14,
+    "away_wins": 16, "games_won_away": 16, "客场胜场": 16,
+    "h2h_gd": 18, "goal_difference_own_match": 18, "胜负关系净胜球": 18,
+    "fair_play": 20, "discipline": 20, "discipline_red_2_yellow_1": 20, "公平竞赛": 20,
+    "ga": 25, "goals_against": 25, "失球数": 25,
+    "h2h_gf": 29, "goals_for_own_match": 29, "胜负关系进球": 29,
+    "h2h_wins": 37, "goal_won_own_match": 37, "胜负关系胜场": 37,
+}
+
+
+def _resolve_tiebreakers(tiebreakers) -> list:
+    if not tiebreakers:
+        return [3, 0, 1]
+    out = []
+    for tb in tiebreakers:
+        if isinstance(tb, int):
+            out.append(tb)
+        else:
+            s = str(tb).strip()
+            if s.isdigit():
+                out.append(int(s))
+            elif s.lower() in TIEBREAKER_ALIASES:
+                out.append(TIEBREAKER_ALIASES[s.lower()])
+            elif s in TIEBREAKER_ALIASES:
+                out.append(TIEBREAKER_ALIASES[s])
+            else:
+                raise ValueError(f"未知同分排名规则 tiebreaker: {tb!r}")
+    return out
+
+
+def _cash_rec(amount: int, currency: int = 7) -> list:
+    return [_cint("cash", int(amount)), _fld("curr", dbc_codec.TYPE_U8, int(currency))]
+
+
+def _team_ref(uid: int) -> list:
+    db_t, db_v = dbc_codec.compact_int_typed(uid)
+    return [
+        _fld("Ttea", dbc_codec.TYPE_UID_PAIR, [uid, uid]),
+        _fld("DBID", db_t, db_v),
+    ]
+
+
+def _generate_swiss_cftp(teams: int, matches: int) -> list:
+    """Generate an official FM27 symmetric League Phase / Swiss `cftp` fixture table plan.
+
+    Uses Berger 1-factorization + paired 2-factor even-cycle orientation across `matches`
+    rounds so that for ANY even `teams >= 4` and even `2 <= matches <= teams - 2`:
+      - Every team 1..teams plays exactly `matches` strictly distinct opponents (no self-play, no rematches).
+      - Every team plays EXACTLY `matches // 2` home and `matches // 2` away matches.
+      - Every pairing is strictly reciprocal: `cftp[r][a] == +b` iff `cftp[r][b] == -a`.
+    Matches the exact `t001..t0NN` record structure of `comp_eur_champions_cup_2024_1454.dbc`.
+    """
+    n = int(teams)
+    m = int(matches)
+    if n < 4 or (n % 2) != 0:
+        raise ValueError(f"联赛阶段/瑞士轮球队数必须为 >=4 的偶数，实际为 {n}")
+    if m < 2 or (m % 2) != 0 or m >= n:
+        raise ValueError(f"联赛阶段/瑞士轮场次必须为 2..{n-2} 的偶数，实际为 {m}")
+
+    # Step 1: Build `m` edge-disjoint 1-factors (perfect matchings) via Berger circle method.
+    ring = list(range(1, n))
+    factors = []
+    half = (n - 2) // 2
+    for _ in range(m):
+        adj = {}
+        a, b = ring[0], n
+        adj[a] = b
+        adj[b] = a
+        for k in range(1, half + 1):
+            u, v = ring[k], ring[n - 1 - k]
+            adj[u] = v
+            adj[v] = u
+        factors.append(adj)
+        ring = [ring[-1]] + ring[:-1]
+
+    # Step 2: Pair consecutive 1-factors (F_{2j}, F_{2j+1}). Their union is a disjoint union of
+    # even cycles alternating edges from F_{2j} and F_{2j+1}. Directing each cycle consistently
+    # gives every team EXACTLY 1 home and 1 away match per pair of matchdays!
+    cftp_items = []
+    for pair_idx in range(0, m, 2):
+        f_a = factors[pair_idx]
+        f_b = factors[pair_idx + 1]
+        out_a = {}
+        out_b = {}
+        visited = set()
+        for start in range(1, n + 1):
+            if start in visited:
+                continue
+            cur = start
+            use_a = True
+            while True:
+                visited.add(cur)
+                nxt = f_a[cur] if use_a else f_b[cur]
+                if use_a:
+                    out_a[cur] = nxt
+                    out_a[nxt] = -cur
+                else:
+                    out_b[cur] = nxt
+                    out_b[nxt] = -cur
+                cur = nxt
+                use_a = not use_a
+                if cur == start and use_a:
+                    break
+        for pairings in (out_a, out_b):
+            rec_fields = [_cint(f"t{t_idx:03d}", pairings[t_idx]) for t_idx in range(1, n + 1)]
+            cftp_items.append(_litem(dbc_codec.TYPE_RECORD, rec_fields))
+    return cftp_items
+
+
 def _build_knockout_rounds_and_fxds(teams: int, start_dt: datetime.date, end_dt: datetime.date,
                                     season_start_dt: datetime.date, subs_rule_enum: int = 67,
-                                    two_legged_semis: bool = False, two_legged_all_except_final: bool = False,
+                                    two_legged_semis: bool = False, two_legged_quarters: bool = False,
+                                    two_legged_all_except_final: bool = False,
+                                    two_legged_final: bool = False,
                                     extra_time_penalties: bool = True, round_dates: list = None,
-                                    final_neutral: bool = True) -> tuple:
-    """Build standard FM27 knockout `rnds` and companion `fxds` list for power-of-2 brackets (2..128)."""
-    rem_list = []
-    rem = int(teams)
-    while rem >= 2:
-        rem_list.append(rem)
-        rem //= 2
-    stgn_by_rem = {2: 20, 4: 18, 8: 17, 16: 16, 32: 6, 64: 5, 128: 4}
-    num_r = len(rem_list)
-    custom_rd = round_dates or []
-    mtrl_dec = 3 if extra_time_penalties else 2
+                                    final_neutral: bool = True,
+                                    third_place_playoff: bool = False,
+                                    entry_rounds: list = None) -> tuple:
+    """Build FM27 knockout `rnds` and companion `fxds` list.
 
+    Supports:
+      - Standard power-of-2 brackets (2..128)
+      - Staggered team entry rounds (`entry_rounds`: list of `{"teams": N, "new_teams": M, "legs": 1|2, "stage_name_id": int}`)
+      - Two-legged QF / SF / all-except-final / final
+      - Official 3rd-Place Playoff (`stnm=19`, `nrdw`/`nrdl` wired from Semi-Final as in World Cup 2026)
+    """
+    stgn_by_rem = {2: 20, 4: 18, 8: 17, 16: 16, 32: 6, 64: 5, 128: 4}
+    mtrl_dec = 3 if extra_time_penalties else 2
+    custom_rd = round_dates or []
+
+    # Build round specs: list of dicts {ntms, nmxt, legs, stgn_id, is_final, is_third_place}
+    round_specs = []
+    if entry_rounds:
+        alive = 0
+        for er_idx, er in enumerate(entry_rounds):
+            r_teams = int(er["teams"])
+            r_new = int(er.get("new_teams", r_teams if er_idx == 0 else 0))
+            if alive + r_new != r_teams:
+                raise ValueError(
+                    f"entry_rounds[{er_idx}] 队数不守恒：晋级队({alive}) + 新加入({r_new}) != 本轮总队数({r_teams})"
+                )
+            if r_teams < 2 or (r_teams % 2) != 0:
+                raise ValueError(f"entry_rounds[{er_idx}] 本轮队数必须为 >=2 的偶数，实际为 {r_teams}")
+            is_final = (r_teams == 2 and er_idx == len(entry_rounds) - 1)
+            default_legs = 2 if (
+                (is_final and two_legged_final)
+                or (not is_final and (two_legged_all_except_final or (two_legged_semis and r_teams == 4) or (two_legged_quarters and r_teams == 8)))
+            ) else 1
+            r_legs = int(er.get("legs", default_legs))
+            # Pick distinct stage name IDs (4=Qual, 5=Prelim, 6=1st Round, 7=2nd, 8=3rd, 9=4th, 16=R16, 17=QF, 18=SF, 20=Final)
+            stgn_id = int(er["stage_name_id"]) if er.get("stage_name_id") is not None else (6 + er_idx)
+            round_specs.append({
+                "ntms": r_teams,
+                "nmxt": r_new,
+                "legs": r_legs,
+                "stgn_id": stgn_id,
+                "is_final": is_final,
+                "is_third_place": False,
+            })
+            alive = r_teams // 2
+        # Auto-complete remaining knockout rounds down to Final if entry_rounds stopped above 2 teams
+        while alive >= 2:
+            if (alive % 2) != 0:
+                raise ValueError(f"entry_rounds 结束后剩余 {alive} 队，无法继续两两淘汰到决赛")
+            is_final = (alive == 2)
+            r_legs = 2 if (
+                (is_final and two_legged_final)
+                or (not is_final and (two_legged_all_except_final or (two_legged_semis and alive == 4) or (two_legged_quarters and alive == 8)))
+            ) else 1
+            stgn_id = stgn_by_rem.get(alive, 6 + len(round_specs))
+            # Avoid duplicate stgn_id collisions with earlier entry rounds
+            used_stgn = {rs["stgn_id"] for rs in round_specs}
+            while stgn_id in used_stgn and stgn_id not in (17, 18, 20):
+                stgn_id += 1
+            round_specs.append({
+                "ntms": alive,
+                "nmxt": 0,
+                "legs": r_legs,
+                "stgn_id": stgn_id,
+                "is_final": is_final,
+                "is_third_place": False,
+            })
+            alive //= 2
+    else:
+        rem = int(teams)
+        rem_list = []
+        while rem >= 2:
+            rem_list.append(rem)
+            rem //= 2
+        for r_idx, r_teams in enumerate(rem_list):
+            is_final = (r_teams == 2)
+            r_legs = 2 if (
+                (is_final and two_legged_final)
+                or (not is_final and (two_legged_all_except_final or (two_legged_semis and r_teams == 4) or (two_legged_quarters and r_teams == 8)))
+            ) else 1
+            round_specs.append({
+                "ntms": r_teams,
+                "nmxt": int(teams) if r_idx == 0 else 0,
+                "legs": r_legs,
+                "stgn_id": stgn_by_rem.get(r_teams, 6 + r_idx),
+                "is_final": is_final,
+                "is_third_place": False,
+            })
+
+    # Insert official 3rd-Place Playoff (stnm=19) between Semi-Final and Final when requested
+    has_third = bool(third_place_playoff and len(round_specs) >= 2 and round_specs[-2]["ntms"] == 4 and round_specs[-1]["ntms"] == 2)
+    if has_third:
+        round_specs.insert(len(round_specs) - 1, {
+            "ntms": 2,
+            "nmxt": 0,
+            "legs": 1,
+            "stgn_id": 19,  # Third Place Playoff (official World Cup 2026)
+            "is_final": False,
+            "is_third_place": True,
+        })
+
+    num_r = len(round_specs)
     rounds = []
     fxds = []
     prev_stgn = None
-    for r_idx, r_teams in enumerate(rem_list):
-        stgn_id = stgn_by_rem.get(r_teams, 6 + r_idx)
-        is_final = (r_teams == 2)
-        legs = 2 if (not is_final and (two_legged_all_except_final or (two_legged_semis and r_teams == 4))) else 1
+    final_dt_ref = None
+    for r_idx, rs in enumerate(round_specs):
+        r_teams = rs["ntms"]
+        r_new = rs["nmxt"]
+        legs = rs["legs"]
+        stgn_id = rs["stgn_id"]
+        is_final = rs["is_final"]
+        is_third = rs["is_third_place"]
 
         if r_idx < len(custom_rd):
             entry = custom_rd[r_idx]
@@ -358,10 +573,19 @@ def _build_knockout_rounds_and_fxds(teams: int, start_dt: datetime.date, end_dt:
                 r_dt = datetime.date.fromisoformat(entry if isinstance(entry, str) else entry[0])
                 r1_dt = r_dt - datetime.timedelta(days=7)
         else:
-            frac = (r_idx + 1) / (num_r + 0.35)
-            r_dt = _interpolate_date(start_dt, end_dt, frac)
-            gap = max(3, min(7, max(1, (end_dt - start_dt).days // max(1, num_r * 2))))
-            r1_dt = r_dt - datetime.timedelta(days=gap)
+            if is_third:
+                # Schedule 3rd-place playoff 1 day before Final
+                final_dt_ref = _interpolate_date(start_dt, end_dt, (num_r) / (num_r + 0.35))
+                r_dt = final_dt_ref - datetime.timedelta(days=1)
+                r1_dt = r_dt
+            elif is_final and final_dt_ref is not None:
+                r_dt = final_dt_ref
+                r1_dt = r_dt - datetime.timedelta(days=7)
+            else:
+                frac = (r_idx + 1) / (num_r + 0.35)
+                r_dt = _interpolate_date(start_dt, end_dt, frac)
+                gap = max(3, min(7, max(1, (end_dt - start_dt).days // max(1, num_r * 2))))
+                r1_dt = r_dt - datetime.timedelta(days=gap)
         rd_d, rd_m, rd_y = _to_base2000(r_dt, season_start_dt)
 
         if prev_stgn is None:
@@ -429,7 +653,7 @@ def _build_knockout_rounds_and_fxds(teams: int, start_dt: datetime.date, end_dt:
                 _fld("hidl", dbc_codec.TYPE_U8, 100),
                 _fld("lwdl", dbc_codec.TYPE_U8, 100),
                 _cint("mnsn", stgn_id),
-                _fld("dyow", dbc_codec.TYPE_U8, 1 if is_final else 4),
+                _fld("dyow", dbc_codec.TYPE_U8, 7 if is_third else (1 if is_final else 4)),
                 _fld("dyom", dbc_codec.TYPE_U8, rd_d),
                 _fld("mont", dbc_codec.TYPE_U8, rd_m),
                 _fld("year", dbc_codec.TYPE_U16, rd_y),
@@ -441,17 +665,44 @@ def _build_knockout_rounds_and_fxds(teams: int, start_dt: datetime.date, end_dt:
             _cint("nmmt", r_teams // 2),
             _fld("drdt", dbc_codec.TYPE_RECORD, drdt),
             _fld("date", dbc_codec.TYPE_RECORD, date_rec),
-            _cint("nmxt", int(teams) if r_idx == 0 else 0),
+            _cint("nmxt", r_new),
             _cint("nmlg", legs),
-            _fld("strl", dbc_codec.TYPE_U8, 2 if (is_final and final_neutral) else 1),
+            _fld("strl", dbc_codec.TYPE_U8, 2 if ((is_final or is_third) and final_neutral) else 1),
             _cint("subr", subs_rule_enum),
             _fld("nmrp", dbc_codec.TYPE_U8, 0),
         ]
         if dat2_rec is not None:
             rnd_fields.append(_fld("dat2", dbc_codec.TYPE_RECORD, dat2_rec))
+        # Official World Cup 2026 next-round routing (`nrdw`/`nrdl`) & rankings (`wrnk`/`lrnk`) for 3rd-place playoff
+        if has_third:
+            sf_idx = num_r - 3
+            third_idx = num_r - 2
+            final_idx = num_r - 1
+            if r_idx == sf_idx:
+                rnd_fields.extend([
+                    _cint("nrdw", final_idx),
+                    _cint("nrdl", third_idx),
+                    _fld("wrnk", dbc_codec.TYPE_RECORD, [_cint("crk ", 0), _cint("hgrk", 0), _cint("lwrk", 1)]),
+                    _fld("lrnk", dbc_codec.TYPE_RECORD, [_cint("crk ", 2), _cint("hgrk", 2), _cint("lwrk", 3)]),
+                ])
+            elif r_idx == third_idx:
+                rnd_fields.extend([
+                    _cint("nrdw", -1),
+                    _cint("nrdl", -1),
+                    _fld("wrnk", dbc_codec.TYPE_RECORD, [_cint("crk ", 2)]),
+                    _fld("lrnk", dbc_codec.TYPE_RECORD, [_cint("crk ", 3)]),
+                ])
+            elif r_idx == final_idx:
+                rnd_fields.extend([
+                    _cint("nrdw", -1),
+                    _cint("nrdl", -1),
+                    _fld("wrnk", dbc_codec.TYPE_RECORD, [_cint("crk ", 0)]),
+                    _fld("lrnk", dbc_codec.TYPE_RECORD, [_cint("crk ", 1)]),
+                ])
         rounds.append(_litem(dbc_codec.TYPE_RECORD, rnd_fields))
-        prev_stgn = stgn_id
-    return rounds, fxds, (stgn_by_rem.get(rem_list[0], 6) if rem_list else 20)
+        if not is_third:
+            prev_stgn = stgn_id
+    return rounds, fxds, (round_specs[0]["stgn_id"] if round_specs else 20)
 
 
 class LeagueRuleBuilder:
@@ -473,6 +724,7 @@ class LeagueRuleBuilder:
     STAGE_ID_PLUP = 0x706C7570  # 'plup' = 1886548076
     STAGE_ID_PLDN = 0x706C646E  # 'pldn' = 1919709292
     STAGE_ID_CHPL = 0x6368706C  # 'chpl' = 1667788908
+    STAGE_ID_RELE = 0x72656C65  # 'rele' = 1919249509 (official Bundesliga relegation playoff stage ID)
     STAGE_ID_GRPU = 0x67727075  # 'grpu' = 1735553141
     STAGE_ID_CUP  = 0x63757020  # 'cup ' = 1668640800
 
@@ -529,9 +781,17 @@ class LeagueRuleBuilder:
 
     def add_fixture_rule(self, subs_used: int = 5, subs_bench: int = 9,
                          max_foreign_match: int = None, max_foreign_starting11: int = None,
-                         max_foreign_squad: int = None,
+                         max_foreign_squad: int = None, max_non_eu_squad: int = None,
+                         max_foreign_gks_squad: int = None, max_foreign_gks_match: int = None,
+                         max_foreign_per_season: int = None,
                          min_u21_match: int = None, min_u21_first11: int = None,
-                         min_homegrown_squad: int = None, max_squad_size: int = None) -> int:
+                         min_u23_match: int = None, min_u23_first11: int = None,
+                         min_u23_national_match: int = None, min_u23_national_first11: int = None,
+                         min_homegrown_squad: int = None, min_homegrown_club: int = None,
+                         max_loan_match: int = None, max_loan_squad: int = None,
+                         min_gks_squad: int = None, max_squad_size: int = None,
+                         annual_wage_cap: int = None, foreign_wage_cap: int = None,
+                         custom_sqsr: list = None) -> int:
         idx = len(self.fixture_rules)
         self.fixture_rules.append({
             "subs_used": subs_used,
@@ -539,22 +799,46 @@ class LeagueRuleBuilder:
             "max_foreign_match": max_foreign_match,
             "max_foreign_starting11": max_foreign_starting11,
             "max_foreign_squad": max_foreign_squad,
+            "max_non_eu_squad": max_non_eu_squad,
+            "max_foreign_gks_squad": max_foreign_gks_squad,
+            "max_foreign_gks_match": max_foreign_gks_match,
+            "max_foreign_per_season": max_foreign_per_season,
             "min_u21_match": min_u21_match,
             "min_u21_first11": min_u21_first11,
+            "min_u23_match": min_u23_match,
+            "min_u23_first11": min_u23_first11,
+            "min_u23_national_match": min_u23_national_match,
+            "min_u23_national_first11": min_u23_national_first11,
             "min_homegrown_squad": min_homegrown_squad,
+            "min_homegrown_club": min_homegrown_club,
+            "max_loan_match": max_loan_match,
+            "max_loan_squad": max_loan_squad,
+            "min_gks_squad": min_gks_squad,
             "max_squad_size": max_squad_size,
+            "annual_wage_cap": annual_wage_cap,
+            "foreign_wage_cap": foreign_wage_cap,
+            "custom_sqsr": list(custom_sqsr or []),
         })
         return idx
 
     def add_division(self, comp, level: int, teams: int, rounds: int = 2,
                      promotion_places: int = 0, relegation_places: int = 0,
                      promotion_playoff_teams: int = 0, relegation_playoff_teams: int = 0,
+                     relegation_playoff_places: int = 0,
+                     relegation_playoff_two_legged: bool = True,
                      playoff_two_legged_semis: bool = True,
+                     playoff_two_legged_final: bool = False,
+                     playoff_final_neutral: bool = True,
                      split_groups: list = None,
                      sub_divisions: list = None,
-                     points_win: int = 3, points_draw: int = 1,
+                     points_win: int = 3, points_draw: int = 1, points_loss: int = 0,
+                     admin_points_deduction: int = None,
+                     points_deductions: list = None,
                      tiebreakers: list = None,
                      prize_money: list = None,
+                     win_prize_money: int = None,
+                     draw_prize_money: int = None,
+                     appearance_money: int = None,
                      fixture_rule_index: int = 0,
                      start_date: str = None, end_date: str = None,
                      subs_rule_enum: int = 61,
@@ -562,6 +846,19 @@ class LeagueRuleBuilder:
                      match_days: list = None):
         comp_uid = fm27_db_index.resolve_uid("comp", comp)
         lower_uid = fm27_db_index.resolve_uid("comp", lower_comp) if lower_comp is not None else None
+        # Backward-compat alias: if caller passed relegation_playoff_teams without relegation_playoff_places
+        rel_po_places = int(relegation_playoff_places or 0)
+        if rel_po_places == 0 and relegation_playoff_teams:
+            rel_po_places = max(1, int(relegation_playoff_teams) // 2)
+        norm_deductions = []
+        for pd in (points_deductions or []):
+            club_uid = fm27_db_index.resolve_uid("club", pd.get("club_id", pd.get("club")))
+            norm_deductions.append({
+                "club_uid": club_uid,
+                "points": int(pd["points"]),
+                "year": int(pd.get("year", self.start_dt.year)),
+                "reason": int(pd.get("reason", 5)),
+            })
         norm_subs = []
         for sd in (sub_divisions or []):
             sd_uid = fm27_db_index.resolve_uid("comp", sd["comp"])
@@ -586,13 +883,23 @@ class LeagueRuleBuilder:
             "relegation_places": relegation_places,
             "promotion_playoff_teams": promotion_playoff_teams,
             "relegation_playoff_teams": relegation_playoff_teams,
+            "relegation_playoff_places": rel_po_places,
+            "relegation_playoff_two_legged": bool(relegation_playoff_two_legged),
             "playoff_two_legged_semis": playoff_two_legged_semis,
+            "playoff_two_legged_final": bool(playoff_two_legged_final),
+            "playoff_final_neutral": bool(playoff_final_neutral),
             "split_groups": split_groups or [],
             "sub_divisions": norm_subs,
-            "points_win": points_win,
-            "points_draw": points_draw,
-            "tiebreakers": tiebreakers or [3, 0, 1],  # H2H, GD, GF
+            "points_win": int(points_win),
+            "points_draw": int(points_draw),
+            "points_loss": int(points_loss),
+            "admin_points_deduction": admin_points_deduction,
+            "points_deductions": norm_deductions,
+            "tiebreakers": _resolve_tiebreakers(tiebreakers),
             "prize_money": prize_money or [],
+            "win_prize_money": win_prize_money,
+            "draw_prize_money": draw_prize_money,
+            "appearance_money": appearance_money,
             "fixture_rule_index": fixture_rule_index,
             "start_date": start_date or self.season_start,
             "end_date": end_date or self.season_end,
@@ -602,24 +909,40 @@ class LeagueRuleBuilder:
         })
 
     def add_cup(self, comp, teams: int = 32, cup_type: int = 2,
-                two_legged_semis: bool = False, extra_time_penalties: bool = True,
+                two_legged_semis: bool = False, two_legged_quarters: bool = False,
+                two_legged_all_except_final: bool = False, two_legged_final: bool = False,
+                extra_time_penalties: bool = True,
+                third_place_playoff: bool = False,
+                final_neutral: bool = True,
                 fixture_rule_index: int = 0, start_date: str = None, end_date: str = None,
                 subs_rule_enum: int = 67, source_divisions: list = None,
-                round_dates: list = None):
+                round_dates: list = None, entry_rounds: list = None):
         comp_uid = fm27_db_index.resolve_uid("comp", comp)
         src_uids = [fm27_db_index.resolve_uid("comp", c) for c in (source_divisions or [])]
+        norm_er = []
+        for er in (entry_rounds or []):
+            er_copy = dict(er)
+            if er.get("source_divisions"):
+                er_copy["source_div_uids"] = [fm27_db_index.resolve_uid("comp", c) for c in er["source_divisions"]]
+            norm_er.append(er_copy)
         self.cups.append({
             "comp_uid": comp_uid,
             "teams": teams,
             "cup_type": cup_type,
-            "two_legged_semis": two_legged_semis,
-            "extra_time_penalties": extra_time_penalties,
+            "two_legged_semis": bool(two_legged_semis),
+            "two_legged_quarters": bool(two_legged_quarters),
+            "two_legged_all_except_final": bool(two_legged_all_except_final),
+            "two_legged_final": bool(two_legged_final),
+            "extra_time_penalties": bool(extra_time_penalties),
+            "third_place_playoff": bool(third_place_playoff),
+            "final_neutral": bool(final_neutral),
             "fixture_rule_index": fixture_rule_index,
             "start_date": start_date or self.season_start,
             "end_date": end_date or self.season_end,
             "subs_rule_enum": subs_rule_enum,
             "source_div_uids": src_uids,
-            "round_dates": round_dates or [],  # optional explicit ISO dates per round (or [leg1, leg2] for 2-legged)
+            "round_dates": round_dates or [],
+            "entry_rounds": norm_er,
         })
 
     def _season_dtrn(self) -> list:
@@ -644,32 +967,68 @@ class LeagueRuleBuilder:
         return 2000 if month >= self.update_month else 2001
 
     def _build_fxrl_entry(self, fr: dict, comp_uid: int, level: int = None) -> list:
-        """Build a real FM27 `fxrl` fixture-rule entry matching Cyprus's verified layout."""
+        """Build an official FM27 `fxrl` fixture-rule entry verified against Editor 27 enums & sicomps.
+
+        `cmty` (compare_type): -1 = At Most (<=), 0 = Equal To (==), 1 = At Least (>=).
+        """
+        def _sq(rule_type: int, cmty: int, value: int = None, cash: int = None) -> dict:
+            fields = [
+                _cint("cmty", cmty),
+                _cint("type", rule_type),
+            ]
+            if cash is not None:
+                fields.extend(_cash_rec(cash))
+            else:
+                fields.append(_cint("valu", int(value)))
+            return _litem(dbc_codec.TYPE_RECORD, fields)
+
+        # Match-day squad / starting-11 rules (`sqsr`)
+        match_specs = [
+            ("max_foreign_starting11", 398, -1),    # all_foreign_players_in_starting_11
+            ("max_foreign_match", 4, -1),           # all_foreign_players_in_match_squad
+            ("max_foreign_gks_match", 213, -1),     # all_foreign_gks_in_match_squad
+            ("max_loan_match", 62, -1),             # loan_players_in_match_squad
+            ("min_u21_match", 16, 1),               # under_21_players_in_match_squad
+            ("min_u21_first11", 121, 1),            # under_21_players_in_starting_11
+            ("min_u23_match", 23, 1),               # under_23_players_in_match_squad
+            ("min_u23_first11", 122, 1),            # under_23_players_in_starting_11
+            ("min_u23_national_match", 105, 1),     # under_23_national_players_in_match_squad
+            ("min_u23_national_first11", 319, 1),   # under_23_national_players_in_starting_11
+        ]
         sqsr = []
-        if fr.get("max_foreign_starting11") is not None:
-            sqsr.append(_litem(dbc_codec.TYPE_RECORD, [
-                _fld("cmty", dbc_codec.TYPE_U8, 255),
-                _cint("type", 398),  # all_foreign_players_in_starting_11
-                _cint("valu", fr["max_foreign_starting11"]),
-            ]))
-        if fr.get("max_foreign_match") is not None:
-            sqsr.append(_litem(dbc_codec.TYPE_RECORD, [
-                _fld("cmty", dbc_codec.TYPE_U8, 255),
-                _cint("type", 4),    # all_foreign_players_in_match_squad
-                _cint("valu", fr["max_foreign_match"]),
-            ]))
-        if fr.get("min_u21_match") is not None:
-            sqsr.append(_litem(dbc_codec.TYPE_RECORD, [
-                _fld("cmty", dbc_codec.TYPE_U8, 255),
-                _cint("type", 16),   # under_21_players_in_match_squad
-                _cint("valu", fr["min_u21_match"]),
-            ]))
-        if fr.get("min_u21_first11") is not None:
-            sqsr.append(_litem(dbc_codec.TYPE_RECORD, [
-                _fld("cmty", dbc_codec.TYPE_U8, 255),
-                _cint("type", 121),  # under_21_players_in_starting_11
-                _cint("valu", fr["min_u21_first11"]),
-            ]))
+        for key, rid, cmty in match_specs:
+            if fr.get(key) is not None:
+                sqsr.append(_sq(rid, cmty, value=fr[key]))
+
+        # Overall / registered squad rules (`reg_rules`)
+        squad_specs = [
+            ("max_foreign_squad", 21, -1),          # all_foreign_players_in_squad
+            ("max_non_eu_squad", 18, -1),           # non_eu_players_in_squad
+            ("max_foreign_gks_squad", 40, -1),      # all_foreign_gks_in_squad
+            ("max_foreign_per_season", 350, -1),    # foreign_players_registered_per_season
+            ("max_loan_squad", 13, -1),             # loan_players_in_squad
+            ("min_homegrown_squad", 39, 1),         # homegrown_players_15_21_from_nation
+            ("min_homegrown_club", 38, 1),          # homegrown_players_15_21_from_club
+            ("min_gks_squad", 87, 1),               # goalkeepers_in_squad
+        ]
+        reg_rules = []
+        for key, rid, cmty in squad_specs:
+            if fr.get(key) is not None:
+                reg_rules.append(_sq(rid, cmty, value=fr[key]))
+        if fr.get("annual_wage_cap") is not None:
+            reg_rules.append(_sq(0, -1, cash=fr["annual_wage_cap"]))
+        if fr.get("foreign_wage_cap") is not None:
+            reg_rules.append(_sq(93, -1, cash=fr["foreign_wage_cap"]))
+
+        cmp_map = {"max": -1, "less_than": -1, "<=": -1, "eq": 0, "equal": 0, "==": 0, "min": 1, "more_than": 1, ">=": 1}
+        for c_item in fr.get("custom_sqsr") or []:
+            cmty_raw = c_item.get("compare", c_item.get("cmty", -1))
+            cmty = cmp_map.get(str(cmty_raw).lower(), int(cmty_raw) if isinstance(cmty_raw, int) else -1)
+            entry = _sq(int(c_item["type"]), cmty, value=c_item.get("value"), cash=c_item.get("cash"))
+            if c_item.get("scope") == "squad":
+                reg_rules.append(entry)
+            else:
+                sqsr.append(entry)
 
         rec = []
         if level is not None:
@@ -682,21 +1041,8 @@ class LeagueRuleBuilder:
             _fld("sqsr", dbc_codec.TYPE_LIST, sqsr),
         ])
 
-        # Squad registration rules (snrp) when max_squad_size or max_foreign_squad is set
-        if level is not None and (fr.get("max_squad_size") or fr.get("max_foreign_squad")):
-            reg_rules = []
-            if fr.get("max_foreign_squad") is not None:
-                reg_rules.append(_litem(dbc_codec.TYPE_RECORD, [
-                    _fld("cmty", dbc_codec.TYPE_U8, 255),
-                    _cint("type", 21),  # all_foreign_players_in_squad
-                    _cint("valu", fr["max_foreign_squad"]),
-                ]))
-            if fr.get("min_homegrown_squad") is not None:
-                reg_rules.append(_litem(dbc_codec.TYPE_RECORD, [
-                    _fld("cmty", dbc_codec.TYPE_U8, 255),
-                    _cint("type", 39),  # homegrown_players_15_21_from_nation
-                    _cint("valu", fr["min_homegrown_squad"]),
-                ]))
+        # Squad registration rules (snrp) when max_squad_size or any squad registration rule is set
+        if level is not None and (fr.get("max_squad_size") is not None or reg_rules):
             sdtr = []
             for tw in self.transfer_windows:
                 sd, sm = _parse_mmdd(tw["start"])
@@ -882,8 +1228,9 @@ class LeagueRuleBuilder:
             trwi.append(_litem(dbc_codec.TYPE_RECORD, tw_fields))
 
         y_limit = int(self.discipline.get("yellow_limit", 5))
-        # Official DcSq enum IDs: 2->6 (2,4,6), 3->2 (3,6,9), 4->14 (4,8,12,16), 5->21 (4,7,10,13 fallback)
-        y_sequ = {2: 6, 3: 2, 4: 14}.get(y_limit, 21)
+        # Official DcSq enum IDs (verified from enums.xml):
+        # 2->6 (2,4,6), 3->2 (3,6,9), 4->14 (4,8,12,16), 5->3 (5,10,15)
+        y_sequ = {2: 6, 3: 2, 4: 14, 5: 3}.get(y_limit, 3)
         nation_fields = [
             _fld("ftye", dbc_codec.TYPE_U8, 4),
             _cint("nati", self.nation_uid),
@@ -1373,15 +1720,23 @@ class LeagueRuleBuilder:
                 stages.append(_litem(dbc_codec.TYPE_RECORD, s2))
 
             else:
-                # Single-stage league (with optional Promotion Playoff Stage 1 'chpl')
+                # Single-stage league (with optional Promotion Playoff 'chpl' and/or Cross-Tier Relegation Playoff 'rele')
                 playoff_n = int(div.get("promotion_playoff_teams") or 0)
                 has_promo_playoff = (playoff_n >= 2 and upper_uid is not None)
+                rel_po_places = int(div.get("relegation_playoff_places") or 0)
+                has_releg_playoff = (rel_po_places >= 1 and lower_uid is not None)
+                # Check if upper division hosts a cross-tier relegation playoff pulling from this division
+                upper_div_rec = divs_sorted[idx - 1] if idx > 0 else None
+                upper_rel_po = int(upper_div_rec.get("relegation_playoff_places") or 0) if upper_div_rec else 0
+                feeds_upper_releg_po = (upper_rel_po >= 1 and upper_uid is not None and not has_promo_playoff)
+
                 if has_promo_playoff:
                     # Snap playoff_n to power of 2 (2, 4, 8)
                     p2 = 2
                     while p2 * 2 <= playoff_n and p2 < 8:
                         p2 *= 2
                     playoff_n = p2
+                if has_promo_playoff or has_releg_playoff:
                     reg_end_dt = d_end - datetime.timedelta(days=14)
                     po_start_dt = reg_end_dt + datetime.timedelta(days=4)
                 else:
@@ -1425,8 +1780,35 @@ class LeagueRuleBuilder:
                     _fld("tvty", dbc_codec.TYPE_U8, 2),
                     _fld("ttac", dbc_codec.TYPE_BOOL, True),
                 ]
+                # Official custom points (pwin / pdrw / pdef), admin deduction (pdad), per-club deductions (ptsd)
+                if div["points_win"] != 3 or div["points_draw"] != 1 or div["points_loss"] != 0:
+                    s0.append(_cint("pwin", div["points_win"]))
+                    s0.append(_cint("pdrw", div["points_draw"]))
+                    s0.append(_cint("pdef", div["points_loss"]))
+                if div.get("admin_points_deduction") is not None:
+                    s0.append(_cint("pdad", int(div["admin_points_deduction"])))
+                if div.get("points_deductions"):
+                    ptsd_items = [
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("team", dbc_codec.TYPE_RECORD, _team_ref(pd["club_uid"])),
+                            _cint("year", pd["year"]),
+                            _cint("pots", pd["points"]),
+                            _cint("reas", pd["reason"]),
+                        ])
+                        for pd in div["points_deductions"]
+                    ]
+                    s0.append(_fld("ptsd", dbc_codec.TYPE_LIST, ptsd_items))
+                # Official per-win / per-draw / appearance / position prize money
+                if div.get("win_prize_money") is not None:
+                    s0.append(_fld("lwpz", dbc_codec.TYPE_RECORD, _cash_rec(div["win_prize_money"])))
+                if div.get("draw_prize_money") is not None:
+                    s0.append(_fld("drpz", dbc_codec.TYPE_RECORD, _cash_rec(div["draw_prize_money"])))
+                if div.get("appearance_money") is not None:
+                    s0.append(_fld("apmn", dbc_codec.TYPE_RECORD, _cash_rec(div["appearance_money"])))
                 if przm:
                     s0.append(_fld("przm", dbc_codec.TYPE_LIST, przm))
+
+                # Promotion rules (prmr + optional tppr)
                 if has_promo_playoff:
                     auto_p = int(div["promotion_places"])
                     total_p = auto_p + 1
@@ -1441,6 +1823,23 @@ class LeagueRuleBuilder:
                         _cint("mnpl", total_p),
                         _cint("mxpl", total_p),
                     ]))
+                elif feeds_upper_releg_po:
+                    # Official 2. Bundesliga -> 1. Bundesliga relegation playoff wiring (comp_ger_second_1438.dbc)
+                    auto_p = int(div["promotion_places"])
+                    upper_has_po = int(upper_div_rec.get("promotion_playoff_teams") or 0) >= 2 and idx > 1
+                    upper_rele_idx = 2 if upper_has_po else 1
+                    s0.append(_fld("tppr", dbc_codec.TYPE_RECORD, [
+                        _cint("nrpl", upper_rel_po),
+                        _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(117)),
+                        _cint("stag", upper_rele_idx),
+                        _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(upper_uid)),
+                    ]))
+                    s0.append(_fld("prmr", dbc_codec.TYPE_RECORD, [
+                        _cint("nrpl", auto_p),
+                        _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(upper_uid)),
+                        _cint("mnpl", auto_p),
+                        _cint("mxpl", auto_p + upper_rel_po),
+                    ]))
                 elif upper_uid and div["promotion_places"] > 0:
                     s0.append(_fld("prmr", dbc_codec.TYPE_RECORD, [
                         _cint("nrpl", div["promotion_places"]),
@@ -1448,7 +1847,23 @@ class LeagueRuleBuilder:
                         _cint("mnpl", div["promotion_places"]),
                         _cint("mxpl", div["promotion_places"]),
                     ]))
-                if lower_uid and div["relegation_places"] > 0:
+
+                # Relegation rules (relr + optional btpr for cross-tier relegation playoff)
+                rele_stage_idx = 2 if has_promo_playoff else 1
+                if has_releg_playoff:
+                    auto_r = int(div["relegation_places"])
+                    s0.append(_fld("btpr", dbc_codec.TYPE_RECORD, [
+                        _cint("nrpl", rel_po_places),
+                        _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(111)),
+                        _cint("stag", rele_stage_idx),
+                    ]))
+                    s0.append(_fld("relr", dbc_codec.TYPE_RECORD, [
+                        _cint("nrpl", auto_r),
+                        _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(lower_uid)),
+                        _cint("mnpl", auto_r),
+                        _cint("mxpl", auto_r + rel_po_places),
+                    ]))
+                elif lower_uid and div["relegation_places"] > 0:
                     s0.append(_fld("relr", dbc_codec.TYPE_RECORD, [
                         _cint("nrpl", div["relegation_places"]),
                         _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(lower_uid)),
@@ -1465,8 +1880,9 @@ class LeagueRuleBuilder:
                         season_start_dt=self.start_dt,
                         subs_rule_enum=div["subs_rule_enum"],
                         two_legged_semis=bool(div.get("playoff_two_legged_semis", True)),
+                        two_legged_final=bool(div.get("playoff_two_legged_final", False)),
                         extra_time_penalties=True,
-                        final_neutral=True,
+                        final_neutral=bool(div.get("playoff_final_neutral", True)),
                     )
                     comp_fxds.extend(po_fxds)
                     # Cup stages (type=0) do NOT use prmr; official FM27 (EFL Championship/League One & AFpp)
@@ -1526,6 +1942,164 @@ class LeagueRuleBuilder:
                     ]
                     stages.append(_litem(dbc_codec.TYPE_RECORD, s1_po))
 
+                if has_releg_playoff:
+                    # Official Bundesliga Cross-Tier Relegation Playoff (comp_ger_first_1437.dbc stage[1] 'rele')
+                    rele_ntms = rel_po_places * 2
+                    rele_legs = 2 if div.get("relegation_playoff_two_legged", True) else 1
+                    rele_stgn = 111
+                    r1_dt = po_start_dt + datetime.timedelta(days=2)
+                    r2_dt = d_end
+                    r1_d, r1_m, r1_y = _to_base2000(r1_dt, self.start_dt)
+                    r2_d, r2_m, r2_y = _to_base2000(r2_dt, self.start_dt)
+                    draw_dt = r1_dt - datetime.timedelta(days=2)
+                    dd_d, dd_m, dd_y = _to_base2000(draw_dt, self.start_dt)
+                    rele_drdt = [
+                        _fld("time", dbc_codec.TYPE_U16, 1200),
+                        _fld("dyow", dbc_codec.TYPE_U8, 4),
+                        _fld("dyom", dbc_codec.TYPE_U8, dd_d),
+                        _fld("mont", dbc_codec.TYPE_U8, dd_m),
+                        _fld("year", dbc_codec.TYPE_U16, dd_y),
+                    ]
+                    if rele_legs == 2:
+                        rele_date = [_fld("mtrl", dbc_codec.TYPE_U8, 0), _cint("mnsn", rele_stgn), _fld("sbsn", dbc_codec.TYPE_U8, 3)]
+                        rele_dat2 = [_fld("mtrl", dbc_codec.TYPE_U8, 3), _cint("mnsn", rele_stgn), _fld("sbsn", dbc_codec.TYPE_U8, 4)]
+                        comp_fxds.append(_litem(dbc_codec.TYPE_RECORD, [
+                            _fld("time", dbc_codec.TYPE_U16, 1930),
+                            _fld("strl", dbc_codec.TYPE_U8, 1),
+                            _fld("hidl", dbc_codec.TYPE_U8, 100),
+                            _fld("lwdl", dbc_codec.TYPE_U8, 100),
+                            _fld("dyow", dbc_codec.TYPE_U8, 5),
+                            _fld("dyom", dbc_codec.TYPE_U8, r1_d),
+                            _fld("mont", dbc_codec.TYPE_U8, r1_m),
+                            _fld("year", dbc_codec.TYPE_U16, r1_y),
+                            _cint("mnsn", rele_stgn),
+                            _fld("sbsn", dbc_codec.TYPE_U8, 3),
+                        ]))
+                        comp_fxds.append(_litem(dbc_codec.TYPE_RECORD, [
+                            _fld("time", dbc_codec.TYPE_U16, 1930),
+                            _fld("strl", dbc_codec.TYPE_U8, 1),
+                            _fld("hidl", dbc_codec.TYPE_U8, 100),
+                            _fld("lwdl", dbc_codec.TYPE_U8, 100),
+                            _fld("dyow", dbc_codec.TYPE_U8, 2),
+                            _fld("dyom", dbc_codec.TYPE_U8, r2_d),
+                            _fld("mont", dbc_codec.TYPE_U8, r2_m),
+                            _fld("year", dbc_codec.TYPE_U16, r2_y),
+                            _cint("mnsn", rele_stgn),
+                            _fld("sbsn", dbc_codec.TYPE_U8, 4),
+                        ]))
+                    else:
+                        rele_date = [_fld("mtrl", dbc_codec.TYPE_U8, 3), _cint("mnsn", rele_stgn)]
+                        rele_dat2 = None
+                        comp_fxds.append(_litem(dbc_codec.TYPE_RECORD, [
+                            _fld("time", dbc_codec.TYPE_U16, 1930),
+                            _fld("strl", dbc_codec.TYPE_U8, 1),
+                            _fld("hidl", dbc_codec.TYPE_U8, 100),
+                            _fld("lwdl", dbc_codec.TYPE_U8, 100),
+                            _fld("dyow", dbc_codec.TYPE_U8, 7),
+                            _fld("dyom", dbc_codec.TYPE_U8, r2_d),
+                            _fld("mont", dbc_codec.TYPE_U8, r2_m),
+                            _fld("year", dbc_codec.TYPE_U16, r2_y),
+                            _cint("mnsn", rele_stgn),
+                        ]))
+                    rele_rnd = [
+                        _fld("stnm", dbc_codec.TYPE_RECORD, _stgn_ref(rele_stgn)),
+                        _cint("ntms", rele_ntms),
+                        _cint("nmmt", rel_po_places),
+                        _fld("drdt", dbc_codec.TYPE_RECORD, rele_drdt),
+                        _fld("date", dbc_codec.TYPE_RECORD, rele_date),
+                        _cint("nmxt", rele_ntms),
+                        _cint("nmlg", rele_legs),
+                        _fld("strl", dbc_codec.TYPE_U8, 1 if rele_legs == 2 else 2),
+                        _cint("subr", div["subs_rule_enum"]),
+                        _fld("nmrp", dbc_codec.TYPE_U8, 0),
+                    ]
+                    if rele_dat2 is not None:
+                        rele_rnd.append(_fld("dat2", dbc_codec.TYPE_RECORD, rele_dat2))
+                    lower_auto_p = int(divs_sorted[idx + 1]["promotion_places"]) if idx + 1 < len(divs_sorted) else int(div["relegation_places"])
+                    rele_ftac = [
+                        # Upper team wins -> stays (No Fate)
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("type", dbc_codec.TYPE_U8, 52),
+                            _fld("team", dbc_codec.TYPE_U8, 0),
+                            _fld("lfte", dbc_codec.TYPE_U8, 6),
+                            _fld("srcc", dbc_codec.TYPE_BOOL, False),
+                            _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                            _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(div["comp_uid"])),
+                        ]),
+                        # Upper team loses -> Relegated (lfte=4)
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("type", dbc_codec.TYPE_U8, 52),
+                            _fld("team", dbc_codec.TYPE_U8, 1),
+                            _fld("lfte", dbc_codec.TYPE_U8, 4),
+                            _fld("srcc", dbc_codec.TYPE_BOOL, True),
+                            _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                            _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(div["comp_uid"])),
+                        ]),
+                        # Lower team wins -> Promoted (lfte=1)
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("type", dbc_codec.TYPE_U8, 52),
+                            _fld("team", dbc_codec.TYPE_U8, 0),
+                            _fld("lfte", dbc_codec.TYPE_U8, 1),
+                            _fld("srcc", dbc_codec.TYPE_BOOL, False),
+                            _fld("stag", dbc_codec.TYPE_U8, 0),
+                            _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(lower_uid)),
+                        ]),
+                        # Lower team loses -> stays in lower division (No Fate)
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("type", dbc_codec.TYPE_U8, 52),
+                            _fld("team", dbc_codec.TYPE_U8, 1),
+                            _fld("lfte", dbc_codec.TYPE_U8, 6),
+                            _fld("srcc", dbc_codec.TYPE_BOOL, False),
+                            _fld("stag", dbc_codec.TYPE_U8, 0),
+                            _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(lower_uid)),
+                        ]),
+                    ]
+                    s_rele = [
+                        _fld("id  ", dbc_codec.TYPE_U32, self.STAGE_ID_RELE),
+                        _cint("indx", rele_stage_idx),
+                        _fld("type", dbc_codec.TYPE_U8, 0),
+                        _cint("ntms", rele_ntms),
+                        _fld("strq", dbc_codec.TYPE_LIST, [
+                            _litem(dbc_codec.TYPE_RECORD, [
+                                _fld("pref", dbc_codec.TYPE_BOOL, False),
+                                _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                            ]),
+                            _litem(dbc_codec.TYPE_RECORD, [
+                                _fld("pref", dbc_codec.TYPE_BOOL, False),
+                                _fld("stag", dbc_codec.TYPE_U8, 0),
+                                _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(lower_uid)),
+                            ]),
+                        ]),
+                        _fld("tems", dbc_codec.TYPE_LIST, [
+                            _litem(dbc_codec.TYPE_RECORD, [
+                                _fld("id  ", dbc_codec.TYPE_U8, 2),
+                                _fld("stag", dbc_codec.TYPE_U8, 0),
+                                _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(111)),
+                            ]),
+                            _litem(dbc_codec.TYPE_RECORD, [
+                                _fld("id  ", dbc_codec.TYPE_U8, 2),
+                                _fld("stag", dbc_codec.TYPE_U8, 0),
+                                _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(lower_uid)),
+                                _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(117)),
+                                _fld("ncmp", dbc_codec.TYPE_RECORD, _comp_ref(div["comp_uid"])),
+                            ]),
+                            _litem(dbc_codec.TYPE_RECORD, [
+                                _fld("id  ", dbc_codec.TYPE_U8, 3),
+                                _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(lower_uid)),
+                                _cint("nprt", lower_auto_p),
+                                _cint("nplt", rel_po_places),
+                            ]),
+                        ]),
+                        _fld("stnm", dbc_codec.TYPE_RECORD, _stgn_ref(111)),
+                        _fld("srnd", dbc_codec.TYPE_RECORD, [
+                            _cint("subr", div["subs_rule_enum"]),
+                            _fld("prio", dbc_codec.TYPE_U8, 4),
+                        ]),
+                        _fld("rnds", dbc_codec.TYPE_LIST, [_litem(dbc_codec.TYPE_RECORD, rele_rnd)]),
+                        _fld("ftac", dbc_codec.TYPE_LIST, rele_ftac),
+                    ]
+                    stages.append(_litem(dbc_codec.TYPE_RECORD, s_rele))
+
             comp_rec = [
                 _fld("ftye", dbc_codec.TYPE_U8, 1),
                 _fld("vers", dbc_codec.TYPE_U16, 999),
@@ -1576,9 +2150,28 @@ class LeagueRuleBuilder:
                 _cint("levl", in_lvl),
             ]))
 
-        # Domestic Cups (ftye=1, type=2, stage type=0!)
+        # Domestic Cups (ftye=1, type=2, stage type=0; supports staggered entry_rounds + 3rd-place playoff!)
         for cup in self.cups:
-            src_uids = cup["source_div_uids"] or [d["comp_uid"] for d in reversed(divs_sorted)]
+            entry_rounds = cup.get("entry_rounds") or []
+            if entry_rounds:
+                # Collect source divisions in staggered entry order (lowest tier enters first -> highest enters last)
+                ordered_src = []
+                for er in entry_rounds:
+                    for suid in er.get("source_div_uids", []):
+                        if suid not in ordered_src:
+                            ordered_src.append(suid)
+                src_uids = ordered_src or cup["source_div_uids"] or [d["comp_uid"] for d in reversed(divs_sorted)]
+                cup_teams = sum(int(er.get("new_teams", er["teams"] if i == 0 else 0)) for i, er in enumerate(entry_rounds))
+            else:
+                src_uids = cup["source_div_uids"] or [d["comp_uid"] for d in reversed(divs_sorted)]
+                avail_teams = sum(d["teams"] for d in divs_sorted if d["comp_uid"] in src_uids)
+                cup_teams = cup["teams"]
+                if avail_teams > 0 and cup_teams > avail_teams:
+                    p2 = 1
+                    while p2 * 2 <= avail_teams:
+                        p2 *= 2
+                    cup_teams = p2
+
             tems = [
                 _litem(dbc_codec.TYPE_RECORD, [
                     _fld("id  ", dbc_codec.TYPE_U8, 1),
@@ -1588,139 +2181,25 @@ class LeagueRuleBuilder:
                 ])
                 for s_idx, suid in enumerate(src_uids)
             ]
-            # Calculate available team count from source divisions if not explicitly smaller
-            avail_teams = sum(d["teams"] for d in divs_sorted if d["comp_uid"] in src_uids)
-            cup_teams = cup["teams"]
-            if avail_teams > 0 and cup_teams > avail_teams:
-                # Snap down to largest power of 2 <= avail_teams so Cup never runs short of teams
-                p2 = 1
-                while p2 * 2 <= avail_teams:
-                    p2 *= 2
-                cup_teams = p2
-
-            # Stage name IDs for knockout rounds from final backwards
-            # 20=Final, 18=Semi Final, 17=Quarter Final, 7=2nd Round, 6=1st Round, 5=Qual Round
-            rem_list = []
-            rem = cup_teams
-            while rem >= 2:
-                rem_list.append(rem)
-                rem //= 2
-            stgn_by_rem = {2: 20, 4: 18, 8: 17, 16: 7, 32: 6, 64: 5, 128: 4}
 
             c_start = datetime.date.fromisoformat(cup["start_date"]) + datetime.timedelta(days=21)
             c_end = datetime.date.fromisoformat(cup["end_date"])
-            num_r = len(rem_list)
-            custom_rd = cup.get("round_dates") or []
-
-            rounds = []
-            fxds = []
-            prev_stgn = None
-            for r_idx, r_teams in enumerate(rem_list):
-                stgn_id = stgn_by_rem.get(r_teams, 6 + r_idx)
-                legs = 2 if (cup["two_legged_semis"] and r_teams == 4) else 1
-                is_final = (r_teams == 2)
-                if r_idx < len(custom_rd):
-                    entry = custom_rd[r_idx]
-                    if isinstance(entry, list) and len(entry) >= 2:
-                        r1_dt = datetime.date.fromisoformat(entry[0])
-                        r_dt = datetime.date.fromisoformat(entry[1])
-                    else:
-                        r_dt = datetime.date.fromisoformat(entry if isinstance(entry, str) else entry[0])
-                        r1_dt = r_dt - datetime.timedelta(days=7)
-                else:
-                    frac = (r_idx + 1) / (num_r + 0.5)
-                    r_dt = _interpolate_date(c_start, c_end, frac)
-                    r1_dt = r_dt - datetime.timedelta(days=7)
-                rd_d, rd_m, rd_y = _to_base2000(r_dt, self.start_dt)
-
-                if prev_stgn is None:
-                    draw_dt = r_dt - datetime.timedelta(days=10)
-                    dd_d, dd_m, dd_y = _to_base2000(draw_dt, self.start_dt)
-                    drdt = [
-                        _fld("time", dbc_codec.TYPE_U16, 1200),
-                        _fld("dyow", dbc_codec.TYPE_U8, 4),
-                        _fld("dyom", dbc_codec.TYPE_U8, dd_d),
-                        _fld("mont", dbc_codec.TYPE_U8, dd_m),
-                        _fld("year", dbc_codec.TYPE_U16, dd_y),
-                    ]
-                else:
-                    drdt = [
-                        _fld("pvrn", dbc_codec.TYPE_RECORD, _stgn_ref(prev_stgn)),
-                        _fld("dyof", dbc_codec.TYPE_U8, 1),
-                        _fld("time", dbc_codec.TYPE_U16, 1200),
-                    ]
-
-                mtrl_dec = 3 if cup["extra_time_penalties"] else 2
-                if legs == 2:
-                    date_rec = [
-                        _fld("mtrl", dbc_codec.TYPE_U8, 0),
-                        _cint("mnsn", stgn_id),
-                        _fld("sbsn", dbc_codec.TYPE_U8, 3),
-                    ]
-                    dat2_rec = [
-                        _fld("mtrl", dbc_codec.TYPE_U8, mtrl_dec),
-                        _cint("mnsn", stgn_id),
-                        _fld("sbsn", dbc_codec.TYPE_U8, 4),
-                    ]
-                    r1_d, r1_m, r1_y = _to_base2000(r1_dt, self.start_dt)
-                    fxds.append(_litem(dbc_codec.TYPE_RECORD, [
-                        _fld("time", dbc_codec.TYPE_U16, 1900),
-                        _fld("strl", dbc_codec.TYPE_U8, 1),
-                        _fld("hidl", dbc_codec.TYPE_U8, 100),
-                        _fld("lwdl", dbc_codec.TYPE_U8, 100),
-                        _fld("dyow", dbc_codec.TYPE_U8, 4),
-                        _fld("dyom", dbc_codec.TYPE_U8, r1_d),
-                        _fld("mont", dbc_codec.TYPE_U8, r1_m),
-                        _fld("year", dbc_codec.TYPE_U16, r1_y),
-                        _cint("mnsn", stgn_id),
-                        _fld("sbsn", dbc_codec.TYPE_U8, 3),
-                    ]))
-                    fxds.append(_litem(dbc_codec.TYPE_RECORD, [
-                        _fld("time", dbc_codec.TYPE_U16, 1900),
-                        _fld("strl", dbc_codec.TYPE_U8, 1),
-                        _fld("hidl", dbc_codec.TYPE_U8, 100),
-                        _fld("lwdl", dbc_codec.TYPE_U8, 100),
-                        _fld("dyow", dbc_codec.TYPE_U8, 4),
-                        _fld("dyom", dbc_codec.TYPE_U8, rd_d),
-                        _fld("mont", dbc_codec.TYPE_U8, rd_m),
-                        _fld("year", dbc_codec.TYPE_U16, rd_y),
-                        _cint("mnsn", stgn_id),
-                        _fld("sbsn", dbc_codec.TYPE_U8, 4),
-                    ]))
-                else:
-                    date_rec = [
-                        _fld("mtrl", dbc_codec.TYPE_U8, mtrl_dec),
-                        _cint("mnsn", stgn_id),
-                    ]
-                    dat2_rec = None
-                    fxds.append(_litem(dbc_codec.TYPE_RECORD, [
-                        _fld("time", dbc_codec.TYPE_U16, 1900),
-                        _fld("strl", dbc_codec.TYPE_U8, 1),
-                        _fld("hidl", dbc_codec.TYPE_U8, 100),
-                        _fld("lwdl", dbc_codec.TYPE_U8, 100),
-                        _cint("mnsn", stgn_id),
-                        _fld("dyow", dbc_codec.TYPE_U8, 1 if is_final else 4),
-                        _fld("dyom", dbc_codec.TYPE_U8, rd_d),
-                        _fld("mont", dbc_codec.TYPE_U8, rd_m),
-                        _fld("year", dbc_codec.TYPE_U16, rd_y),
-                    ]))
-
-                rnd_fields = [
-                    _fld("stnm", dbc_codec.TYPE_RECORD, _stgn_ref(stgn_id)),
-                    _cint("ntms", r_teams),
-                    _cint("nmmt", r_teams // 2),
-                    _fld("drdt", dbc_codec.TYPE_RECORD, drdt),
-                    _fld("date", dbc_codec.TYPE_RECORD, date_rec),
-                    _cint("nmxt", cup_teams if r_idx == 0 else 0),
-                    _cint("nmlg", legs),
-                    _fld("strl", dbc_codec.TYPE_U8, 2 if is_final else 1),
-                    _cint("subr", cup["subs_rule_enum"]),
-                    _fld("nmrp", dbc_codec.TYPE_U8, 0),
-                ]
-                if dat2_rec is not None:
-                    rnd_fields.append(_fld("dat2", dbc_codec.TYPE_RECORD, dat2_rec))
-                rounds.append(_litem(dbc_codec.TYPE_RECORD, rnd_fields))
-                prev_stgn = stgn_id
+            rounds, fxds, _ = _build_knockout_rounds_and_fxds(
+                teams=cup_teams,
+                start_dt=c_start,
+                end_dt=c_end,
+                season_start_dt=self.start_dt,
+                subs_rule_enum=cup["subs_rule_enum"],
+                two_legged_semis=cup["two_legged_semis"],
+                two_legged_quarters=cup.get("two_legged_quarters", False),
+                two_legged_all_except_final=cup.get("two_legged_all_except_final", False),
+                two_legged_final=cup.get("two_legged_final", False),
+                extra_time_penalties=cup["extra_time_penalties"],
+                round_dates=cup.get("round_dates"),
+                final_neutral=cup.get("final_neutral", True),
+                third_place_playoff=cup.get("third_place_playoff", False),
+                entry_rounds=entry_rounds if entry_rounds else None,
+            )
 
             fles.append(_litem(dbc_codec.TYPE_RECORD, [
                 _fld("ftye", dbc_codec.TYPE_U8, 1),
@@ -1921,6 +2400,7 @@ class TournamentRuleBuilder:
       - Companion DB edits via `self.db_patch` (same spec JSON format as `LeagueRuleBuilder`).
     """
 
+    STAGE_ID_LEAG = 0x6C656167  # 'leag' (Swiss / League Phase)
     STAGE_ID_GRPU = 0x67727075  # 'grpu'
     STAGE_ID_CUP  = 0x63757020  # 'cup '
 
@@ -1952,15 +2432,27 @@ class TournamentRuleBuilder:
 
     def add_tournament(self, comp, teams: int = 32, groups: int = 8,
                        group_rounds: int = 2, knockout_teams: int = 16,
+                       format: str = "auto",
+                       league_phase_matches: int = 8,
+                       direct_knockout_teams: int = 8,
+                       playoff_knockout_teams: int = 16,
                        comp_type: int = None, year_interval: int = None,
                        base_year: int = 2026,
                        start_date: str = None, end_date: str = None,
                        group_end_date: str = None,
                        two_legged_knockout: bool = None,
                        two_legged_semis: bool = False,
+                       two_legged_quarters: bool = False,
+                       two_legged_final: bool = False,
+                       third_place_playoff: bool = False,
                        extra_time_penalties: bool = True,
                        subs_rule_enum: int = 67,
                        tiebreakers: list = None,
+                       points_win: int = 3, points_draw: int = 1, points_loss: int = 0,
+                       win_prize_money: int = None,
+                       draw_prize_money: int = None,
+                       appearance_money: int = None,
+                       prize_money: list = None,
                        source_comps: list = None,
                        team_source_id: int = None,
                        continent=None,
@@ -1972,12 +2464,19 @@ class TournamentRuleBuilder:
         default_two_leg = (self.scope == "continent")
         src_uids = [fm27_db_index.resolve_uid("comp", c) for c in (source_comps or [])]
         cont_uid = _resolve_continent_uid(continent) if continent is not None else self.continent_uid
+        fmt = str(format or "auto").strip().lower()
+        if fmt == "auto":
+            fmt = "groups_knockout" if int(groups) >= 2 else "knockout"
         self.tournaments.append({
             "comp_uid": comp_uid,
+            "format": fmt,
             "teams": int(teams),
             "groups": int(groups),
             "group_rounds": int(group_rounds),
             "knockout_teams": int(knockout_teams),
+            "league_phase_matches": int(league_phase_matches),
+            "direct_knockout_teams": int(direct_knockout_teams),
+            "playoff_knockout_teams": int(playoff_knockout_teams),
             "comp_type": int(comp_type if comp_type is not None else default_ctype),
             "year_interval": int(year_interval if year_interval is not None else default_ygap),
             "base_year": int(base_year),
@@ -1986,9 +2485,19 @@ class TournamentRuleBuilder:
             "group_end_date": group_end_date,
             "two_legged_knockout": bool(default_two_leg if two_legged_knockout is None else two_legged_knockout),
             "two_legged_semis": bool(two_legged_semis),
+            "two_legged_quarters": bool(two_legged_quarters),
+            "two_legged_final": bool(two_legged_final),
+            "third_place_playoff": bool(third_place_playoff),
             "extra_time_penalties": bool(extra_time_penalties),
             "subs_rule_enum": int(subs_rule_enum),
-            "tiebreakers": tiebreakers or [3, 0, 1],
+            "tiebreakers": _resolve_tiebreakers(tiebreakers),
+            "points_win": int(points_win),
+            "points_draw": int(points_draw),
+            "points_loss": int(points_loss),
+            "win_prize_money": win_prize_money,
+            "draw_prize_money": draw_prize_money,
+            "appearance_money": appearance_money,
+            "prize_money": prize_money or [],
             "source_comp_uids": src_uids,
             "team_source_id": team_source_id,
             "continent_uid": cont_uid,
@@ -2043,7 +2552,7 @@ class TournamentRuleBuilder:
             for t in self.tournaments
         ]
         y_limit = int(self.discipline.get("yellow_limit", 3))
-        y_sequ = {2: 6, 3: 2, 4: 14}.get(y_limit, 21)
+        y_sequ = {2: 6, 3: 2, 4: 14, 5: 3}.get(y_limit, 3)
         dsrl = [
             _litem(dbc_codec.TYPE_RECORD, [
                 _fld("name", dbc_codec.TYPE_STRING, "default"),
@@ -2102,7 +2611,199 @@ class TournamentRuleBuilder:
             stages = []
             fxds = []
 
-            if t["groups"] >= 2:
+            fmt = t.get("format", "groups_knockout" if t["groups"] >= 2 else "knockout")
+            if fmt in ("league_phase", "swiss"):
+                # Official FM27 Swiss / League Phase (verified from comp_eur_champions_cup_2024_1454.dbc!)
+                n_teams = t["teams"]
+                n_matches = t["league_phase_matches"]
+                direct_n = t["direct_knockout_teams"]
+                po_n = t["playoff_knockout_teams"]
+                total_qual = direct_n + po_n
+                if total_qual > n_teams:
+                    raise ValueError(f"联赛阶段晋级队数 ({direct_n}+{po_n}={total_qual}) 超过总队数 {n_teams}")
+                if po_n > 0 and (po_n % 2) != 0:
+                    raise ValueError(f"联赛阶段淘汰附加赛队数 playoff_knockout_teams 必须为偶数，实际为 {po_n}")
+                r16_n = direct_n + (po_n // 2)
+                if r16_n < 2 or (r16_n & (r16_n - 1)) != 0:
+                    raise ValueError(f"联赛阶段进入正赛淘汰赛队数 ({direct_n} + {po_n}//2 = {r16_n}) 必须为 2 的幂（如 8/16/32）")
+
+                lp_end = datetime.date.fromisoformat(t["group_end_date"]) if t["group_end_date"] else _interpolate_date(t_start, t_end, 0.55)
+                ko_start = lp_end + datetime.timedelta(days=max(7, min(21, (t_end - lp_end).days // 6)))
+                ls_d, ls_m, ls_y = _to_base2000(t_start, t_start)
+                le_d, le_m, le_y = _to_base2000(lp_end, t_start)
+
+                cftp = _generate_swiss_cftp(n_teams, n_matches)
+                ftdt_list = []
+                lp_mnsn = 145  # League Phase matchday stage name ID (official UCL 2024)
+                for md_i in range(n_matches):
+                    frac = md_i / max(1, n_matches - 1) if n_matches > 1 else 0.5
+                    md_dt = _interpolate_date(t_start, lp_end, frac)
+                    md_d, md_m, md_y = _to_base2000(md_dt, t_start)
+                    ftdt_list.append(_litem(dbc_codec.TYPE_RECORD, [
+                        _cint("mnsn", lp_mnsn),
+                        _cint("in_2", md_i),
+                    ]))
+                    fxds.append(_litem(dbc_codec.TYPE_RECORD, [
+                        _fld("time", dbc_codec.TYPE_U16, 2000),
+                        _fld("strl", dbc_codec.TYPE_U8, 1),
+                        _fld("hidl", dbc_codec.TYPE_U8, 100),
+                        _fld("lwdl", dbc_codec.TYPE_U8, 100),
+                        _fld("dyow", dbc_codec.TYPE_U8, 4),
+                        _fld("dyom", dbc_codec.TYPE_U8, md_d),
+                        _fld("mont", dbc_codec.TYPE_U8, md_m),
+                        _fld("year", dbc_codec.TYPE_U16, md_y),
+                        _cint("mnsn", lp_mnsn),
+                        _cint("in_2", md_i),
+                    ]))
+
+                # Knockout stage: optional Playoff Round (po_n teams -> po_n//2 winners) + R16 (direct_n enter!) -> Final
+                ko_entry_rounds = []
+                po_stgn = 117  # Knockout Playoff Round
+                r16_stgn = {16: 16, 8: 17, 4: 18, 2: 20}.get(r16_n, 16)
+                if po_n >= 2:
+                    ko_entry_rounds.append({"teams": po_n, "new_teams": po_n, "stage_name_id": po_stgn})
+                    ko_entry_rounds.append({"teams": r16_n, "new_teams": direct_n, "stage_name_id": r16_stgn})
+                else:
+                    ko_entry_rounds.append({"teams": r16_n, "new_teams": direct_n, "stage_name_id": r16_stgn})
+
+                ko_rnds, ko_fxds, _ = _build_knockout_rounds_and_fxds(
+                    teams=total_qual,
+                    start_dt=ko_start,
+                    end_dt=t_end,
+                    season_start_dt=t_start,
+                    subs_rule_enum=t["subs_rule_enum"],
+                    two_legged_semis=t["two_legged_semis"],
+                    two_legged_quarters=t.get("two_legged_quarters", False),
+                    two_legged_all_except_final=t["two_legged_knockout"],
+                    two_legged_final=t.get("two_legged_final", False),
+                    extra_time_penalties=t["extra_time_penalties"],
+                    round_dates=t["round_dates"],
+                    final_neutral=True,
+                    third_place_playoff=t.get("third_place_playoff", False),
+                    entry_rounds=ko_entry_rounds,
+                )
+                fxds.extend(ko_fxds)
+
+                s0_lp = [
+                    _fld("id  ", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                    _fld("indx", dbc_codec.TYPE_U8, 0),
+                    _fld("type", dbc_codec.TYPE_U8, 1),  # League Phase (official UCL 2024 type=1!)
+                    _cint("ntms", n_teams),
+                    _cint("nrds", 0),
+                    _fld("sch?", dbc_codec.TYPE_BOOL, True),
+                    _fld("sort", dbc_codec.TYPE_LIST, sort_list),
+                    _cint("subr", t["subs_rule_enum"]),
+                    _fld("prio", dbc_codec.TYPE_U8, 6),
+                    _fld("fxor", dbc_codec.TYPE_U8, 1),
+                    _fld("edtv", dbc_codec.TYPE_U8, 0),
+                    _fld("ttac", dbc_codec.TYPE_BOOL, False),
+                    _fld("tems", dbc_codec.TYPE_LIST, tems),
+                    _fld("strq", dbc_codec.TYPE_LIST, []),
+                    _fld("FtDt", dbc_codec.TYPE_LIST, ftdt_list),
+                    _fld("cftp", dbc_codec.TYPE_LIST, cftp),
+                    _fld("exlg", dbc_codec.TYPE_LIST, [
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("stag", dbc_codec.TYPE_U8, 0),
+                            _cint("mnmt", n_matches),
+                            _cint("mxmt", n_matches),
+                        ])
+                    ]),
+                    _fld("sche", dbc_codec.TYPE_LIST, [
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("stdt", dbc_codec.TYPE_RECORD, _rel_date_rec(ls_d, ls_m, ls_y)),
+                            _fld("endt", dbc_codec.TYPE_RECORD, _rel_date_rec(le_d, le_m, le_y)),
+                            _fld("chcl", dbc_codec.TYPE_U8, 3),
+                            _fld("mtdy", dbc_codec.TYPE_LIST, [
+                                _litem(dbc_codec.TYPE_RECORD, [
+                                    _fld("dyow", dbc_codec.TYPE_U8, 4),
+                                    _fld("time", dbc_codec.TYPE_U16, 2000),
+                                ])
+                            ]),
+                        ])
+                    ]),
+                    _fld("rank", dbc_codec.TYPE_LIST, [
+                        _litem(dbc_codec.TYPE_RECORD, [_cint("team", pos), _cint("crk ", pos)])
+                        for pos in range(n_teams)
+                    ]),
+                    _fld("qurl", dbc_codec.TYPE_LIST, [
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(r16_stgn)),
+                            _fld("stag", dbc_codec.TYPE_U8, 1),
+                            _cint("nrpl", direct_n),
+                        ])
+                    ]),
+                ]
+                if po_n >= 2:
+                    s0_lp.append(_fld("tppr", dbc_codec.TYPE_RECORD, [
+                        _cint("nrpl", po_n),
+                        _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(po_stgn)),
+                        _fld("stag", dbc_codec.TYPE_U8, 1),
+                    ]))
+                if total_qual < n_teams:
+                    s0_lp.append(_fld("ftac", dbc_codec.TYPE_LIST, [
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("type", dbc_codec.TYPE_U8, 8),  # Eliminated bottom teams
+                            _cint("topp", total_qual),
+                            _cint("btpl", n_teams - 1),
+                        ])
+                    ]))
+                if t["points_win"] != 3 or t["points_draw"] != 1 or t["points_loss"] != 0:
+                    s0_lp.extend([
+                        _cint("pwin", t["points_win"]),
+                        _cint("pdrw", t["points_draw"]),
+                        _cint("pdef", t["points_loss"]),
+                    ])
+                if t.get("win_prize_money") is not None:
+                    s0_lp.append(_fld("lwpz", dbc_codec.TYPE_RECORD, _cash_rec(t["win_prize_money"])))
+                if t.get("draw_prize_money") is not None:
+                    s0_lp.append(_fld("drpz", dbc_codec.TYPE_RECORD, _cash_rec(t["draw_prize_money"])))
+                if t.get("appearance_money") is not None:
+                    s0_lp.append(_fld("apmn", dbc_codec.TYPE_RECORD, _cash_rec(t["appearance_money"])))
+                if t.get("prize_money"):
+                    s0_lp.append(_fld("przm", dbc_codec.TYPE_LIST, [
+                        _litem(dbc_codec.TYPE_RECORD, [_cint("posn", pi), _cint("cash", amt), _fld("curr", dbc_codec.TYPE_U8, 7)])
+                        for pi, amt in enumerate(t["prize_money"])
+                    ]))
+                stages.append(_litem(dbc_codec.TYPE_RECORD, s0_lp))
+
+                ko_tems = []
+                if po_n >= 2:
+                    ko_tems.append(_litem(dbc_codec.TYPE_RECORD, [
+                        _fld("id  ", dbc_codec.TYPE_U8, 2),
+                        _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                        _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(po_stgn)),
+                        _fld("rvtm", dbc_codec.TYPE_BOOL, False),
+                        _fld("semt", dbc_codec.TYPE_U8, 2),
+                    ]))
+                ko_tems.append(_litem(dbc_codec.TYPE_RECORD, [
+                    _fld("id  ", dbc_codec.TYPE_U8, 2),
+                    _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                    _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(r16_stgn)),
+                    _fld("rvtm", dbc_codec.TYPE_BOOL, False),
+                    _fld("semt", dbc_codec.TYPE_U8, 2),
+                ]))
+                s1_ko = [
+                    _fld("id  ", dbc_codec.TYPE_U32, self.STAGE_ID_CUP),
+                    _fld("indx", dbc_codec.TYPE_U8, 1),
+                    _fld("type", dbc_codec.TYPE_U8, 0),
+                    _fld("strq", dbc_codec.TYPE_LIST, [
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("pref", dbc_codec.TYPE_BOOL, False),
+                            _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                        ])
+                    ]),
+                    _fld("tems", dbc_codec.TYPE_LIST, ko_tems),
+                    _fld("srnd", dbc_codec.TYPE_RECORD, [
+                        _cint("subr", t["subs_rule_enum"]),
+                        _fld("prio", dbc_codec.TYPE_U8, 5),
+                    ]),
+                    _fld("rnds", dbc_codec.TYPE_LIST, ko_rnds),
+                    _fld("ftac", dbc_codec.TYPE_LIST, []),
+                    _cint("ntms", total_qual),
+                ]
+                stages.append(_litem(dbc_codec.TYPE_RECORD, s1_ko))
+
+            elif fmt == "groups_knockout" and t["groups"] >= 2:
                 ngps = t["groups"]
                 ko_n = t["knockout_teams"]
                 if ko_n < ngps or (ko_n % ngps) != 0:
@@ -2128,10 +2829,13 @@ class TournamentRuleBuilder:
                     season_start_dt=t_start,
                     subs_rule_enum=t["subs_rule_enum"],
                     two_legged_semis=t["two_legged_semis"],
+                    two_legged_quarters=t.get("two_legged_quarters", False),
                     two_legged_all_except_final=t["two_legged_knockout"],
+                    two_legged_final=t.get("two_legged_final", False),
                     extra_time_penalties=t["extra_time_penalties"],
                     round_dates=t["round_dates"],
                     final_neutral=True,
+                    third_place_playoff=t.get("third_place_playoff", False),
                 )
                 fxds.extend(ko_fxds)
 
@@ -2174,6 +2878,12 @@ class TournamentRuleBuilder:
                     ]),
                     _fld("ttac", dbc_codec.TYPE_BOOL, False),
                 ]
+                if t.get("win_prize_money") is not None:
+                    s0_grp.append(_fld("lwpz", dbc_codec.TYPE_RECORD, _cash_rec(t["win_prize_money"])))
+                if t.get("draw_prize_money") is not None:
+                    s0_grp.append(_fld("drpz", dbc_codec.TYPE_RECORD, _cash_rec(t["draw_prize_money"])))
+                if t.get("appearance_money") is not None:
+                    s0_grp.append(_fld("apmn", dbc_codec.TYPE_RECORD, _cash_rec(t["appearance_money"])))
                 stages.append(_litem(dbc_codec.TYPE_RECORD, s0_grp))
 
                 s1_ko = [
@@ -2214,10 +2924,13 @@ class TournamentRuleBuilder:
                     season_start_dt=t_start,
                     subs_rule_enum=t["subs_rule_enum"],
                     two_legged_semis=t["two_legged_semis"],
+                    two_legged_quarters=t.get("two_legged_quarters", False),
                     two_legged_all_except_final=t["two_legged_knockout"],
+                    two_legged_final=t.get("two_legged_final", False),
                     extra_time_penalties=t["extra_time_penalties"],
                     round_dates=t["round_dates"],
                     final_neutral=True,
+                    third_place_playoff=t.get("third_place_playoff", False),
                 )
                 fxds.extend(ko_fxds)
                 stages.append(_litem(dbc_codec.TYPE_RECORD, [
@@ -2740,6 +3453,8 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
     # Track promo/releg per (latest version of each comp)
     releg_flows = {}   # (from_cid, to_cid) -> count
     promo_flows = {}   # (from_cid, to_cid) -> count
+    releg_ranges = {}  # (from_cid, to_cid) -> [mn, mx]
+    promo_ranges = {}  # (from_cid, to_cid) -> [mn, mx]
 
     for lvl, yr, cid, cname, cm in sorted(active_divs, key=lambda x: (x[0], x[1])):
         is_latest_ver = (unique_active_by_cid[cid][1] == yr)
@@ -2834,20 +3549,22 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                     req_stag = rqm.get("stag", {}).get("value")
                     if req_stag is not None and req_stag not in stage_refs:
                         _err(f"{cname}/阶段{s_idx}", f"前置条件 strq 引用了不存在的阶段 ID: {req_stag}")
-                for t_it in tems:
+                id2_tems = [t_it for t_it in tems if _rec_map(t_it["value"]).get("id  ", {}).get("value") == 2]
+                for t_it in id2_tems:
                     tm = _rec_map(t_it["value"])
-                    tid = tm.get("id  ", {}).get("value")
-                    if tid == 2:  # Qualified teams from stage
-                        src_stag = tm.get("stag", {}).get("value")
-                        nmsn_id = _extract_uid(tm.get("nmsn"))
-                        if src_stag is not None and src_stag not in stage_refs:
-                            _err(f"{cname}/阶段{s_idx}", f"tems(id=2) 引用了不存在的源阶段 {src_stag}")
-                        elif nmsn_id is not None and src_stag in stage_emitted_stgn:
-                            em_map = stage_emitted_stgn[src_stag]
-                            if em_map and nmsn_id in em_map and em_map[nmsn_id] is not None and em_map[nmsn_id] != ntms:
-                                _err(f"{cname}/阶段{s_idx}", f"分组球队数不匹配：源阶段分配 {em_map[nmsn_id]} 队，本阶段要求 ntms={ntms}")
-                        if stype == 1:
-                            split_league_teams += ntms
+                    src_stag = tm.get("stag", {}).get("value")
+                    src_comp = _extract_uid(tm.get("comp"))
+                    nmsn_id = _extract_uid(tm.get("nmsn"))
+                    if src_comp is not None and src_comp != cid:
+                        continue  # Cross-division team pull (e.g. relegation playoff 'rele')
+                    if src_stag is not None and src_stag not in stage_refs:
+                        _err(f"{cname}/阶段{s_idx}", f"tems(id=2) 引用了不存在的源阶段 {src_stag}")
+                    elif len(id2_tems) == 1 and nmsn_id is not None and src_stag in stage_emitted_stgn:
+                        em_map = stage_emitted_stgn[src_stag]
+                        if em_map and nmsn_id in em_map and em_map[nmsn_id] is not None and em_map[nmsn_id] != ntms:
+                            _err(f"{cname}/阶段{s_idx}", f"分组球队数不匹配：源阶段分配 {em_map[nmsn_id]} 队，本阶段要求 ntms={ntms}")
+                    if stype == 1:
+                        split_league_teams += ntms
 
             # League schedule mini-simulation check
             if stype == 1:
@@ -2875,10 +3592,21 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                                 if req_stag in stage_end_dates and sd < stage_end_dates[req_stag]:
                                     _err(f"{cname}/阶段{s_idx}", f"阶段开始日 {sd} 早于前置阶段结束日 {stage_end_dates[req_stag]}")
 
-            # Knockout playoff stage inside a division (e.g. Promotion Playoff Stage 1 'chpl')
+                # Per-club points deduction check (`ptsd`)
+                for pd_i, pd_it in enumerate(sm.get("ptsd", {}).get("value", [])):
+                    pdm = _rec_map(pd_it["value"])
+                    pd_club = _extract_uid(pdm.get("team"))
+                    pd_pts = pdm.get("pots", {}).get("value", 0)
+                    if pd_club is None or not _entity_exists("club", pd_club):
+                        _err(f"{cname}/阶段{s_idx}/扣分[{pd_i}]", f"扣分俱乐部 UID 无效: {pd_club}")
+                    if not isinstance(pd_pts, int) or pd_pts <= 0:
+                        _err(f"{cname}/阶段{s_idx}/扣分[{pd_i}]", f"扣分分值 pots 应为正整数，实际 {pd_pts}")
+
+            # Knockout playoff stage inside a division (e.g. Promotion Playoff 'chpl' or Relegation Playoff 'rele')
             if stype == 0:
                 if "prmr" in sm:
                     _err(f"{cname}/阶段{s_idx}", "淘汰赛/附加赛阶段 (type=0) 不支持 prmr，官方 Editor 27 会忽略它；请改用 ftac(type=52, lfte=1)")
+                is_rele_po = (sid == LeagueRuleBuilder.STAGE_ID_RELE)
                 po_rnds = sm.get("rnds", {}).get("value", [])
                 po_nmmt_by_stgn = {}
                 if not po_rnds:
@@ -2907,7 +3635,9 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                                 if (mnsn, sbsn) not in div_fxds and (mnsn, None) not in div_fxds:
                                     _err(f"{cname}/附加赛/第{ri+1}轮", f"{dtag} 引用了 (mnsn={mnsn}, sbsn={sbsn})，但 fxds 中无对应比赛日")
                 # Count playoff promotions awarded via Cup Fate Actions (type=52 set_league_fate, lfte=1 promoted)
-                if is_latest_ver:
+                # Note: Cross-tier relegation playoff ('rele') resides inside the upper division and sets lfte=1
+                # on the lower division's team (comp=lower_uid); it does NOT promote out of the upper division.
+                if is_latest_ver and not is_rele_po:
                     for fa_it in sm.get("ftac", {}).get("value", []):
                         fam = _rec_map(fa_it["value"])
                         if fam.get("type", {}).get("value") == 52 and fam.get("lfte", {}).get("value") == 1:
@@ -2923,6 +3653,19 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                                 if to_c is not None and cnt > 0:
                                     promo_flows[(cid, to_c)] = promo_flows.get((cid, to_c), 0) + cnt
                                     playoff_ftac_promos += cnt
+                elif is_latest_ver and is_rele_po:
+                    has_up_rel = any(
+                        _rec_map(fa["value"]).get("type", {}).get("value") == 52
+                        and _rec_map(fa["value"]).get("lfte", {}).get("value") == 4
+                        for fa in sm.get("ftac", {}).get("value", [])
+                    )
+                    has_lo_pro = any(
+                        _rec_map(fa["value"]).get("type", {}).get("value") == 52
+                        and _rec_map(fa["value"]).get("lfte", {}).get("value") == 1
+                        for fa in sm.get("ftac", {}).get("value", [])
+                    )
+                    if not (has_up_rel and has_lo_pro):
+                        _err(f"{cname}/升降级附加赛", "升降级附加赛阶段 'rele' 缺少完整的 ftac 命运动作（需含上级降级 lfte=4 与下级升级 lfte=1）")
 
             # Final ranking coverage
             for rk in sm.get("rank", {}).get("value", []):
@@ -2936,20 +3679,30 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                 if isinstance(prmr, list):
                     pm = _rec_map(prmr)
                     nrpl = pm.get("nrpl", {}).get("value", 0)
+                    mnpl = pm.get("mnpl", {}).get("value", nrpl)
+                    mxpl = pm.get("mxpl", {}).get("value", nrpl)
                     to_c = _extract_uid(pm.get("comp"))
                     if s_idx == 0:
                         stage0_promo_comp = to_c
                         stage0_promo_nrpl = nrpl or 0
-                        stage0_promo_mnpl = pm.get("mnpl", {}).get("value")
+                        stage0_promo_mnpl = mnpl
                     if nrpl and nrpl > 0 and to_c is not None:
                         promo_flows[(cid, to_c)] = promo_flows.get((cid, to_c), 0) + nrpl
+                    if to_c is not None and (mnpl or mxpl):
+                        cur = promo_ranges.get((cid, to_c), [0, 0])
+                        promo_ranges[(cid, to_c)] = [cur[0] + int(mnpl or 0), cur[1] + int(mxpl or 0)]
                 relr = sm.get("relr", {}).get("value")
                 if isinstance(relr, list):
                     rm = _rec_map(relr)
                     nrpl = rm.get("nrpl", {}).get("value", 0)
+                    mnpl = rm.get("mnpl", {}).get("value", nrpl)
+                    mxpl = rm.get("mxpl", {}).get("value", nrpl)
                     to_c = _extract_uid(rm.get("comp"))
                     if nrpl and nrpl > 0 and to_c is not None:
                         releg_flows[(cid, to_c)] = releg_flows.get((cid, to_c), 0) + nrpl
+                    if to_c is not None and (mnpl or mxpl):
+                        cur = releg_ranges.get((cid, to_c), [0, 0])
+                        releg_ranges[(cid, to_c)] = [cur[0] + int(mnpl or 0), cur[1] + int(mxpl or 0)]
 
         if is_latest_ver and playoff_ftac_promos > 0 and stage0_promo_mnpl is not None:
             total_expected = stage0_promo_nrpl + playoff_ftac_promos
@@ -2992,11 +3745,20 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
 
         rel_down = sum(cnt for (fc, tc), cnt in releg_flows.items() if fc in up_all and tc in lo_all)
         pro_up = sum(cnt for (fc, tc), cnt in promo_flows.items() if fc in lo_all and tc in up_all)
+        rel_mn = sum(rg[0] for (fc, tc), rg in releg_ranges.items() if fc in up_all and tc in lo_all)
+        rel_mx = sum(rg[1] for (fc, tc), rg in releg_ranges.items() if fc in up_all and tc in lo_all)
+        pro_mn = sum(rg[0] for (fc, tc), rg in promo_ranges.items() if fc in lo_all and tc in up_all)
+        pro_mx = sum(rg[1] for (fc, tc), rg in promo_ranges.items() if fc in lo_all and tc in up_all)
         if rel_down != pro_up:
             if rel_down > 0 and pro_up > 0:
                 _warn("升降级守恒", f"{upper_n} 静态降级 {rel_down} 队 vs {lower_n} 静态升级 {pro_up} 队（若含附加赛或跨赛季扩军请复核）")
             else:
                 _err("升降级守恒", f"{upper_n} 降级 {rel_down} 队 ≠ {lower_n} 升级 {pro_up} 队")
+        elif rel_mx > rel_mn or pro_mx > pro_mn:
+            if (rel_mn, rel_mx) != (pro_mn, pro_mx):
+                _err("升降级守恒", f"{upper_n} 降级区间 [{rel_mn}..{rel_mx}] ≠ {lower_n} 升级区间 [{pro_mn}..{pro_mx}]（升降级附加赛名额不匹配）")
+            else:
+                _pass("升降级守恒", f"{upper_n} ↓{rel_mn}..{rel_mx}（含附加赛）↔ {lower_n} ↑{pro_mn}..{pro_mx}")
         else:
             _pass("升降级守恒", f"{upper_n} ↓{rel_down} ↔ {lower_n} ↑{pro_up}")
 
@@ -3065,7 +3827,44 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                 continue
 
             if stype != 0:
-                # League phase inside a multi-stage cup (e.g. Greek Cup)
+                # League Phase / Swiss stage inside a cup or continental tournament (e.g. UCL 36-team League Phase)
+                cftp = sm.get("cftp", {}).get("value", [])
+                if cftp:
+                    lp_ntms = sm.get("ntms", {}).get("value") or 0
+                    seen_pairs = set()
+                    home_cnt = {t_i: 0 for t_i in range(1, lp_ntms + 1)}
+                    away_cnt = {t_i: 0 for t_i in range(1, lp_ntms + 1)}
+                    cftp_ok = True
+                    for md_i, md_it in enumerate(cftp):
+                        md_map = {}
+                        for fld in md_it["value"]:
+                            if fld["tag"].startswith("t") and fld["tag"][1:].isdigit():
+                                md_map[int(fld["tag"][1:])] = int(fld["value"])
+                        if lp_ntms > 0 and len(md_map) != lp_ntms:
+                            _err(f"{cname}/联赛阶段/第{md_i+1}轮", f"cftp 对阵表队数 {len(md_map)} ≠ ntms={lp_ntms}")
+                            cftp_ok = False
+                            continue
+                        for a, val in md_map.items():
+                            b = abs(val)
+                            if b == 0 or b == a or b not in md_map:
+                                _err(f"{cname}/联赛阶段/第{md_i+1}轮", f"cftp 非法对阵: 队 {a} -> {val}")
+                                cftp_ok = False
+                                break
+                            if md_map.get(b) != (-a if val > 0 else a):
+                                _err(f"{cname}/联赛阶段/第{md_i+1}轮", f"cftp 主客不对称: 队 {a}->{val} 但 队 {b}->{md_map.get(b)}")
+                                cftp_ok = False
+                                break
+                            if val > 0:
+                                pair = (min(a, b), max(a, b))
+                                if pair in seen_pairs:
+                                    _err(f"{cname}/联赛阶段/第{md_i+1}轮", f"cftp 重复对阵: 队 {a} vs 队 {b}")
+                                    cftp_ok = False
+                                    break
+                                seen_pairs.add(pair)
+                                home_cnt[a] = home_cnt.get(a, 0) + 1
+                                away_cnt[b] = away_cnt.get(b, 0) + 1
+                    if cftp_ok and lp_ntms > 0:
+                        _pass(f"联赛阶段/瑞士轮校验: {cname}", f"{lp_ntms} 队 × {len(cftp)} 轮 cftp 对称无重复对阵")
                 cup_ok_stages += 1
                 continue
 
@@ -3086,6 +3885,7 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
 
             total_entering = 0
             total_matches = 0
+            third_place_matches = 0
             alive = 0
             is_single_stage_cup = (len(stgs) == 1)
             for ri, r_it in enumerate(rnds):
@@ -3094,14 +3894,19 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
                 nmmt = rm.get("nmmt", {}).get("value", 0)
                 nmxt = rm.get("nmxt", {}).get("value", 0)
                 nmlg = rm.get("nmlg", {}).get("value", 1)
-                total_entering += nmxt
-                total_matches += nmmt
-                alive += nmxt
+                r_stgn = _extract_uid(rm.get("stnm"))
+                is_third = (r_stgn == 19)
                 if ntms != nmmt * 2:
                     _err(f"{cname}/阶段{s_idx}/第{ri+1}轮", f"轮次队数 ntms={ntms} ≠ 2×场次 nmmt={nmmt}")
-                if alive < ntms and ri == 0 and nmxt > 0:
-                    _err(f"{cname}/阶段{s_idx}/第{ri+1}轮", f"首轮入场队数 nmxt={nmxt} 小于所需队数 ntms={ntms}")
-                alive -= nmmt
+                if is_third:
+                    third_place_matches += nmmt
+                else:
+                    total_entering += nmxt
+                    total_matches += nmmt
+                    alive += nmxt
+                    if alive < ntms and (ri == 0 or nmxt > 0):
+                        _err(f"{cname}/阶段{s_idx}/第{ri+1}轮", f"入场后存活队数 {alive}（含新入场 nmxt={nmxt}）小于所需队数 ntms={ntms}")
+                    alive -= nmmt
 
                 for dtag in ("date", "dat2") if nmlg == 2 else ("date",):
                     drec = rm.get(dtag, {}).get("value")
@@ -3114,7 +3919,7 @@ def test_rules(fmf_path: str, run_simulator: bool = True) -> dict:
 
             if is_single_stage_cup or s_idx == len(stgs) - 1:
                 if total_entering > 0 and total_entering != total_matches + 1:
-                    _err(cname, f"淘汰赛守恒失败：总参赛队数 {total_entering} ≠ 总场次 {total_matches} + 1")
+                    _err(cname, f"淘汰赛守恒失败：总参赛队数 {total_entering} ≠ 总淘汰场次 {total_matches} + 1")
                 if is_single_stage_cup and pool > 0 and total_entering > pool:
                     _err(cname, f"杯赛需要 {total_entering} 队，但来源仅提供 {pool} 队")
                 last_ntms = _rec_map(rnds[-1]["value"]).get("ntms", {}).get("value", 0)

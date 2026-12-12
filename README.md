@@ -80,9 +80,17 @@ python fm27.py validate examples/csl_cross_year_spec.json
 python fm27.py build examples/test_all_db_features.json out_db.fmf
 python fm27.py build examples/csl_cross_year_spec.json out_csl.fmf --install
 
-# 测试任意 .fmf（DB 无损校验或 11 项联赛规则测试器；--open-editor 可一键拉起官方 Editor 27）
+# 测试任意 .fmf（11 项 DB 校验或高级规则测试器；--stage-editor 仅暂存不弹窗，--open-editor 安全拉起 Editor 27）
 python fm27.py test examples/csl_cross_year.fmf
 python fm27.py inspect examples/test_all_db_features.fmf --limit 30
+
+# 生成内置高级联赛/大赛规则预设（支持德甲式升降级附加赛、分轮次足协杯、36 队新版欧冠瑞士轮、世界杯三四名决赛等）
+python fm27.py preset --list
+python fm27.py preset ucl_swiss --out my_ucl_spec.json
+
+# 查询本机 Editor 27 官方 1,347 份赛事规则库（sicomps/comps.dbc）与国家队数基线（basic_comps）
+python fm27.py official --baseline chn
+python fm27.py official comp_ger_first_1437 --inspect
 
 # 100% 无损 JSON 导出与回打包
 python fm27.py export-json examples/test_all_db_features.fmf dump.json

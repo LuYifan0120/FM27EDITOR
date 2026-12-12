@@ -1578,5 +1578,306 @@ class TestDBPatchVerifierAndCatalog(unittest.TestCase):
             self.assertEqual(len(d_cli["modified"]), 1)
 
 
+class TestAdvancedLeagueRulesAndPresets(unittest.TestCase):
+    def test_relegation_playoff_custom_points_deductions_and_rich_sqsr(self):
+        spec = {
+            "title": "Bundesliga Relegation Playoff & Rich Rules",
+            "scope": "nation",
+            "nation": 771,
+            "season_start": "2026-08-15",
+            "season_end": "2027-05-28",
+            "season_update_day": "06-20",
+            "discipline": {"yellow_limit": 5, "yellow_ban": 1, "red_ban": 1},
+            "transfer_windows": [
+                {"start": "07-01", "end": "08-31", "deadline_day": True},
+                {"start": "01-01", "end": "01-31", "deadline_day": True},
+            ],
+            "fixture_rules": [
+                {
+                    "subs_used": 5,
+                    "subs_bench": 9,
+                    "max_foreign_starting11": 5,
+                    "max_foreign_match": 6,
+                    "max_foreign_squad": 8,
+                    "max_foreign_gks_squad": 0,
+                    "max_loan_match": 5,
+                    "min_u21_match": 2,
+                    "min_u23_first11": 1,
+                    "min_homegrown_club": 4,
+                    "min_homegrown_squad": 8,
+                    "max_squad_size": 30,
+                    "annual_wage_cap": 50000000,
+                    "foreign_wage_cap": 15000000,
+                }
+            ],
+            "divisions": [
+                {
+                    "comp": 22,
+                    "level": 0,
+                    "teams": 18,
+                    "rounds": 2,
+                    "relegation_places": 2,
+                    "relegation_playoff_places": 1,
+                    "relegation_playoff_two_legged": True,
+                    "points_win": 4,
+                    "points_draw": 1,
+                    "points_loss": 0,
+                    "admin_points_deduction": 9,
+                    "points_deductions": [{"club": 915, "points": 6, "year": 2026}],
+                    "win_prize_money": 500000,
+                    "draw_prize_money": 200000,
+                    "appearance_money": 5000000,
+                    "tiebreakers": ["gd", "gf", "胜负关系"],
+                },
+                {
+                    "comp": 23,
+                    "level": 1,
+                    "teams": 18,
+                    "rounds": 2,
+                    "promotion_places": 2,
+                    "relegation_places": 2,
+                    "lower_comp": 35010926,
+                    "tiebreakers": ["gd", "gf", "h2h"],
+                },
+            ],
+        }
+        vres = fm27_validate.validate_spec(spec, check_db=False)
+        self.assertTrue(vres["ok"], f"Spec validation failed: {vres['errors']}")
+        with tempfile.TemporaryDirectory() as td:
+            out_fmf = os.path.join(td, "rele_po.fmf")
+            fm27_rules.build_rules_from_spec(spec, out_fmf)
+            tres = fm27_rules.test_rules(out_fmf, run_simulator=False)
+            self.assertTrue(tres["ok"], f"Rule tester failed: {tres['errors']}")
+
+            bundle = dbc_codec.extract_fmf_docs(out_fmf)
+            meta = {f["tag"]: f for f in bundle["dbc"]["meta"]}
+            fles = meta["fles"]["value"]
+            root_m = {f["tag"]: f for f in fles[0]["value"]}
+            # Verify fixed yellow_limit=5 -> DcSq=3 (5_10_15)
+            accm = {f["tag"]: f for f in {f["tag"]: f for f in root_m["dsrl"]["value"][0]["value"]}["accm"]["value"]}
+            self.assertEqual(accm["sequ"]["value"], 3)
+
+            # Verify fixed cmty directions: max rules = -1, min rules = +1!
+            fx0 = {f["tag"]: f for f in root_m["fxrl"]["value"][0]["value"]}
+            match_sq = {
+                {x["tag"]: x["value"] for x in item["value"]}["type"]: {x["tag"]: x["value"] for x in item["value"]}["cmty"]
+                for item in fx0["sqsr"]["value"]
+            }
+            self.assertEqual(match_sq[398], -1)  # max_foreign_starting11 <=
+            self.assertEqual(match_sq[16], 1)    # min_u21_match >=
+            self.assertEqual(match_sq[122], 1)   # min_u23_first11 >=
+            self.assertEqual(match_sq[62], -1)   # max_loan_match <=
+
+            sdtr0 = {f["tag"]: f for f in {f["tag"]: f for f in fx0["snrp"]["value"]}["sdtr"]["value"][0]["value"]}
+            reg_sq = {
+                {x["tag"]: x["value"] for x in item["value"]}["type"]: {x["tag"]: x["value"] for x in item["value"]}["cmty"]
+                for item in sdtr0["sqsr"]["value"]
+            }
+            self.assertEqual(reg_sq[40], -1)   # max_foreign_gks_squad <=
+            self.assertEqual(reg_sq[38], 1)    # min_homegrown_club >=
+            self.assertEqual(reg_sq[39], 1)    # min_homegrown_squad >=
+            self.assertEqual(reg_sq[0], -1)    # annual_wage_cap <=
+            self.assertEqual(reg_sq[93], -1)   # foreign_wage_cap <=
+
+            # Verify Bundesliga Stage 0 custom points/deductions/prize + Stage 1 'rele'
+            div0 = {f["tag"]: f for f in fles[1]["value"]}
+            stgs0 = div0["stgs"]["value"]
+            self.assertEqual(len(stgs0), 2)
+            s0 = {f["tag"]: f for f in stgs0[0]["value"]}
+            self.assertEqual(s0["pwin"]["value"], 4)
+            self.assertEqual(s0["pdad"]["value"], 9)
+            self.assertEqual(len(s0["ptsd"]["value"]), 1)
+            self.assertIn("lwpz", s0)
+            self.assertIn("drpz", s0)
+            self.assertIn("apmn", s0)
+            s1 = {f["tag"]: f for f in stgs0[1]["value"]}
+            self.assertEqual(s1["id  "]["value"], fm27_rules.LeagueRuleBuilder.STAGE_ID_RELE)
+            self.assertEqual(len(s1["ftac"]["value"]), 4)
+
+            # Lossless roundtrip
+            raw1 = dbc_codec.encode_dbc_raw(bundle["dbc"])
+            raw2 = dbc_codec.encode_dbc_raw(dbc_codec.parse_dbc_raw(raw1))
+            self.assertEqual(raw1, raw2)
+
+    def test_staggered_cup_entry_and_third_place_playoff(self):
+        spec = {
+            "title": "Staggered Entry FA Cup + 3rd Place Playoff",
+            "scope": "nation",
+            "nation": 110,
+            "season_start": "2026-03-01",
+            "season_end": "2026-11-25",
+            "season_update_day": "12-15",
+            "divisions": [
+                {"comp": 130931, "level": 0, "teams": 16, "rounds": 2, "relegation_places": 2},
+                {"comp": 131126, "level": 1, "teams": 16, "rounds": 2, "promotion_places": 2, "relegation_places": 2},
+                {"comp": 130932, "level": 2, "teams": 16, "rounds": 2, "promotion_places": 2, "relegation_places": 0},
+            ],
+            "cups": [
+                {
+                    "comp": 135941,
+                    "teams": 48,
+                    "two_legged_quarters": True,
+                    "two_legged_semis": True,
+                    "third_place_playoff": True,
+                    "entry_rounds": [
+                        {"teams": 32, "new_teams": 32, "source_divisions": [130932, 131126]},
+                        {"teams": 32, "new_teams": 16, "source_divisions": [130931]},
+                    ],
+                }
+            ],
+        }
+        vres = fm27_validate.validate_spec(spec, check_db=False)
+        self.assertTrue(vres["ok"], f"Staggered cup spec failed validation: {vres['errors']}")
+        with tempfile.TemporaryDirectory() as td:
+            out_fmf = os.path.join(td, "staggered_cup.fmf")
+            fm27_rules.build_rules_from_spec(spec, out_fmf)
+            tres = fm27_rules.test_rules(out_fmf, run_simulator=False)
+            self.assertTrue(tres["ok"], f"Staggered cup failed rule tester: {tres['errors']}")
+
+            bundle = dbc_codec.extract_fmf_docs(out_fmf)
+            fles = {f["tag"]: f for f in bundle["dbc"]["meta"]}["fles"]["value"]
+            cup_m = {f["tag"]: f for f in fles[-1]["value"]}
+            rnds = {f["tag"]: f for f in cup_m["stgs"]["value"][0]["value"]}["rnds"]["value"]
+            # R1(32,new=32), R2(32,new=16), R16(16), QF(8,2leg), SF(4,2leg), 3rd(2,stnm=19), Final(2,stnm=20) -> 7 rounds
+            self.assertEqual(len(rnds), 7)
+            r_nmxt = [{f["tag"]: f["value"] for f in r["value"]}["nmxt"] for r in rnds]
+            self.assertEqual(r_nmxt, [32, 16, 0, 0, 0, 0, 0])
+            sf = {f["tag"]: f["value"] for f in rnds[4]["value"]}
+            third = {f["tag"]: f["value"] for f in rnds[5]["value"]}
+            self.assertEqual(sf["nrdw"], 6)
+            self.assertEqual(sf["nrdl"], 5)
+            self.assertEqual(fm27_rules._extract_uid({f["tag"]: f for f in rnds[5]["value"]}["stnm"]), 19)
+            self.assertEqual(third["ntms"], 2)
+
+        # Negative test: broken entry_rounds conservation caught by validate_spec
+        bad = json.loads(json.dumps(spec))
+        bad["cups"][0]["entry_rounds"][1]["teams"] = 24  # 16 + 16 != 24
+        bad_v = fm27_validate.validate_spec(bad, check_db=False)
+        self.assertFalse(bad_v["ok"])
+
+    def test_swiss_league_phase_ucl_format_and_cftp_verifier(self):
+        spec = {
+            "title": "UCL 36-Team Swiss League Phase",
+            "scope": "continent",
+            "continent": "Europe",
+            "season_start": "2026-09-15",
+            "season_end": "2027-05-30",
+            "tournaments": [
+                {
+                    "comp": 1301394,
+                    "format": "league_phase",
+                    "teams": 36,
+                    "league_phase_matches": 8,
+                    "direct_knockout_teams": 8,
+                    "playoff_knockout_teams": 16,
+                    "two_legged_knockout": True,
+                    "win_prize_money": 2100000,
+                    "draw_prize_money": 700000,
+                    "appearance_money": 18620000,
+                    "tiebreakers": ["gd", "gf", "away_goals", "wins"],
+                }
+            ],
+        }
+        vres = fm27_validate.validate_spec(spec, check_db=False)
+        self.assertTrue(vres["ok"], f"Swiss spec failed validation: {vres['errors']}")
+        with tempfile.TemporaryDirectory() as td:
+            out_fmf = os.path.join(td, "ucl_swiss.fmf")
+            fm27_rules.build_rules_from_spec(spec, out_fmf)
+            tres = fm27_rules.test_rules(out_fmf, run_simulator=False)
+            self.assertTrue(tres["ok"], f"UCL Swiss failed rule tester: {tres['errors']}")
+
+            bundle = dbc_codec.extract_fmf_docs(out_fmf)
+            fles = {f["tag"]: f for f in bundle["dbc"]["meta"]}["fles"]["value"]
+            tour_m = {f["tag"]: f for f in fles[1]["value"]}
+            st0 = {f["tag"]: f for f in tour_m["stgs"]["value"][0]["value"]}
+            cftp = st0["cftp"]["value"]
+            self.assertEqual(len(cftp), 8)
+            # Verify every team 1..36 plays 4 home + 4 away against 8 distinct opponents
+            home_c = {t: 0 for t in range(1, 37)}
+            away_c = {t: 0 for t in range(1, 37)}
+            opps = {t: set() for t in range(1, 37)}
+            for md in cftp:
+                row = {int(f["tag"][1:]): int(f["value"]) for f in md["value"]}
+                self.assertEqual(len(row), 36)
+                for a, v in row.items():
+                    b = abs(v)
+                    self.assertNotEqual(a, b)
+                    self.assertEqual(row[b], -a if v > 0 else a)
+                    opps[a].add(b)
+                    if v > 0:
+                        home_c[a] += 1
+                    else:
+                        away_c[a] += 1
+            for t in range(1, 37):
+                self.assertEqual(home_c[t], 4)
+                self.assertEqual(away_c[t], 4)
+                self.assertEqual(len(opps[t]), 8)
+
+            # Negative test: corrupt cftp asymmetry -> rule tester must catch it!
+            st0["cftp"]["value"][0]["value"][0]["value"] = 2
+            st0["cftp"]["value"][0]["value"][1]["value"] = 1  # both positive = asymmetric!
+            bad_fmf = os.path.join(td, "bad_swiss.fmf")
+            dbc_codec.pack_from_lossless_json(bundle, bad_fmf)
+            bad_res = fm27_rules.test_rules(bad_fmf, run_simulator=False)
+            self.assertFalse(bad_res["ok"])
+            self.assertTrue(any("cftp" in e["message"] for e in bad_res["errors"]))
+
+    def test_all_six_presets_validate_build_and_pass_rule_tester(self):
+        import fm27_editor_verify
+
+        presets = fm27_editor_verify.list_presets()
+        self.assertGreaterEqual(len(presets), 6)
+        with tempfile.TemporaryDirectory() as td:
+            for p_info in presets:
+                name = p_info["name"]
+                spec = fm27_editor_verify.generate_preset(name)
+                vres = fm27_validate.validate_spec(spec, check_db=False)
+                self.assertTrue(vres["ok"], f"Preset {name!r} failed validate_spec: {vres['errors']}")
+                out_fmf = os.path.join(td, f"preset_{name}.fmf")
+                fm27_rules.build_rules_from_spec(spec, out_fmf)
+                tres = fm27_rules.test_rules(out_fmf, run_simulator=False)
+                self.assertTrue(tres["ok"], f"Preset {name!r} failed test_rules: {tres['errors']}")
+                bundle = dbc_codec.extract_fmf_docs(out_fmf)
+                raw1 = dbc_codec.encode_dbc_raw(bundle["dbc"])
+                raw2 = dbc_codec.encode_dbc_raw(dbc_codec.parse_dbc_raw(raw1))
+                self.assertEqual(raw1, raw2, f"Preset {name!r} failed lossless roundtrip")
+
+    def test_official_inspector_and_editor_bridge_cli_and_mcp(self):
+        if REPO_ROOT not in sys.path:
+            sys.path.insert(0, REPO_ROOT)
+        import fm27_editor_verify
+        import mcp_server
+
+        # Presets via MCP & CLI always work offline (no Editor 27 required)
+        p_list = mcp_server.tool_rule_preset()
+        self.assertTrue(p_list["ok"])
+        self.assertGreaterEqual(len(p_list["presets"]), 6)
+        p_ucl = mcp_server.tool_rule_preset("ucl_swiss")
+        self.assertTrue(p_ucl["ok"])
+        self.assertEqual(p_ucl["spec"]["tournaments"][0]["format"], "league_phase")
+
+        cli = os.path.join(REPO_ROOT, "fm27.py")
+        cp = subprocess.run(
+            [sys.executable, "-W", "error::ResourceWarning", cli, "preset", "--list"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        self.assertIn("ucl_swiss", cp.stdout)
+        self.assertIn("relegation_playoff", cp.stdout)
+
+        procs = fm27_editor_verify.check_fm_processes()
+        self.assertIn("fm27_running", procs)
+
+        # Official sicomps & basic_comps inspection (runs automatically when Editor 27 is installed locally)
+        if fm27_editor_verify.get_sicomps_path():
+            s_res = mcp_server.tool_official_comp("comp_ger_first_1437", mode="inspect")
+            self.assertTrue(s_res["ok"], s_res)
+            self.assertEqual(s_res["summary"]["stages"][1]["id"], "rele")
+        if os.path.isdir(fm27_editor_verify.BASIC_COMPS_DIR):
+            b_res = mcp_server.tool_official_comp("chn", mode="baseline")
+            self.assertTrue(b_res["ok"], b_res)
+            self.assertEqual(b_res["nation_uid"], 110)
+
+
 if __name__ == "__main__":
     unittest.main()

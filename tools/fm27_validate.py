@@ -821,6 +821,32 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
             po = d.get("promotion_playoff_teams", 0)
             if po not in (0, 2, 4, 8):
                 _err(f"{p}.promotion_playoff_teams", f"promotion_playoff_teams must be 0, 2, 4, or 8, got {po!r}")
+            rpp = d.get("relegation_playoff_places", 0)
+            if not isinstance(rpp, int) or rpp < 0 or rpp > 8:
+                _err(f"{p}.relegation_playoff_places", f"relegation_playoff_places must be integer 0..8, got {rpp!r}")
+            for pi_i, pd in enumerate(d.get("points_deductions") or []):
+                pp = f"{p}.points_deductions[{pi_i}]"
+                if not isinstance(pd, dict) or (pd.get("club") is None and pd.get("club_id") is None):
+                    _err(pp, "points_deductions entry requires 'club' or 'club_id'")
+                elif not isinstance(pd.get("points"), int) or pd["points"] <= 0:
+                    _err(f"{pp}.points", f"points deduction must be a positive integer, got {pd.get('points')!r}")
+            for tb_i, tb in enumerate(d.get("tiebreakers") or []):
+                if isinstance(tb, str):
+                    s = tb.strip()
+                    if not s.isdigit() and s.lower() not in (
+                        "gd", "goal_difference", "gf", "goals_for", "wins", "games_won",
+                        "h2h", "own_match", "away_goals", "goals_for_away", "seeding",
+                        "coefficient", "uefa_club_coefficient", "h2h_finished", "own_match_when_finished",
+                        "h2h_away_goals", "goals_for_away_own_match", "away_wins", "games_won_away",
+                        "h2h_gd", "goal_difference_own_match", "fair_play", "discipline",
+                        "discipline_red_2_yellow_1", "ga", "goals_against", "h2h_gf",
+                        "goals_for_own_match", "h2h_wins", "goal_won_own_match",
+                    ) and s not in (
+                        "净胜球", "进球数", "总进球", "胜场", "胜场数", "胜负关系", "相互战绩",
+                        "客场进球", "种子排名", "欧战积分", "客场胜场", "胜负关系净胜球",
+                        "公平竞赛", "失球数", "胜负关系进球", "胜负关系胜场",
+                    ):
+                        _err(f"{p}.tiebreakers[{tb_i}]", f"Unknown tiebreaker alias {tb!r}")
             for dk in ("start_date", "end_date"):
                 if d.get(dk) is not None and not _is_valid_iso_date(d[dk]):
                     _err(f"{p}.{dk}", f"Invalid ISO date: {d[dk]!r}")
@@ -864,11 +890,32 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
             if not isinstance(c, dict) or "comp" not in c:
                 _err(p, "Cup entry requires 'comp'")
                 continue
-            ct = c.get("teams", 32)
-            if not isinstance(ct, int) or ct < 2:
-                _err(f"{p}.teams", f"Cup teams must be >= 2, got {ct!r}")
-            elif (ct & (ct - 1)) != 0:
-                _warn(f"{p}.teams", f"Cup teams={ct} is not a power of 2 (recommended: 8/16/32/64)")
+            er_list = c.get("entry_rounds") or []
+            if er_list:
+                alive = 0
+                for eri, er in enumerate(er_list):
+                    ep = f"{p}.entry_rounds[{eri}]"
+                    if not isinstance(er, dict) or not isinstance(er.get("teams"), int):
+                        _err(ep, "entry_rounds item must be an object with integer 'teams'")
+                        break
+                    rt = er["teams"]
+                    rn = er.get("new_teams", rt if eri == 0 else 0)
+                    if not isinstance(rn, int) or rn < 0 or alive + rn != rt:
+                        _err(ep, f"Staggered cup conservation error: alive({alive}) + new_teams({rn}) != teams({rt})")
+                        break
+                    if rt < 2 or (rt % 2) != 0:
+                        _err(ep, f"entry_rounds teams must be even >= 2, got {rt}")
+                        break
+                    alive = rt // 2
+                else:
+                    if alive >= 2 and (alive & (alive - 1)) != 0:
+                        _err(f"{p}.entry_rounds", f"Remaining {alive} teams after entry_rounds is not a power of 2")
+            else:
+                ct = c.get("teams", 32)
+                if not isinstance(ct, int) or ct < 2:
+                    _err(f"{p}.teams", f"Cup teams must be >= 2, got {ct!r}")
+                elif (ct & (ct - 1)) != 0:
+                    _warn(f"{p}.teams", f"Cup teams={ct} is not a power of 2 (recommended: 8/16/32/64)")
             for dk in ("start_date", "end_date"):
                 if c.get(dk) is not None and not _is_valid_iso_date(c[dk]):
                     _err(f"{p}.{dk}", f"Invalid ISO date: {c[dk]!r}")
@@ -900,9 +947,28 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
                 continue
             teams = t.get("teams", 32)
             groups = t.get("groups", 8)
+            fmt = str(t.get("format", "auto")).strip().lower()
+            if fmt not in ("auto", "groups_knockout", "knockout", "league_phase", "swiss"):
+                _err(f"{p}.format", f"Invalid tournament format {fmt!r} (expected auto/groups_knockout/knockout/league_phase/swiss)")
             if not isinstance(teams, int) or teams < 2:
                 _err(f"{p}.teams", f"Tournament teams must be >= 2, got {teams!r}")
-            if isinstance(groups, int) and groups >= 2 and isinstance(teams, int) and teams < groups * 2:
+            if fmt in ("league_phase", "swiss"):
+                lpm = t.get("league_phase_matches", 8)
+                dko = t.get("direct_knockout_teams", 8)
+                pko = t.get("playoff_knockout_teams", 16)
+                if isinstance(teams, int) and (teams < 4 or (teams % 2) != 0):
+                    _err(f"{p}.teams", f"League phase / Swiss requires even teams >= 4, got {teams!r}")
+                if not isinstance(lpm, int) or lpm < 2 or (lpm % 2) != 0 or (isinstance(teams, int) and lpm >= teams):
+                    _err(f"{p}.league_phase_matches", f"league_phase_matches must be an even integer in 2..{teams-2 if isinstance(teams, int) else 'N-2'}, got {lpm!r}")
+                if isinstance(dko, int) and isinstance(pko, int):
+                    if isinstance(teams, int) and dko + pko > teams:
+                        _err(p, f"direct_knockout_teams ({dko}) + playoff_knockout_teams ({pko}) exceeds teams ({teams})")
+                    if pko > 0 and (pko % 2) != 0:
+                        _err(f"{p}.playoff_knockout_teams", f"playoff_knockout_teams must be even, got {pko!r}")
+                    r16 = dko + (pko // 2)
+                    if r16 < 2 or (r16 & (r16 - 1)) != 0:
+                        _err(p, f"direct_knockout_teams + playoff_knockout_teams//2 = {r16} must be a power of 2 (e.g. 8/16/32)")
+            elif isinstance(groups, int) and groups >= 2 and isinstance(teams, int) and teams < groups * 2:
                 _err(f"{p}.groups", f"Tournament teams={teams} is too small for {groups} groups (min {groups * 2})")
             for dk in ("start_date", "end_date", "group_end_date"):
                 if t.get(dk) is not None and not _is_valid_iso_date(t[dk]):

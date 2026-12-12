@@ -24,6 +24,7 @@ sys.path.insert(0, TOOLS_DIR)
 import dbc_codec
 import fm27_db_index
 import fm27_db_verify
+import fm27_editor_verify
 import fm27_rules
 import fm27_schema
 import fm27_validate
@@ -362,18 +363,82 @@ def cmd_test(args):
         else:
             fm27_db_verify.print_db_verify_report(out)
 
-    if args.open_editor:
-        import subprocess
-        ed_dir = fm27_db_index.detect_fm27_paths()["editor_data_dir"]
-        os.makedirs(ed_dir, exist_ok=True)
-        dst = os.path.join(ed_dir, os.path.basename(args.fmf))
-        if os.path.abspath(args.fmf).lower() != os.path.abspath(dst).lower():
-            shutil.copy2(args.fmf, dst)
-            print(f"Copied to {dst}")
-        if os.path.exists(fm27_rules.EDITOR_EXE_PATH):
-            subprocess.Popen([fm27_rules.EDITOR_EXE_PATH])
-            print("Launched official Editor 27.")
+    if args.stage_editor or args.open_editor:
+        st = fm27_editor_verify.stage_for_editor(
+            args.fmf,
+            launch=bool(args.open_editor),
+            force_launch=bool(args.force_launch),
+        )
+        if not args.json:
+            if st.get("staged_path"):
+                print(f"Staged to Editor 27 data dir: {st['staged_path']}")
+            print(f"Editor 27: {st['launch_note']}")
     sys.exit(0 if ok else 1)
+
+
+def cmd_official(args):
+    if args.baseline:
+        res = fm27_editor_verify.get_nation_baseline(args.query)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        if not res["ok"]:
+            print(f"fm27: {res['error']}", file=sys.stderr)
+            sys.exit(1)
+        print(f"=== Official basic_comps baseline: {res['file']} (nation_uid={res['nation_uid']}) ===")
+        for r in res["required_teams"]:
+            print(f"  {r['comp_uid']:>10d} | {r['min_teams']:>3d}..{r['max_teams']:<3d} | {r['comp_name']}")
+        return
+
+    if args.inspect:
+        res = fm27_editor_verify.inspect_official_comp(args.query)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return
+        if not res["ok"]:
+            print(f"fm27: {res['error']}", file=sys.stderr)
+            sys.exit(1)
+        s = res["summary"]
+        print(f"=== Official SI Competition: {res['file']} ({res['parsed_bytes']}/{res['total_bytes']}B) ===")
+        print(f"  ftye={s['ftye']} comp={s['comp_uid']} nation={s['nation_uid']} type={s['type']} level={s['level']} ygap={s['ygap']} fxrl={s['fxrl_count']}")
+        for st in s["stages"]:
+            extra = []
+            if st.get("has_cftp"):
+                extra.append(f"cftp={st['cftp_matchdays']}md")
+            for k in ("prmr", "relr", "tppr", "btpr"):
+                if k in st:
+                    extra.append(f"{k}={st[k]}")
+            print(f"  stage[{st['index']}] id={st['id']!r} type={st['type']} ntms={st['teams']} nrds={st['rounds']} ngps={st['groups']} {' '.join(extra)}")
+            for ri, cr in enumerate(st.get("cup_rounds") or []):
+                print(f"    rnd[{ri}] stnm={cr['stnm']} ntms={cr['ntms']} nmxt={cr['nmxt']} nmmt={cr['nmmt']} nmlg={cr['nmlg']}")
+        return
+
+    res = fm27_editor_verify.search_official_comps(args.query, limit=args.limit)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    if not res["ok"]:
+        print(f"fm27: {res['error']}", file=sys.stderr)
+        sys.exit(1)
+    for m in res["matches"]:
+        print(f"  {m}")
+    print(f"Total matches: {res['total_matches']} (of {res['total_files']} official SI comps)")
+
+
+def cmd_preset(args):
+    if args.list or not args.name:
+        for p in fm27_editor_verify.list_presets():
+            print(f"  {p['name']:20s} | {p['description']}")
+        return
+    spec = fm27_editor_verify.generate_preset(args.name)
+    txt = json.dumps(spec, ensure_ascii=False, indent=2)
+    if args.out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(txt + "\n")
+        print(f"Wrote preset {args.name!r} -> {args.out}")
+    else:
+        print(txt)
 
 
 def cmd_inspect(args):
@@ -482,7 +547,21 @@ def main():
     p_tst.add_argument("--no-sim", action="store_true")
     p_tst.add_argument("--skip-uid-check", action="store_true", help="Skip SQLite entity UID existence check")
     p_tst.add_argument("--json", action="store_true")
-    p_tst.add_argument("--open-editor", action="store_true")
+    p_tst.add_argument("--stage-editor", action="store_true", help="Copy verified .fmf into Editor 27 editor data/ without launching GUI")
+    p_tst.add_argument("--open-editor", action="store_true", help="Stage verified .fmf and launch official Editor 27 (skipped if FM27 is running unless --force-launch)")
+    p_tst.add_argument("--force-launch", action="store_true", help="Launch Editor 27 even if FM27 game is currently running")
+
+    p_off = sub.add_parser("official", help="Search/inspect official SI FM27 competition rules (sicomps/comps.dbc) & basic_comps baselines")
+    p_off.add_argument("query", nargs="?", default="")
+    p_off.add_argument("--inspect", action="store_true", help="Decode and summarize the first matching official .dbc rule")
+    p_off.add_argument("--baseline", action="store_true", help="Show official basic_comps/*.xml team-count baseline for a nation code (e.g. chn/ger/eng) or UID")
+    p_off.add_argument("--limit", type=int, default=25)
+    p_off.add_argument("--json", action="store_true")
+
+    p_pre = sub.add_parser("preset", help="List or scaffold guaranteed-valid League & Advanced Rules JSON presets")
+    p_pre.add_argument("name", nargs="?", default=None, help="Preset name (pyramid/relegation_playoff/split/staggered_cup/ucl_swiss/world_cup)")
+    p_pre.add_argument("--list", action="store_true", help="List available rule presets")
+    p_pre.add_argument("--out", default=None, help="Write preset JSON to file instead of stdout")
 
     p_ins = sub.add_parser("inspect", help="Inspect changes and rules inside any .fmf")
     p_ins.add_argument("fmf")
@@ -517,6 +596,8 @@ def main():
             "schema": cmd_schema,
             "build": cmd_build,
             "test": cmd_test,
+            "official": cmd_official,
+            "preset": cmd_preset,
             "inspect": cmd_inspect,
             "validate": cmd_validate,
             "export-json": cmd_export_json,

@@ -28,6 +28,7 @@ if TOOLS_DIR not in sys.path:
 import dbc_codec
 import fm27_db_index
 import fm27_db_verify
+import fm27_editor_verify
 import fm27_rules
 import fm27_schema
 import fm27_validate
@@ -366,6 +367,28 @@ def tool_roundtrip_json(action: str, src_path: str, out_path: str, mode: str = "
     return {"ok": False, "error": f"Unsupported action {action!r}; expected 'export' or 'import'"}
 
 
+def tool_official_comp(query: str, mode: str = "search", limit: int = 20) -> Dict[str, Any]:
+    """Search or inspect official SI FM27 competition rules (`sicomps/comps.dbc`) or `basic_comps` baselines.
+
+    `mode`: `'search'` (filenames), `'inspect'` (decode first match), or `'baseline'` (nation team counts).
+    """
+    if mode == "baseline":
+        return fm27_editor_verify.get_nation_baseline(query)
+    if mode == "inspect":
+        return fm27_editor_verify.inspect_official_comp(query)
+    return fm27_editor_verify.search_official_comps(query, limit=limit)
+
+
+def tool_rule_preset(name: str = None) -> Dict[str, Any]:
+    """List available league/advanced rule presets (`name=None`) or return a ready-to-build JSON spec."""
+    if not name:
+        return {"ok": True, "presets": fm27_editor_verify.list_presets()}
+    try:
+        return {"ok": True, "name": name, "spec": fm27_editor_verify.generate_preset(name)}
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+
+
 # ---------------------------------------------------------------------------
 # Optional MCP Server Binding (only imported when launched as an MCP server)
 # ---------------------------------------------------------------------------
@@ -393,6 +416,8 @@ def create_mcp_server():
     mcp.tool(name="fm27_test_fmf")(tool_test_fmf)
     mcp.tool(name="fm27_inspect_fmf")(tool_inspect_fmf)
     mcp.tool(name="fm27_roundtrip_json")(tool_roundtrip_json)
+    mcp.tool(name="fm27_official_comp")(tool_official_comp)
+    mcp.tool(name="fm27_rule_preset")(tool_rule_preset)
     return mcp
 
 

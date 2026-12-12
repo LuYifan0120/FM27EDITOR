@@ -37,13 +37,43 @@ def is_full_schema(schema: dict) -> bool:
     return isinstance(schema, dict) and len(schema.get("fields", {})) > len(fm27_db_catalog.BUILTIN_FIELDS) + 50
 
 
+ENTITY_TO_DTTY = {
+    "award": 0,
+    "person": 1,
+    "player": 1,
+    "staff": 1,
+    "non player": 1,
+    "official": 1,
+    "city": 2,
+    "club": 3,
+    "club b team": 3,
+    "club c team": 3,
+    "club d team": 3,
+    "continent": 5,
+    "national team container": 9,
+    "national_team": 9,
+    "nation": 10,
+    "stadium": 21,
+    "comp": 25,
+    "competition": 25,
+}
+
+
 def _ensure_builtin_defaults(schema: dict) -> dict:
     tables = schema.setdefault("tables", {})
     for k, v in BUILTIN_TABLES.items():
         tables.setdefault(k, v)
     fields = schema.setdefault("fields", {})
+    for code, entry in fields.items():
+        if "dtty" not in entry:
+            ent = entry.get("entity", "")
+            if ent in ENTITY_TO_DTTY:
+                entry["dtty"] = ENTITY_TO_DTTY[ent]
     for code, info in fm27_db_catalog.BUILTIN_FIELDS.items():
-        fields.setdefault(code, dict(info))
+        if code not in fields:
+            fields[code] = dict(info)
+        elif "dtty" not in fields[code] and "dtty" in info:
+            fields[code]["dtty"] = info["dtty"]
     schema.setdefault("enums", {})
     by_entity = schema.setdefault("by_entity", {})
     builtin_by_ent = fm27_db_catalog.build_by_entity()
@@ -102,7 +132,8 @@ def _parse_enum_list(list_el):
     return vals
 
 
-def build_schema(xml_root: str = None, out_json: str = SCHEMA_JSON_PATH, write_empty: bool = False) -> dict:
+def build_schema(xml_root: str = None, out_json: str = SCHEMA_JSON_PATH, write_empty: bool = False,
+                 write_file: bool = True) -> dict:
     xml_root = xml_root or _resolve_xml_root()
     has_xml = has_extracted_xmls(xml_root)
     enums = {}
@@ -214,7 +245,7 @@ def build_schema(xml_root: str = None, out_json: str = SCHEMA_JSON_PATH, write_e
         "entities": {k: len(v) for k, v in fields_by_entity.items()},
         "by_entity": fields_by_entity,
     })
-    if has_xml or write_empty:
+    if write_file and (has_xml or write_empty):
         os.makedirs(os.path.dirname(out_json), exist_ok=True)
         with open(out_json, "w", encoding="utf-8") as f:
             json.dump(schema, f, ensure_ascii=False, indent=2)
@@ -223,7 +254,8 @@ def build_schema(xml_root: str = None, out_json: str = SCHEMA_JSON_PATH, write_e
 
 def load_schema(path: str = SCHEMA_JSON_PATH) -> dict:
     if not os.path.exists(path):
-        return build_schema(out_json=path, write_empty=False)
+        is_default = os.path.abspath(path) == os.path.abspath(SCHEMA_JSON_PATH)
+        return build_schema(out_json=path, write_empty=False, write_file=is_default)
     with open(path, encoding="utf-8") as f:
         return _ensure_builtin_defaults(json.load(f))
 
