@@ -363,13 +363,29 @@ def cmd_test(args):
         else:
             fm27_db_verify.print_db_verify_report(out)
 
+    if args.verify_values:
+        args.re_verify = True
+
     if args.re_verify and ok:
         import fm27_editor_re_verify
+        expected_values = None
+        if args.verify_values:
+            manifest_path = args.fmf + ".values.json"
+            if os.path.isfile(manifest_path):
+                try:
+                    with open(manifest_path, "r", encoding="utf-8") as mf:
+                        expected_values = json.load(mf).get("values")
+                except (OSError, ValueError) as e:
+                    print(f"Warning: failed to read value manifest {manifest_path}: {e}", file=sys.stderr)
+            else:
+                print(f"Note: {manifest_path} not found; comparing the patch's own decoded values.", file=sys.stderr)
         rres = fm27_editor_re_verify.verify_with_editor_re(
             args.fmf,
             timeout=args.re_timeout,
             skip_offline=args.re_skip_offline,
             force=args.re_force,
+            save_after_load=bool(args.verify_values),
+            expected_values=expected_values,
         )
         if args.json:
             print(json.dumps(rres, ensure_ascii=False, indent=2))
@@ -384,6 +400,19 @@ def cmd_test(args):
                 print("  activated: " + "; ".join(rres["activated_leagues"]))
             if rres.get("error"):
                 print(f"  error: {rres['error']}")
+            vr = rres.get("value_report")
+            if vr:
+                print(
+                    f"  values: {vr.get('matched')}/{vr.get('checked')} matched, "
+                    f"missing={vr.get('missing_count')}, mismatched={vr.get('mismatched_count')} "
+                    f"(source={vr.get('source')})"
+                )
+                for mm in vr.get("mismatched", [])[:5]:
+                    print(f"    mismatch {mm.get('key')}: expected {mm.get('expected')!r}, actual {mm.get('actual')!r}")
+                for mm in vr.get("missing", [])[:5]:
+                    print(f"    missing {mm.get('key')}: expected {mm.get('expected')!r}")
+                if vr.get("error"):
+                    print(f"    value error: {vr['error']}")
         ok = bool(rres.get("ok"))
 
     if args.stage_editor or args.open_editor:
@@ -577,6 +606,7 @@ def main():
     p_tst.add_argument("--re-timeout", type=int, default=180, help="Timeout in seconds for --re-verify (default: 180)")
     p_tst.add_argument("--re-skip-offline", action="store_true", help="Skip the RE verifier's own offline checks and test directly in Editor 27")
     p_tst.add_argument("--re-force", action="store_true", help="Allow --re-verify to launch Editor 27 even if FM27/Editor is already running")
+    p_tst.add_argument("--verify-values", action="store_true", help="Save Editor Data in official Editor 27 and compare every intended value (implies --re-verify; auto-loads <fmf>.values.json)")
 
     p_off = sub.add_parser("official", help="Search/inspect official SI FM27 competition rules (sicomps/comps.dbc) & basic_comps baselines")
     p_off.add_argument("query", nargs="?", default="")

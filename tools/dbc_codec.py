@@ -40,6 +40,8 @@ import os
 import secrets
 import struct
 import sys
+from typing import Any, Dict, List
+
 import zstandard as z
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -519,6 +521,8 @@ class PatchBuilder:
         self._next_new_db_id = 2002200001
         self._allocated_uids = set()
         self.refs = {}  # symbolic ref name -> {"kind", "db_id", "uid"}
+        # Pre-encoding scalar values for official Editor value verification.
+        self.value_manifest: List[Dict[str, Any]] = []
 
     def _alloc_new_ids(self, db_id: int = None, uid: int = None) -> tuple:
         """Allocate collision-free (db_id, uid) cleanly above FM27's 2700_fm max UID (2002042637)."""
@@ -568,6 +572,20 @@ class PatchBuilder:
         if extra_fields:
             rec.extend(extra_fields)
         self.changes.append(rec)
+        _scalar_types = {
+            TYPE_BOOL, TYPE_I8, TYPE_U8, TYPE_I16, TYPE_U16,
+            TYPE_I32, TYPE_U32, TYPE_I64, TYPE_U64,
+            TYPE_F32, TYPE_F64, TYPE_STRING,
+        }
+        if nwvl_type in _scalar_types and not any(
+            isinstance(f, dict) and f.get("tag") == "lsop" for f in (extra_fields or [])
+        ):
+            self.value_manifest.append({
+                "dtty": dtty,
+                "duni": [db_id, uid],
+                "prty": prty,
+                "value": nwvl_val,
+            })
 
     def _lookup_old_person(self, uid: int):
         try:
@@ -2710,6 +2728,17 @@ def build_from_spec(spec: dict, out_path: str, mode: str = "afe0") -> dict:
     res = pb.write_fmf(out_path, magic=magic, comp_mode=comp_mode)
     if pb.refs:
         res["refs"] = dict(pb.refs)
+    manifest_path = out_path + ".values.json"
+    try:
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {"title": spec.get("title", ""), "values": pb.value_manifest},
+                f, ensure_ascii=False, indent=2,
+            )
+        res["values_manifest"] = manifest_path
+        res["value_count"] = len(pb.value_manifest)
+    except OSError:
+        pass
     return res
 
 

@@ -41,6 +41,7 @@ Reverse-engineered internal architecture (ImageBase ``0x140000000``):
 """
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -315,6 +316,28 @@ function executeInProcessVerification() {
         const hasRulesInEditor = (!ruleGroup.isNull()) || (!advRules.isNull()) || (hasCont !== 0) || (hasIntl !== 0);
         const loadSucceeded = (onLodcRet === 1) && (loadModalBoxes.length === 0) && (hasRulesInEditor || dbChanges > 0 || CONFIG.allow_empty_patch);
 
+        // 4b. Optional: official Save Editor Data (savd) rewrites the mounted
+        // temp copy with the editor-normalized patch.  The Python side parses it
+        // and compares every scalar value against the input patch.
+        let saveRet = 0;
+        let saveErr = "";
+        if (loadSucceeded && CONFIG.save_after_load) {
+            try {
+                const savdEv = Memory.alloc(256);
+                fn_event_ctor(savdEv, 0x73617664, 0);
+                saveRet = fn_controls_ev(controlsPanel, 0x73617664, savdEv);
+                fn_rec_dtor(savdEv);
+                Thread.sleep(1.0);
+                try {
+                    File.writeAllBytes(CONFIG.saved_copy_path, File.readAllBytes(CONFIG.fmf_path));
+                } catch (e) {
+                    saveErr += " copy_failed:" + e;
+                }
+            } catch (e) {
+                saveErr = String(e);
+            }
+        }
+
         // 5. Execute official Rules -> Test Rules in-process
         let testBranch = "skipped";
         let testCallRet = 0;
@@ -370,7 +393,9 @@ function executeInProcessVerification() {
             tester_err_vec_count: testerErrVecCount,
             load_modal_boxes: loadModalBoxes,
             test_modal_boxes: testModalBoxes,
-            rule_test_errors: ruleTestErrors
+            rule_test_errors: ruleTestErrors,
+            save_ret: saveRet,
+            save_error: saveErr
         });
     } catch (err) {
         send({
@@ -567,12 +592,148 @@ def _run_editor_frida_once(
         _ensure_pid_terminated(proc)
 
 
+def _change_key(ch: List[Dict[str, Any]]) -> Tuple[Any, Any, Any]:
+    f = {x.get("tag"): x for x in ch}
+    dtty = f.get("dtty", {}).get("value")
+    duni = f.get("duni", {}).get("value")
+    prty = f.get("prty", {}).get("value")
+    if isinstance(duni, list):
+        duni = tuple(duni)
+    return (dtty, duni, prty)
+
+
+def _change_value(ch: List[Dict[str, Any]]) -> Optional[Tuple[Any, Any]]:
+    f = {x.get("tag"): x for x in ch}
+    n = f.get("nwvl")
+    if not isinstance(n, dict):
+        return None
+    return (n.get("type"), n.get("value"))
+
+
+def _values_equal(a: Optional[Tuple[Any, Any]], b: Optional[Tuple[Any, Any]]) -> bool:
+    if a == b:
+        return True
+    if a is None or b is None:
+        return False
+    va, vb = a[1], b[1]
+    if isinstance(va, int) and isinstance(vb, int) and va == vb:
+        return True
+    if (
+        isinstance(va, (int, float)) and isinstance(vb, (int, float))
+        and not isinstance(va, bool) and not isinstance(vb, bool)
+    ):
+        return abs(float(va) - float(vb)) <= max(1e-6, abs(float(va)) * 1e-6)
+    if isinstance(va, str) and isinstance(vb, str):
+        return va.replace("\x00", "") == vb.replace("\x00", "")
+    return False
+
+
+def _fourcc_u32(v: Any) -> int:
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str) and len(v) == 4:
+        return int.from_bytes(v.encode("latin1"), "big")
+    raise ValueError(f"prty must be an int or 4-char FourCC, got {v!r}")
+
+
+def _manifest_map(entries: List[Dict[str, Any]]) -> Dict[Tuple[Any, Any, Any], Any]:
+    out: Dict[Tuple[Any, Any, Any], Any] = {}
+    for e in entries:
+        duni = e.get("duni")
+        if isinstance(duni, list):
+            duni = tuple(duni)
+        out[(e.get("dtty"), duni, _fourcc_u32(e.get("prty")))] = e.get("value")
+    return out
+
+
+def _raw_values_equal(expected: Any, actual: Any) -> bool:
+    if expected == actual:
+        return True
+    if isinstance(expected, int) and isinstance(actual, int):
+        return expected == actual
+    if (
+        isinstance(expected, (int, float)) and isinstance(actual, (int, float))
+        and not isinstance(expected, bool) and not isinstance(actual, bool)
+    ):
+        return abs(float(expected) - float(actual)) <= max(1e-6, abs(float(expected)) * 1e-6)
+    if isinstance(expected, str) and isinstance(actual, str):
+        return expected.replace("\x00", "") == actual.replace("\x00", "")
+    return False
+
+
+def compare_patch_values(
+    original_bundle: Dict[str, Any],
+    saved_bundle: Dict[str, Any],
+    expected_values: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Compare scalar values with the official-saved copy.
+
+    With ``expected_values`` the intended (pre-encoding) values are compared,
+    which catches signed-integer truncation (e.g. intended CA=196 stored as U8
+    and read back as -60).  Without it, the patch's decoded values are compared.
+    """
+    def _scalar_map(bundle: Dict[str, Any]) -> Dict[Tuple[Any, Any, Any], Tuple[Any, Any]]:
+        out: Dict[Tuple[Any, Any, Any], Tuple[Any, Any]] = {}
+        for ch in bundle.get("dbc", {}).get("changes", []):
+            tags = {x.get("tag") for x in ch}
+            if "lsop" in tags or "nwvl" not in tags or "prty" not in tags:
+                continue
+            key = _change_key(ch)
+            if key[2] is None:
+                continue
+            val = _change_value(ch)
+            if val is not None:
+                out[key] = val
+        return out
+
+    saved_map = _scalar_map(saved_bundle)
+    if expected_values is not None:
+        original: Dict[Tuple[Any, Any, Any], Any] = _manifest_map(expected_values)
+        expected_label = "intended"
+        def _eq(expected: Any, saved: Tuple[Any, Any]) -> bool:
+            return _raw_values_equal(expected, saved[1])
+        def _actual(saved: Tuple[Any, Any]) -> Any:
+            return saved[1]
+    else:
+        original = _scalar_map(original_bundle)
+        expected_label = "patch"
+        def _eq(expected: Tuple[Any, Any], saved: Tuple[Any, Any]) -> bool:
+            return _values_equal(expected, saved)
+        def _actual(saved: Tuple[Any, Any]) -> Any:
+            return list(saved)
+
+    matched = 0
+    missing: List[Dict[str, Any]] = []
+    mismatched: List[Dict[str, Any]] = []
+    for key, expected in original.items():
+        if key not in saved_map:
+            missing.append({"key": list(key), "expected": expected})
+        elif _eq(expected, saved_map[key]):
+            matched += 1
+        else:
+            mismatched.append({"key": list(key), "expected": expected, "actual": _actual(saved_map[key])})
+    extra = len(set(saved_map) - set(original))
+    return {
+        "ok": not missing and not mismatched,
+        "source": expected_label,
+        "checked": len(original),
+        "matched": matched,
+        "missing_count": len(missing),
+        "mismatched_count": len(mismatched),
+        "saved_extra": extra,
+        "missing": missing[:20],
+        "mismatched": mismatched[:20],
+    }
+
+
 def verify_with_editor_re(
     fmf_path: str,
     timeout: int = 180,
     run_rules_test: bool = True,
     skip_offline: bool = False,
     force: bool = False,
+    save_after_load: bool = False,
+    expected_values: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Verify an ``.fmf`` patch in official Editor 27 via pure in-process RE calls (zero GUI automation)."""
     started = time.time()
@@ -625,6 +786,7 @@ def verify_with_editor_re(
     offline_ok = None
     db_report = None
     rule_report = None
+    bundle = None
     try:
         bundle = dbc_codec.extract_fmf_docs(abs_fmf)
         meta = {f["tag"]: f for f in bundle["dbc"]["meta"]}
@@ -697,6 +859,8 @@ def verify_with_editor_re(
         "inner_ext": inner_ext,
         "run_rules_test": bool(run_rules_test),
         "allow_empty_patch": bool(allow_empty_patch),
+        "save_after_load": bool(save_after_load),
+        "saved_copy_path": os.path.join(verify_tmp, "__editor_saved_copy.fmf"),
     }
     agent_js = FRIDA_AGENT_JS_TEMPLATE.replace("__CONFIG_JSON__", json.dumps(cfg, ensure_ascii=False))
 
@@ -775,6 +939,31 @@ def verify_with_editor_re(
         has_rules_actual = bool(payload.get("has_rules_in_editor") or has_rules)
         load_succeeded = bool(payload.get("load_succeeded"))
 
+        value_report: Optional[Dict[str, Any]] = None
+        if save_after_load and load_succeeded:
+            try:
+                orig_bundle = bundle if bundle is not None else dbc_codec.extract_fmf_docs(abs_fmf)
+                saved_path = cfg["saved_copy_path"] if os.path.isfile(cfg["saved_copy_path"]) else run_fmf
+                saved_bundle = dbc_codec.extract_fmf_docs(saved_path)
+                value_report = compare_patch_values(orig_bundle, saved_bundle, expected_values=expected_values)
+                with open(abs_fmf, "rb") as rf:
+                    input_sha = hashlib.sha256(rf.read()).hexdigest()
+                with open(saved_path, "rb") as rf:
+                    saved_sha = hashlib.sha256(rf.read()).hexdigest()
+                value_report.update({
+                    "save_ret": payload.get("save_ret"),
+                    "save_error": payload.get("save_error"),
+                    "saved_size": os.path.getsize(saved_path),
+                    "saved_from_copy": saved_path == cfg["saved_copy_path"],
+                    "input_sha256": input_sha,
+                    "saved_sha256": saved_sha,
+                })
+                if saved_sha == input_sha and value_report["checked"] > 0:
+                    value_report["ok"] = False
+                    value_report["error"] = "Editor did not rewrite the archive on Save Editor Data (savd)."
+            except Exception as e:
+                value_report = {"ok": False, "error": f"Official save/repack comparison failed: {e}"}
+
         if not load_succeeded:
             reason = (
                 messages[0]
@@ -814,7 +1003,8 @@ def verify_with_editor_re(
                 and len(rule_errs) == 0
                 and tester_err_cnt == 0
             )
-            ok = bool(load_ok and test_rules_ok)
+            values_ok = value_report.get("ok") if value_report is not None else True
+            ok = bool(load_ok and test_rules_ok and values_ok)
             result: Dict[str, Any] = {
                 "ok": ok,
                 "mode": "rules",
@@ -825,6 +1015,7 @@ def verify_with_editor_re(
                 "division_count": payload.get("division_count", 0),
                 "db_changes": payload.get("db_changes", 0),
                 "test_branch": payload.get("test_branch"),
+                "value_report": value_report,
                 "editor_messages": messages,
                 "elapsed_sec": round(time.time() - started, 2),
             }
@@ -841,14 +1032,17 @@ def verify_with_editor_re(
                     result["error"] = comp_errors.splitlines()[0].replace("\u200b", "")
                 elif not non_base_activated:
                     result["error"] = "Editor 27 Test Rules did not activate patch-specific leagues."
+                elif not values_ok:
+                    result["error"] = "Official Editor 27 saved values differ from the input patch."
                 else:
                     result["error"] = f"Official Editor 27 Test Rules failed (internal error count={tester_err_cnt})."
             return result
 
         # DB-only patch or --no-rules-test
         test_rules_ok_val: Optional[bool] = None
+        values_ok = value_report.get("ok") if value_report is not None else True
         return {
-            "ok": bool(load_succeeded),
+            "ok": bool(load_succeeded and values_ok),
             "mode": "rules" if has_rules_actual else "db_only",
             "offline_ok": offline_ok,
             "load_ok": bool(load_succeeded),
@@ -856,6 +1050,7 @@ def verify_with_editor_re(
             "activated_leagues": activated,
             "division_count": payload.get("division_count", 0),
             "db_changes": payload.get("db_changes", 0),
+            "value_report": value_report,
             "editor_messages": messages,
             "elapsed_sec": round(time.time() - started, 2),
         }

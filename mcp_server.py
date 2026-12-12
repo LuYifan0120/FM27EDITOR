@@ -310,9 +310,17 @@ def tool_re_verify_fmf(
     run_rules_test: bool = True,
     skip_offline: bool = False,
     force: bool = False,
+    verify_values: bool = False,
 ) -> Dict[str, Any]:
-    """Load an .fmf in official Editor 27 via pure in-process RE (no GUI) and run Test Rules."""
+    """Load an .fmf in official Editor 27 via pure in-process RE, run Test Rules, and optionally verify every saved value."""
     import fm27_editor_re_verify
+
+    expected_values = None
+    if verify_values:
+        manifest_path = fmf_path + ".values.json"
+        if os.path.isfile(manifest_path):
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                expected_values = json.load(mf).get("values")
 
     return fm27_editor_re_verify.verify_with_editor_re(
         fmf_path,
@@ -320,6 +328,8 @@ def tool_re_verify_fmf(
         run_rules_test=run_rules_test,
         skip_offline=skip_offline,
         force=force,
+        save_after_load=verify_values,
+        expected_values=expected_values,
     )
 
 

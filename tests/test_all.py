@@ -1959,6 +1959,41 @@ class TestEditorReVerifyModule(unittest.TestCase):
                 self.assertEqual(f.read(), "<orig/>")
             self.assertFalse(os.path.exists(extra_xml))
 
+    def test_value_manifest_records_pre_encoding_value(self):
+        import dbc_codec
+
+        pb = dbc_codec.PatchBuilder("manifest-test")
+        pb.add_raw_change(1, 123, 123, "PCAB", dbc_codec.TYPE_U8, 196)
+        self.assertEqual(
+            pb.value_manifest[-1],
+            {"dtty": 1, "duni": [123, 123], "prty": "PCAB", "value": 196},
+        )
+
+    def test_value_comparator_detects_signed_truncation(self):
+        import fm27_editor_re_verify
+
+        prty = int.from_bytes(b"PCAB", "big")
+
+        def chg(v):
+            return [
+                {"tag": "dtty", "type": 17, "value": 1},
+                {"tag": "duni", "type": 15, "value": [123, 123]},
+                {"tag": "prty", "type": 2, "value": prty},
+                {"tag": "nwvl", "type": 17, "value": v},
+            ]
+
+        bundle = {"dbc": {"changes": [chg(-60)]}}
+        bad = [{"dtty": 1, "duni": [123, 123], "prty": "PCAB", "value": 196}]
+        rep = fm27_editor_re_verify.compare_patch_values(bundle, bundle, expected_values=bad)
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["mismatched_count"], 1)
+        self.assertEqual(rep["mismatched"][0]["actual"], -60)
+
+        good = [{"dtty": 1, "duni": [123, 123], "prty": "PCAB", "value": -60}]
+        rep2 = fm27_editor_re_verify.compare_patch_values(bundle, bundle, expected_values=good)
+        self.assertTrue(rep2["ok"])
+        self.assertEqual(rep2["matched"], 1)
+
     def test_mcp_tool_missing_file(self):
         import mcp_server
 
