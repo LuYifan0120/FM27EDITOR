@@ -12,13 +12,20 @@
 - **关系数据**：转会、带条款租借 / 取消租借、未来转会、球衣、附属俱乐部、死敌、喜恶俱乐部与人物、球员履历、额外语言、青训归属。
 - **实体检索**：基于本机 `2700_fm` 构建离线 SQLite 索引，中英文名 → UID，支持重音折叠（`Mbappe` → `Mbappé`）与常用别名（`皇马` / `曼城` / `欧冠`）。
 
+### 候选名单与容器兼容
+- **Shortlist `.slf`**：无损解析 / 编回 `PLAYER_SHORTLIST_TYPE_HANDLER` 候选名单，保留全局 `db_id`、名单名称、球员 `unique_id` 顺序、头尾字节与其余容器条目；`inspect` / `export-json` / `import-json` 与 MCP 自动识别，官方 Editor 27 `db_only` 加载已真机验证。
+- **FM20–FM23 旧世代容器**：支持 FM20 `legacy-zlib`（schema-5 DBC，TLV 前导 `00`）与 FM21/FM22/FM23 `legacy-sized-zstd`（u32 帧长前缀多帧拼接）；按帧魔数检测而非不可靠的 `header[6]`，无修改重打包保留原 AES chunk 与压缩流以逐字节还原。741 个真实背录文件已全解析、全无损（离线验证）。
+- **社区 / FM26 方言**：修正 `0x13=i8`、`0x14=i16`，显式 `i16` / `i64` 分别路由 `0x12` / `0x18`，`dchc` 按 I32 / U64 标签宽度无损；1,528 个真实 FM27 社区补丁全量解析且解压流逐字节无损往返（约 2,090 万 changes，离线验证）。
+
 ### 联赛与赛事规则
 - **国家联赛**：多级金字塔与升降级、外援 / U21 / 本土球员、阵容与工资帽、自定义积分与扣分、奖金、冬歇期、转会窗、注册窗、红黄牌停赛序列。
 - **复杂赛制**：英冠式升级附加赛、**德甲式跨级降级附加赛**（`rele` + `vsdp`）、争冠 / 保级分组、多分区子联赛（南北分区）、跨年赛季。
 - **杯赛**：足协杯（各级球队分轮次加入）、两回合、三四名决赛、超级杯。
 - **洲际 / 国际**：36 队瑞士轮联赛阶段（新版欧冠）、小组赛 + 淘汰赛、届间隔、**东道主国家与球场**（`strl` + `hstn`）。
 - **6 套即用预设**：`pyramid`、`relegation_playoff`、`split`、`staggered_cup`、`ucl_swiss`、`world_cup`。
-- **任意官方字段注入**：`advanced_overrides` 按路径写入任意官方 4 字符规则字段，类型 / 枚举按官方 Schema 校验。
+- **任意官方字段注入**：`advanced_overrides` 按路径写入任意官方 4 字符规则字段，类型 / 枚举按官方 Schema 校验；离线静态类型表覆盖 409 个标签（含补齐的 82 个官方字段），长 UI 名称映射 137 条，`rules-coverage` 区分 `supported` 与 `emitted`。
+- **结构化财务规格**：支持上座奖金 `attendance_prize_money`、额外电视分成 `extra_tv_money`、洲际补助 `continental_money` 与 MLS 工资帽 / 分配金 / 转会分成 `mls_rules`；官方回写比对 967/967（真机验证）。
+- **官方规则库全解析**：`sicomps/comps.dbc` 1,347/1,347 成员可解析（1,276 个 `competition_tlv`、68 个 `fixtures_fixed25`、3 个 `nation_start_dates_tlv`），`audit_official_comps()` 提供逐成员审计与失败隔离（离线验证）。
 
 ### 三层验证
 | 层级 | 内容 | 依赖 |
@@ -31,8 +38,10 @@
 
 ## 验证状态（2026-12）
 
-- 自动化测试：**50 项**全部通过（`-W error::ResourceWarning`），无 Editor 27 环境也可跑通核心测试，配有 GitHub Actions CI。
-- 6 套预设均已通过官方 Editor 27 真机验证（`load_ok` / `test_rules_ok` / 回写字段比对全部通过，输入 SHA-256 不变）：
+- 自动化测试：**92 项**全部通过（`-W error::ResourceWarning`），覆盖 shortlist、sicomps 特殊布局、旧世代容器与规则字段；干净 clone（无 `work/` 提取物、无游戏安装）全量通过，环境依赖项优雅 skip，配有 GitHub Actions CI。
+- Shortlist `.slf` 已通过官方 Editor 27 `db_only` 真机加载验证；新增结构化财务规格官方回写比对 **967/967**。
+- MCP 可选包安装与 16 个工具注册冒烟通过；未安装 `mcp` 时仍可导入核心纯函数并运行单测。
+- 6 套预设均已通过官方 Editor 27 strict 真机验证（`load_ok` / `test_rules_ok` / 回写字段比对全部通过，输入 SHA-256 不变）：
 
 | 预设 | 说明 | 回写比对 |
 | --- | --- | --- |
@@ -90,9 +99,10 @@ python tools/fm27_editor_re_verify.py out.fmf    # 直接输出 JSON
 # 安装到 editor data/
 python fm27.py build my_spec.json out.fmf --install
 
-# 合并 / 对比 / 无损 JSON
+# 合并 / 对比 / 无损 JSON（inspect / JSON 往返自动识别 Shortlist）
 python fm27.py merge merged.fmf a.fmf b.fmf --title "Merged" --dedupe
 python fm27.py diff a.fmf b.fmf
+python fm27.py inspect shortlist.fmf
 python fm27.py export-json in.fmf dump.json
 python fm27.py import-json dump.json repacked.fmf --mode afe0
 ```
@@ -132,7 +142,7 @@ python fm27.py import-json dump.json repacked.fmf --mode afe0
 ## 接入 AI
 
 - **Coding Agent**（Claude Code / Cursor / Codex / Antigravity 等）：加载 [`skills/fm27-editor/SKILL.md`](skills/fm27-editor/SKILL.md) 与 `schemas/*.schema.json`，按“查 UID → 写 JSON → 校验 → 构建 → 测试 → 安装”闭环工作；二次开发参考 [`CLAUDE.md`](CLAUDE.md)。
-- **纯聊天客户端**（Claude Desktop / Cherry Studio 等）：通过 [`mcp_server.py`](mcp_server.py) 提供 16 个工具（检索、Schema、校验、构建、测试、真机验证、官方规则、预设等）。
+- **纯聊天客户端**（Claude Desktop / Cherry Studio 等）：通过 [`mcp_server.py`](mcp_server.py) 提供 16 个工具（检索、Schema、校验、构建、测试、真机验证、官方规则、预设等）；`fm27_inspect_fmf` 与 JSON 往返工具支持 Shortlist，`mcp` 包为可选依赖。
 
 ```json
 {
@@ -150,18 +160,19 @@ python fm27.py import-json dump.json repacked.fmf --mode afe0
 | 路径 | 职责 |
 | --- | --- |
 | `fm27.py` | 统一 CLI 入口 |
-| `mcp_server.py` | MCP Server（核心为纯函数，未装 `mcp` 也可单测） |
-| `tools/fmf_decrypt.py` / `fmf_pack.py` | `.fmf` 容器解析 / 打包（`afe0` / `afe3` / `fmf0` / `fmf3`，AES-128-CTR + zstd） |
-| `tools/dbc_codec.py` | `.dbc` TLV 与 `details.aom` 无损编解码 + `PatchBuilder` 数据库高层 API |
-| `tools/fm27_rules.py` | `LeagueRuleBuilder` / `TournamentRuleBuilder`、`advanced_overrides`、规则测试器 |
-| `tools/fm27_editor_verify.py` | 官方 `sicomps/comps.dbc` 检索、6 套预设、Editor 27 暂存桥 |
-| `tools/fm27_editor_re_verify.py` | 官方 Editor 27 纯逆向真机验证 |
+| `mcp_server.py` | MCP Server（16 个工具，核心为纯函数，未装 `mcp` 也可单测） |
+| `tools/fmf_decrypt.py` / `fmf_pack.py` | `.fmf` 容器解析 / 打包（`afe0` / `afe3` / `fmf0` / `fmf3`，AES-128-CTR + zstd），兼容 FM20–FM23 旧布局并支持无修改逐字节重打包 |
+| `tools/fmf_shortlist.py` | Shortlist `.slf` 无损编解码、完整容器 JSON 往返与 CLI / MCP 路由 |
+| `tools/dbc_codec.py` | `.dbc` TLV 与 `details.aom` 无损编解码 + `PatchBuilder` 数据库高层 API，支持旧世代压缩与社区 / FM26 方言 |
+| `tools/fm27_rules.py` | `LeagueRuleBuilder` / `TournamentRuleBuilder`、409 标签离线类型表、结构化财务规格、`advanced_overrides`、规则测试器 |
+| `tools/fm27_editor_verify.py` | 官方 `sicomps/comps.dbc` 1,347 成员全解析与审计、6 套预设、Editor 27 暂存桥 |
+| `tools/fm27_editor_re_verify.py` | 官方 Editor 27 纯逆向真机验证，支持 DBC / XML / Shortlist `.slf` 载荷与基线差分 |
 | `tools/fm27_db_verify.py` | 11 项数据库补丁语义校验 |
 | `tools/fm27_validate.py` | 构建前 JSON 规格校验 |
 | `tools/fm27_db_catalog.py` / `fm27_schema.py` | 内置字段目录 / 官方 Schema 提取 |
 | `tools/fm27_db_index.py` | Steam 路径探测 + 离线 SQLite 实体索引 |
 | `tools/fm27_ucl_template.py` | 基于模板的欧冠规则包与宿主国家切换 |
-| `tests/test_all.py` | 自动化测试套件 |
+| `tests/` | 92 项自动化测试（环境依赖项优雅 skip） |
 
 ## 运行测试
 
