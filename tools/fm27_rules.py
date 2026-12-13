@@ -241,26 +241,112 @@ def _rule_schema_fields() -> dict:
     return _RAW_RULE_SCHEMA_FIELDS
 
 
-# Built-in core rule fields for offline fallback (when work/schema/ is not available)
+# Offline fallback for every official field that the built-in presets do not emit.
+# Names, types and XML paths were transcribed from work/schema/fm27_rules_schema.json
+# (Editor 27 extraction, 647 fields); the extracted schema still takes precedence.
+def _builtin_rule_field(tag: str, name: str, value_type: str, source: str, ref_tag: str = None) -> dict:
+    info = {"code": tag, "name": name, "type": value_type, "source": source}
+    if ref_tag:
+        info["ref_tag"] = ref_tag
+    return info
+
+
 _BUILTIN_RULE_FIELDS = {
-    "OvSY": {
-        "code": "OvSY",
-        "name": "Overridden Start Year",
-        "type": "integer",
-        "source": "builtin"
-    },
-    "OvEY": {
-        "code": "OvEY",
-        "name": "Overridden End Year",
-        "type": "integer",
-        "source": "builtin"
-    },
-    "vwon": {
-        "code": "vwon",
-        "name": "View-Only",
-        "type": "boolean",
-        "source": "builtin"
-    }
+    # add advanced feature/*.xml
+    "AFav": _builtin_rule_field("AFav", "Average Points Table", "record", "add advanced feature/average points.xml"),
+    "AFgf": _builtin_rule_field("AFgf", "Fixture Schedule Across Groups", "record", "add advanced feature/fixture schedule across groups.xml"),
+    "AFoc": _builtin_rule_field("AFoc", "Opening And Closing Stages", "record", "add advanced feature/opening closing stage.xml"),
+    "AFpp": _builtin_rule_field("AFpp", "Promotion Playoffs", "record", "add advanced feature/promotion playoffs.xml"),
+    # advanced/advanced rules.xml
+    "OvEY": _builtin_rule_field("OvEY", "Overridden End Year", "integer", "advanced/advanced rules.xml"),
+    "OvSY": _builtin_rule_field("OvSY", "Overridden Start Year", "integer", "advanced/advanced rules.xml"),
+    "SubF": _builtin_rule_field("SubF", "Folder", "string", "advanced/advanced rules.xml"),
+    "file": _builtin_rule_field("file", "File", "string", "advanced/advanced rules.xml"),
+    # advanced/comp.xml
+    "AcQf": _builtin_rule_field("AcQf", "Continental Cup Qualification Allocation Money", "cash", "advanced/comp.xml"),
+    "AmaO": _builtin_rule_field("AmaO", "Outside Playoffs Allocation Money", "cash", "advanced/comp.xml"),
+    "AtPM": _builtin_rule_field("AtPM", "Prize Money - Amount", "cash", "advanced/comp.xml"),
+    "AttP": _builtin_rule_field("AttP", "Position", "integer", "advanced/comp.xml"),
+    "AttV": _builtin_rule_field("AttV", "Attendance Prize Money Amounts", "list", "advanced/comp.xml"),
+    "CSuA": _builtin_rule_field("CSuA", "Continental Support Amount", "cash", "advanced/comp.xml"),
+    "D21i": _builtin_rule_field("D21i", "Young Designated Player Full Season Salary Cap Impact (Under 21)", "cash", "advanced/comp.xml"),
+    "D24i": _builtin_rule_field("D24i", "Young Designated Player Full Season Salary Cap Impact (Under 24)", "cash", "advanced/comp.xml"),
+    "JXml": _builtin_rule_field("JXml", "Extra TV Money For Year Before Last Year League Performance", "list", "advanced/comp.xml"),
+    "JXmv": _builtin_rule_field("JXmv", "Extra TV Money For Year Before Last League Performance - Amount", "cash", "advanced/comp.xml"),
+    "MLsC": _builtin_rule_field("MLsC", "MLS Salary Cap per Year", "list", "advanced/comp.xml"),
+    "MgaM": _builtin_rule_field("MgaM", "MLS General Allocation Money", "list", "advanced/comp.xml"),
+    "MgaV": _builtin_rule_field("MgaV", "General Allocation Money - Amount", "cash", "advanced/comp.xml"),
+    "MlsY": _builtin_rule_field("MlsY", "Year", "integer", "advanced/comp.xml"),
+    "MsCv": _builtin_rule_field("MsCv", "Salary Cap - Amount", "cash", "advanced/comp.xml"),
+    "MtaM": _builtin_rule_field("MtaM", "MLS Targeted Allocation Money", "list", "advanced/comp.xml"),
+    "MtaV": _builtin_rule_field("MtaV", "Targeted Allocation Money - Amount", "cash", "advanced/comp.xml"),
+    "NaST": _builtin_rule_field("NaST", "Support Allocation Type", "enum", "advanced/comp.xml"),
+    "NtGB": _builtin_rule_field("NtGB", "Good Behaviour Rule uses per Season", "integer", "advanced/comp.xml"),
+    "PciL": _builtin_rule_field("PciL", "MLS Maximum Player Cap Impact", "list", "advanced/comp.xml"),
+    "PciV": _builtin_rule_field("PciV", "MLS Maximum Player Cap Impact - Amount", "cash", "advanced/comp.xml"),
+    "RmSL": _builtin_rule_field("RmSL", "MLS Reserve Minimum Salary", "list", "advanced/comp.xml"),
+    "RmSV": _builtin_rule_field("RmSV", "MLS Reserve Minimum Salary - Amount", "cash", "advanced/comp.xml"),
+    "SmSL": _builtin_rule_field("SmSL", "MLS Senior Minimum Salary", "list", "advanced/comp.xml"),
+    "SmSV": _builtin_rule_field("SmSV", "MLS Senior Minimum Salary - Amount", "cash", "advanced/comp.xml"),
+    "Ttea": _builtin_rule_field("Ttea", "Team", "database_record_unique_id", "advanced/comp.xml", "Ttea"),
+    "XTvm": _builtin_rule_field("XTvm", "Extra TV Money For Last Year", "list", "advanced/comp.xml"),
+    "XTvv": _builtin_rule_field("XTvv", "Extra TV Money - Amount", "cash", "advanced/comp.xml"),
+    "YDhs": _builtin_rule_field("YDhs", "Young Designated Player Half Season Salary Cap Impact", "cash", "advanced/comp.xml"),
+    "agps": _builtin_rule_field("agps", "Percentage of transfer MLS takes - Academy Graduates and Reserve contract", "integer", "advanced/comp.xml"),
+    "bdps": _builtin_rule_field("bdps", "Percentage of transfer MLS takes - Bought Down Designated Player", "integer", "advanced/comp.xml"),
+    "city": _builtin_rule_field("city", "City To Use As Boundary", "database_record_unique_id", "advanced/comp.xml", "city"),
+    "crgt": _builtin_rule_field("crgt", "", "list", "advanced/comp.xml"),
+    "derb": _builtin_rule_field("derb", "Associated Derby", "database_record_list", "advanced/comp.xml"),
+    "donp": _builtin_rule_field("donp", "Percentage of transfer MLS takes - Drafted with 1 year in MLS", "integer", "advanced/comp.xml"),
+    "doth": _builtin_rule_field("doth", "Percentage of transfer MLS takes - Drafted with 3+ years in MLS", "integer", "advanced/comp.xml"),
+    "dpps": _builtin_rule_field("dpps", "Percentage of transfer MLS takes - Designated Players", "integer", "advanced/comp.xml"),
+    "dtwp": _builtin_rule_field("dtwp", "Percentage of transfer MLS takes - Drafted with 2 years in MLS", "integer", "advanced/comp.xml"),
+    "ecCp": _builtin_rule_field("ecCp", "Continental Cup Places", "list", "advanced/comp.xml"),
+    "etbp": _builtin_rule_field("etbp", "New Bottom Position", "integer", "advanced/comp.xml"),
+    "ettp": _builtin_rule_field("ettp", "New Top Position", "integer", "advanced/comp.xml"),
+    "ftww": _builtin_rule_field("ftww", "Minimum Wage Of Full Time Contracted Players", "integer", "advanced/comp.xml"),
+    "g19p": _builtin_rule_field("g19p", "Points", "list", "advanced/comp.xml"),
+    "high": _builtin_rule_field("high", "Highest Ranking", "integer", "advanced/comp.xml"),
+    "mMQp": _builtin_rule_field("mMQp", "Max Number of Marquee Players", "integer", "advanced/comp.xml"),
+    "nCcP": _builtin_rule_field("nCcP", "Number Of Continental Cup Places To Check", "integer", "advanced/comp.xml"),
+    "nclp": _builtin_rule_field("nclp", "Points", "list", "advanced/comp.xml"),
+    "pts1": _builtin_rule_field("pts1", "", "integer", "advanced/comp.xml"),
+    "pts2": _builtin_rule_field("pts2", "", "integer", "advanced/comp.xml"),
+    "pts3": _builtin_rule_field("pts3", "", "integer", "advanced/comp.xml"),
+    "pts4": _builtin_rule_field("pts4", "", "integer", "advanced/comp.xml"),
+    "pts5": _builtin_rule_field("pts5", "", "integer", "advanced/comp.xml"),
+    "rbfd": _builtin_rule_field("rbfd", "Payment Date (from fixture dates)", "record", "advanced/comp.xml"),
+    "sSCw": _builtin_rule_field("sSCw", "Minimum Wage Of Scholarship Contracted Players", "integer", "advanced/comp.xml"),
+    "scww": _builtin_rule_field("scww", "Weekly Salary Cap", "integer", "advanced/comp.xml"),
+    "spps": _builtin_rule_field("spps", "Percentage of transfer MLS takes - Default", "integer", "advanced/comp.xml"),
+    "vwon": _builtin_rule_field("vwon", "View-Only", "boolean", "advanced/comp.xml"),
+    # advanced/conditional situational tests.xml (raw-only: context-dependent semantics)
+    "Bktm": _builtin_rule_field("Bktm", "Backup Teams", "boolean", "advanced/conditional situational tests.xml"),
+    "Cstd": _builtin_rule_field("Cstd", "Second Year Start Date", "boolean", "advanced/conditional situational tests.xml"),
+    "ETlp": _builtin_rule_field("ETlp", "Forced League Positions", "integer", "advanced/conditional situational tests.xml"),
+    "ETtw": _builtin_rule_field("ETtw", "Forced Team Results", "integer", "advanced/conditional situational tests.xml"),
+    "rpri": _builtin_rule_field("rpri", "Priority", "integer", "advanced/conditional situational tests.xml"),
+    "rsty": _builtin_rule_field("rsty", "Result", "enum", "advanced/conditional situational tests.xml"),
+    # advanced/fixture dates.xml
+    "MVFD": _builtin_rule_field("MVFD", "Move Date By Number Of Days", "string", "advanced/fixture dates.xml"),
+    "text": _builtin_rule_field("text", "Description", "string", "advanced/fixture dates.xml"),
+    # advanced/league.xml
+    "SfSR": _builtin_rule_field("SfSR", "Specified Stage for Sort Rule", "integer", "advanced/league.xml"),
+    "t037": _builtin_rule_field("t037", "37", "integer", "advanced/league.xml"),
+    "t038": _builtin_rule_field("t038", "38", "integer", "advanced/league.xml"),
+    "t039": _builtin_rule_field("t039", "39", "integer", "advanced/league.xml"),
+    "t040": _builtin_rule_field("t040", "40", "integer", "advanced/league.xml"),
+    # Remaining official sources
+    "rsid": _builtin_rule_field("rsid", "Custom Reserves Competition", "database_record_unique_id", "advanced/reserves.xml", "comp"),
+    "tea2": _builtin_rule_field("tea2", "Exempt Team", "database_record_unique_id", "advanced/transfer rules.xml", "Ttea"),
+    "info": _builtin_rule_field("info", "Percentage", "integer", "basic nation rules.xml"),
+    "spdi": _builtin_rule_field("spdi", "Specified Competition", "database_record_unique_id", "loan rules.xml", "comp"),
+    # Existing long-UI/raw API fields needed by offline specs and tests.
+    "colr": _builtin_rule_field("colr", "Colour", "colour", "advanced/comp.xml"),
+    "endt": _builtin_rule_field("endt", "End Date", "date", "basic cup settings.xml"),
+    "perd": _builtin_rule_field("perd", "Period To Check", "enum", "advanced/fixture rules.xml"),
+    "prio": _builtin_rule_field("prio", "Fixture Priority", "enum", "basic league format.xml"),
+    "SBmx": _builtin_rule_field("SBmx", "Max Subs", "integer", "advanced/fixture rules.xml"),
 }
 
 
@@ -302,13 +388,13 @@ def resolve_rule_field(name: str):
     mapping = _rule_ui_tag_map()
     if name in mapping:
         tag = mapping[name]
-        return tag, (fields.get(name) or fields.get(tag) or {})
+        return tag, (fields.get(name) or fields.get(tag) or _BUILTIN_RULE_FIELDS.get(tag) or {})
     if len(name) == 4 and name in fields:
         return name, fields[name]
     if len(name) == 4:
         for ui, tag in mapping.items():
             if tag == name:
-                return name, (fields.get(ui) or {})
+                return name, (fields.get(ui) or _BUILTIN_RULE_FIELDS.get(tag) or {})
     # Fallback to builtin fields if schema fields are empty
     if len(name) == 4 and name in _BUILTIN_RULE_FIELDS:
         return name, _BUILTIN_RULE_FIELDS[name]
@@ -355,7 +441,7 @@ def encode_raw_rule_field(tag: str, value, value_type: str = None, ref_tag: str 
             ref_tag = value.get("ref_tag") or ref_tag
         else:
             uid = value
-        ref_tag = ref_tag or tag
+        ref_tag = ref_tag or info.get("ref_tag") or tag
         if len(ref_tag) != 4:
             raise ValueError(
                 f"Reference field {tag!r} needs a 4-char ref_tag (e.g. 'Ttea', 'Nnat', 'comp', 'city')."
@@ -587,6 +673,191 @@ def _feature_extra_afgf(cfg: dict) -> dict:
         _cint("nmmt", int(cfg.get("number_matches", 0))),
         _fld("gcfp", dbc_codec.TYPE_LIST, items),
     ]}
+
+
+# Tags emitted by the structured financial spec fields below. All are comp.xml
+# fields and therefore belong on the competition fles record, not a league stage.
+_FIRST_CLASS_FINANCIAL_TAGS = frozenset({
+    "AttV", "AttP", "AtPM", "XTvm", "XTvv", "JXml", "JXmv",
+    "CSuA", "NaST", "AcQf", "AmaO",
+    "MLsC", "MlsY", "MsCv", "MgaM", "MgaV", "MtaM", "MtaV",
+    "PciL", "PciV", "SmSL", "SmSV", "RmSL", "RmSV",
+    "D21i", "D24i", "YDhs", "spps", "agps", "dpps", "bdps",
+    "donp", "dtwp", "doth",
+})
+
+_MLS_YEAR_LIST_TAGS = {
+    "salary_cap": ("MLsC", "MsCv"),
+    "general_allocation_money": ("MgaM", "MgaV"),
+    "targeted_allocation_money": ("MtaM", "MtaV"),
+    "maximum_player_cap_impact": ("PciL", "PciV"),
+    "senior_minimum_salary": ("SmSL", "SmSV"),
+    "reserve_minimum_salary": ("RmSL", "RmSV"),
+}
+
+_MLS_TRANSFER_PERCENTAGE_TAGS = {
+    "default": "spps",
+    "academy_graduates_and_reserve_contract": "agps",
+    "designated_players": "dpps",
+    "bought_down_designated_player": "bdps",
+    "drafted_with_1_year_in_mls": "donp",
+    "drafted_with_2_years_in_mls": "dtwp",
+    "drafted_with_3_plus_years_in_mls": "doth",
+}
+
+
+def _strict_int(value, path: str, minimum: int = 0, maximum: int = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{path} must be an integer, got {value!r}")
+    if value < minimum or (maximum is not None and value > maximum):
+        bound = f"{minimum}..{maximum}" if maximum is not None else f">= {minimum}"
+        raise ValueError(f"{path} must be {bound}, got {value!r}")
+    return value
+
+
+def _require_object(value, path: str) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} must be an object, got {value!r}")
+    return value
+
+
+def _reject_unknown_keys(cfg: dict, allowed, path: str) -> None:
+    unknown = sorted(set(cfg) - set(allowed))
+    if unknown:
+        raise ValueError(f"{path} has unknown keys: {unknown}")
+
+
+def _year_amount_items(values, amount_tag: str, path: str) -> list:
+    if not isinstance(values, list):
+        raise ValueError(f"{path} must be a list of {{year, amount}} objects")
+    items = []
+    years = set()
+    for i, entry in enumerate(values):
+        ep = f"{path}[{i}]"
+        entry = _require_object(entry, ep)
+        _reject_unknown_keys(entry, ("year", "amount"), ep)
+        if "year" not in entry or "amount" not in entry:
+            raise ValueError(f"{ep} requires year and amount")
+        year = _strict_int(entry["year"], f"{ep}.year", 0, 9999)
+        amount = _strict_int(entry["amount"], f"{ep}.amount")
+        if year in years:
+            raise ValueError(f"{path} has duplicate year {year}")
+        years.add(year)
+        items.append(_litem(dbc_codec.TYPE_RECORD, [
+            _cint("MlsY", year),
+            _cint(amount_tag, amount),
+        ]))
+    return items
+
+
+def _position_amount_items(values, position_tag: str, amount_tag: str, path: str) -> list:
+    if not isinstance(values, list):
+        raise ValueError(f"{path} must be a list of {{position, amount}} objects")
+    items = []
+    positions = set()
+    for i, entry in enumerate(values):
+        ep = f"{path}[{i}]"
+        entry = _require_object(entry, ep)
+        _reject_unknown_keys(entry, ("position", "amount"), ep)
+        if "position" not in entry or "amount" not in entry:
+            raise ValueError(f"{ep} requires position and amount")
+        position = _strict_int(entry["position"], f"{ep}.position")
+        amount = _strict_int(entry["amount"], f"{ep}.amount")
+        if position in positions:
+            raise ValueError(f"{path} has duplicate position {position}")
+        positions.add(position)
+        items.append(_litem(dbc_codec.TYPE_RECORD, [
+            _cint(position_tag, position),
+            _cint(amount_tag, amount),
+        ]))
+    return items
+
+
+def _competition_financial_extras(attendance_prize_money: list = None,
+                                  extra_tv_money: dict = None,
+                                  continental_money: dict = None,
+                                  mls_rules: dict = None) -> list:
+    """Validate structured comp.xml finance fields and return raw extra_fields.
+
+    Yearly MLS amounts use MlsY plus their cash amount tag; attendance and TV
+    lists use position plus cash amount. Scalars always use compact_int_typed
+    through _cint/encode_raw_rule_field, including values above 32767.
+    """
+    extras = []
+    if attendance_prize_money is not None:
+        extras.append({
+            "tag": "AttV", "value_type": "list",
+            "value": _position_amount_items(
+                attendance_prize_money, "AttP", "AtPM", "attendance_prize_money"
+            ),
+        })
+    if extra_tv_money is not None:
+        cfg = _require_object(extra_tv_money, "extra_tv_money")
+        _reject_unknown_keys(cfg, ("last_year", "year_before_last"), "extra_tv_money")
+        for key, list_tag, amount_tag in (
+            ("last_year", "XTvm", "XTvv"),
+            ("year_before_last", "JXml", "JXmv"),
+        ):
+            if key in cfg:
+                extras.append({
+                    "tag": list_tag, "value_type": "list",
+                    "value": _position_amount_items(
+                        cfg[key], "posn", amount_tag, f"extra_tv_money.{key}"
+                    ),
+                })
+    if continental_money is not None:
+        cfg = _require_object(continental_money, "continental_money")
+        tags = {
+            "support_amount": "CSuA",
+            "support_allocation_type": "NaST",
+            "qualification_allocation_money": "AcQf",
+            "outside_playoffs_allocation_money": "AmaO",
+        }
+        _reject_unknown_keys(cfg, tags, "continental_money")
+        for key, tag in tags.items():
+            if key in cfg:
+                maximum = 32767 if key == "support_allocation_type" else None
+                extras.append({
+                    "tag": tag,
+                    "value": _strict_int(cfg[key], f"continental_money.{key}", 0, maximum),
+                })
+    if mls_rules is not None:
+        cfg = _require_object(mls_rules, "mls_rules")
+        direct_tags = {
+            "young_designated_player_full_season_under_21": "D21i",
+            "young_designated_player_full_season_under_24": "D24i",
+            "young_designated_player_half_season": "YDhs",
+        }
+        _reject_unknown_keys(
+            cfg, set(_MLS_YEAR_LIST_TAGS) | set(direct_tags) | {"transfer_percentages"},
+            "mls_rules",
+        )
+        for key, (list_tag, amount_tag) in _MLS_YEAR_LIST_TAGS.items():
+            if key in cfg:
+                extras.append({
+                    "tag": list_tag, "value_type": "list",
+                    "value": _year_amount_items(cfg[key], amount_tag, f"mls_rules.{key}"),
+                })
+        for key, tag in direct_tags.items():
+            if key in cfg:
+                extras.append({
+                    "tag": tag,
+                    "value": _strict_int(cfg[key], f"mls_rules.{key}"),
+                })
+        if "transfer_percentages" in cfg:
+            percentages = _require_object(cfg["transfer_percentages"], "mls_rules.transfer_percentages")
+            _reject_unknown_keys(
+                percentages, _MLS_TRANSFER_PERCENTAGE_TAGS, "mls_rules.transfer_percentages"
+            )
+            for key, tag in _MLS_TRANSFER_PERCENTAGE_TAGS.items():
+                if key in percentages:
+                    extras.append({
+                        "tag": tag,
+                        "value": _strict_int(
+                            percentages[key], f"mls_rules.transfer_percentages.{key}", 0, 100
+                        ),
+                    })
+    return extras
 
 
 def _nation_ref_named(uid: int, tag: str) -> list:
@@ -1198,7 +1469,9 @@ class LeagueRuleBuilder:
                      lower_comp=None,
                      match_days: list = None, extra_fields: list = None,
                      average_points: dict = None, promotion_playoffs: dict = None,
-                     opening_closing: dict = None, fixture_schedule_across_groups: dict = None):
+                     opening_closing: dict = None, fixture_schedule_across_groups: dict = None,
+                     attendance_prize_money: list = None, extra_tv_money: dict = None,
+                     continental_money: dict = None, mls_rules: dict = None):
         comp_uid = fm27_db_index.resolve_uid("comp", comp)
         lower_uid = fm27_db_index.resolve_uid("comp", lower_comp) if lower_comp is not None else None
         # Backward-compat alias: if caller passed relegation_playoff_teams without relegation_playoff_places
@@ -1230,6 +1503,12 @@ class LeagueRuleBuilder:
                 "match_days": sd.get("match_days") or match_days or [{"day": 7, "time": 1500}],
             })
         feature_extras = list(extra_fields or [])
+        feature_extras.extend(_competition_financial_extras(
+            attendance_prize_money=attendance_prize_money,
+            extra_tv_money=extra_tv_money,
+            continental_money=continental_money,
+            mls_rules=mls_rules,
+        ))
         if average_points is not None:
             feature_extras.append(_feature_extra_afav(average_points))
         if promotion_playoffs is not None:
@@ -2890,7 +3169,9 @@ class TournamentRuleBuilder:
                        round_dates: list = None,
                        host_nations: list = None, extra_fields: list = None,
                        host_stadiums: list = None,
-                       host_selection_rule: int = 9):
+                       host_selection_rule: int = 9,
+                       attendance_prize_money: list = None,
+                       extra_tv_money: dict = None, continental_money: dict = None):
         comp_uid = fm27_db_index.resolve_uid("comp", comp)
         default_ctype = 12 if self.scope == "continent" else 6
         default_ygap = 1 if self.scope == "continent" else 4
@@ -2900,6 +3181,12 @@ class TournamentRuleBuilder:
         fmt = str(format or "auto").strip().lower()
         if fmt == "auto":
             fmt = "groups_knockout" if int(groups) >= 2 else "knockout"
+        feature_extras = list(extra_fields or [])
+        feature_extras.extend(_competition_financial_extras(
+            attendance_prize_money=attendance_prize_money,
+            extra_tv_money=extra_tv_money,
+            continental_money=continental_money,
+        ))
         self.tournaments.append({
             "comp_uid": comp_uid,
             "format": fmt,
@@ -2938,7 +3225,7 @@ class TournamentRuleBuilder:
             "host_nations": [fm27_db_index.resolve_uid("nation", n) for n in (host_nations or [])],
             "host_stadiums": list(host_stadiums or []),
             "host_selection_rule": int(host_selection_rule),
-            "extra_fields": list(extra_fields or []),
+            "extra_fields": feature_extras,
         })
 
     def _build_tems(self, t: dict) -> list:
@@ -4546,12 +4833,46 @@ def rules_coverage() -> dict:
     missing4 = [(t, i) for t, i in tags4 if t not in emitted]
     ui_map = _rule_ui_tag_map()
     by_source = collections.Counter(i.get("source") for t, i in missing4)
+    encodable_types = {
+        "int", "integer", "month", "time", "cash", "bool", "boolean",
+        "string", "str", "date", "real", "float", "f32", "color", "colour",
+        "ref", "database_record_unique_id", "record", "list",
+        "database_record_list", "enum", "multiple_enum",
+    }
+    first_class_tags = _FIRST_CLASS_FINANCIAL_TAGS | {
+        "AFav", "AFgf", "AFoc", "AFpp", "OvSY", "OvEY",
+    }
+    supported4 = [
+        {
+            "tag": t, "type": i.get("type"), "name": i.get("name"),
+            "source": i.get("source"),
+            "supported": (i.get("type") or "").lower() in encodable_types,
+            "emitted": t in emitted,
+            "offline_supported": t in _BUILTIN_RULE_FIELDS,
+            "support_level": "first_class" if t in first_class_tags else "raw",
+        }
+        for t, i in sorted(tags4, key=lambda x: (x[1].get("source") or "", x[0]))
+    ]
+    supported_count = sum(1 for item in supported4 if item["supported"])
     return {
         "built": built,
         "failed": failed,
         "emitted_tag_count": len(emitted),
+        "emitted_feature_4char_count": sum(1 for t, _ in tags4 if t in emitted),
         "feature_field_count": len(feature),
         "tag4_count": len(tags4),
+        "supported_4char_count": supported_count,
+        "unsupported_4char_count": len(tags4) - supported_count,
+        "supported_4char": supported4,
+        "unemitted_supported_4char_count": sum(
+            1 for item in supported4 if item["supported"] and not item["emitted"]
+        ),
+        "missing_offline_supported_4char_count": sum(
+            1 for t, _ in missing4 if t in _BUILTIN_RULE_FIELDS
+        ),
+        "missing_offline_unsupported_4char": [
+            t for t, _ in sorted(missing4) if t not in _BUILTIN_RULE_FIELDS
+        ],
         "missing_4char_count": len(missing4),
         "missing_4char": [
             {"tag": t, "type": i.get("type"), "name": i.get("name"), "source": i.get("source")}

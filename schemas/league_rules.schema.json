@@ -20,6 +20,81 @@
         },
         "additionalProperties": true
       }
+    },
+    "year_amount": {
+      "type": "object",
+      "required": ["year", "amount"],
+      "additionalProperties": false,
+      "properties": {
+        "year": { "type": "integer", "minimum": 0, "maximum": 9999 },
+        "amount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "year_amount_list": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/year_amount" }
+    },
+    "position_amount": {
+      "type": "object",
+      "required": ["position", "amount"],
+      "additionalProperties": false,
+      "properties": {
+        "position": { "type": "integer", "minimum": 0 },
+        "amount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "position_amount_list": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/position_amount" }
+    },
+    "extra_tv_money": {
+      "type": "object",
+      "description": "上赛季/上上赛季联赛排名转播费；写入赛事 fles 记录的 XTvm/JXml",
+      "additionalProperties": false,
+      "properties": {
+        "last_year": { "$ref": "#/$defs/position_amount_list" },
+        "year_before_last": { "$ref": "#/$defs/position_amount_list" }
+      }
+    },
+    "continental_money": {
+      "type": "object",
+      "description": "洲际支持金与洲际资格赛/附加赛分配金（CSuA/NaST/AcQf/AmaO）",
+      "additionalProperties": false,
+      "properties": {
+        "support_amount": { "type": "integer", "minimum": 0 },
+        "support_allocation_type": { "type": "integer", "minimum": 0, "maximum": 32767, "description": "官方 NaST 枚举数值，例如 116" },
+        "qualification_allocation_money": { "type": "integer", "minimum": 0 },
+        "outside_playoffs_allocation_money": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "mls_rules": {
+      "type": "object",
+      "description": "MLS 工资帽、分配金、指定球员 cap impact 与转会分成；年度列表均为 {year, amount}",
+      "additionalProperties": false,
+      "properties": {
+        "salary_cap": { "$ref": "#/$defs/year_amount_list" },
+        "general_allocation_money": { "$ref": "#/$defs/year_amount_list" },
+        "targeted_allocation_money": { "$ref": "#/$defs/year_amount_list" },
+        "maximum_player_cap_impact": { "$ref": "#/$defs/year_amount_list" },
+        "senior_minimum_salary": { "$ref": "#/$defs/year_amount_list" },
+        "reserve_minimum_salary": { "$ref": "#/$defs/year_amount_list" },
+        "young_designated_player_full_season_under_21": { "type": "integer", "minimum": 0 },
+        "young_designated_player_full_season_under_24": { "type": "integer", "minimum": 0 },
+        "young_designated_player_half_season": { "type": "integer", "minimum": 0 },
+        "transfer_percentages": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "default": { "type": "integer", "minimum": 0, "maximum": 100 },
+            "academy_graduates_and_reserve_contract": { "type": "integer", "minimum": 0, "maximum": 100 },
+            "designated_players": { "type": "integer", "minimum": 0, "maximum": 100 },
+            "bought_down_designated_player": { "type": "integer", "minimum": 0, "maximum": 100 },
+            "drafted_with_1_year_in_mls": { "type": "integer", "minimum": 0, "maximum": 100 },
+            "drafted_with_2_years_in_mls": { "type": "integer", "minimum": 0, "maximum": 100 },
+            "drafted_with_3_plus_years_in_mls": { "type": "integer", "minimum": 0, "maximum": 100 }
+          }
+        }
+      }
     }
   },
   "properties": {
@@ -174,6 +249,10 @@
           "lower_comp": { "type": ["string", "integer"], "description": "最底层活跃联赛降级承接的非激活联赛" },
           "tiebreakers": { "type": "array", "items": { "type": ["integer", "string"] }, "default": [3, 0, 1], "description": "同分排名顺序，支持官方 srrl 整数或别名（h2h/gd/gf/wins/away_goals/fair_play/净胜球/胜负关系）" },
           "prize_money": { "type": "array", "items": { "type": "integer" } },
+          "attendance_prize_money": { "$ref": "#/$defs/position_amount_list", "description": "按排名出勤奖金 AttV（AttP + AtPM）" },
+          "extra_tv_money": { "$ref": "#/$defs/extra_tv_money" },
+          "continental_money": { "$ref": "#/$defs/continental_money" },
+          "mls_rules": { "$ref": "#/$defs/mls_rules" },
           "fixture_rule_index": { "type": "integer", "default": 0 },
           "start_date": { "type": "string" },
           "end_date": { "type": "string" },
@@ -323,6 +402,9 @@
           "draw_prize_money": { "type": "integer" },
           "appearance_money": { "type": "integer" },
           "prize_money": { "type": "array", "items": { "type": "integer" } },
+          "attendance_prize_money": { "$ref": "#/$defs/position_amount_list", "description": "按排名出勤奖金 AttV（AttP + AtPM）" },
+          "extra_tv_money": { "$ref": "#/$defs/extra_tv_money" },
+          "continental_money": { "$ref": "#/$defs/continental_money" },
           "source_comps": { "type": "array", "items": { "type": ["string", "integer"] } },
           "team_source_id": { "type": "integer", "description": "StTy 抓队枚举（18=最佳国家队, 34=洲际杯赛资格队, 4=最佳联赛队）" },
           "continent": { "type": ["string", "integer"] },
