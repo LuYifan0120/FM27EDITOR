@@ -28,11 +28,11 @@ FM27EDITOR 是面向 **Football Manager 27 (FM27)** 的纯 Python 离线 `.fmf` 
 | `examples/` | 已验证的 JSON 规格与成品 `.fmf` 示例 |
 | `tests/test_all.py` | 全量自动化单元测试套件（不依赖游戏安装目录也能跑完核心测试） |
 
-## 1.1 已知限制
+## 1.1 已知限制与已验证边界
 
-- `fles.hstn`（host_nations/host_stadiums）结构已对齐官方，但官方 editor-data 规则保存会丢弃；主队国需 DB/comp 数据设置。
-- 跨级降级附加赛 `rele`（`relegation_playoff` 预设）仅离线可用；官方 Test Rules 目前报 round id -1。
-- `AFav/AFpp/AFoc/AFgf` 结构正确且被官方保留，但运行时激活未由 Test Rules 证明。
+- `fles.hstn`（`host_nations` / `host_stadiums`）：已通过在前置位置输出官方依赖字段 `strl`（`stadium_rules`，默认 `9=pick_from_major_nations`）解决官方保存丢弃问题，官方 Editor 27 真机验证 100% 保留。
+- 跨级降级附加赛 `rele` + `vsdp`：已补齐官方 `btpr.id`/`nmsn.id`、`leag.ftac(type=17)`、`rele` (`strq`/`advs`/`srnd`/`rnds`/`ftac` `TYPE_I32 stag`) 与下级 `vsdp`，已通过官方 Editor 27 `Test Rules` 与回写验证。（注：FM27 原库 `2700_fm` 在激活欧洲国家时会由原库欧战资格赛 `1301394/1301396/31051584` 向 `comp errors.txt` 输出第三国球队 `on holiday` 日志；`relegation_playoff` 预设默认使用中国 `nation=110` 以确保 `comp errors.txt` 严格为空。）
+- `AFav/AFpp/AFoc/AFgf`：对照组实验已证实它们在官方 Editor 27 中仅作为向导属性被通用 `Record` 序列化透传保留，未在规则引擎运行时直接激活（需要实际生效的附加赛/分组请使用 `promotion_playoff_teams` / `relegation_playoff_places` / `split_groups`）。
 
 ## 2. 二进制协议核心不变量（严禁破坏）
 

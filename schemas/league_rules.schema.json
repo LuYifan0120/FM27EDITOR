@@ -182,6 +182,7 @@
           "extra_fields": { "$ref": "#/$defs/extra_fields" },
           "average_points": {
             "type": "object",
+            "description": "AFav 向导高级功能记录（官方编辑器按通用 Record 透传保留，但未由 Test Rules 证明在规则引擎运行时激活）",
             "properties": {
               "index": { "type": "integer", "default": 0 },
               "type": { "type": "integer", "enum": [0, 1], "default": 0, "description": "0=Average Points, 1=Summed Points" },
@@ -190,6 +191,7 @@
           },
           "promotion_playoffs": {
             "type": "object",
+            "description": "AFpp 向导高级功能记录（官方编辑器按通用 Record 透传保留，实际附加赛请使用 promotion_playoff_teams / relegation_playoff_places）",
             "properties": {
               "index": { "type": "integer", "default": 0 },
               "end_date": { "type": "string" },
@@ -200,6 +202,7 @@
           },
           "opening_closing": {
             "type": "object",
+            "description": "AFoc 向导高级功能记录（官方编辑器按通用 Record 透传保留，未由 Test Rules 证明在规则引擎运行时激活）",
             "required": ["comp_1", "comp_2", "start_date", "end_date"],
             "properties": {
               "index": { "type": "integer", "default": 0 },
@@ -211,6 +214,7 @@
           },
           "fixture_schedule_across_groups": {
             "type": "object",
+            "description": "AFgf 向导高级功能记录（官方编辑器按通用 Record 透传保留，未由 Test Rules 证明在规则引擎运行时激活）",
             "properties": {
               "index": { "type": "integer", "default": 0 },
               "number_matches": { "type": "integer", "minimum": 0 },
@@ -323,8 +327,9 @@
           "team_source_id": { "type": "integer", "description": "StTy 抓队枚举（18=最佳国家队, 34=洲际杯赛资格队, 4=最佳联赛队）" },
           "continent": { "type": ["string", "integer"] },
           "round_dates": { "type": "array" },
-          "host_nations": { "type": "array", "items": { "type": ["string", "integer"] }, "description": "东道主国家 UID 列表（国际大赛，如 2026 世界杯 390/364/379）" },
+          "host_nations": { "type": "array", "items": { "type": ["string", "integer"] }, "description": "东道主国家 UID 列表（国际大赛，如 2026 世界杯 390/364/379；构建器自动在其前输出依赖字段 strl）" },
           "host_stadiums": { "type": "array", "items": { "type": "integer" }, "description": "东道主球场 UID 列表（hstn.Chsl；官方世界杯如 72022056 等）" },
+          "host_selection_rule": { "type": "integer", "default": 9, "description": "官方 stadium_rules (strl) 枚举，hstn 的前置依赖字段（默认 9=pick_from_major_nations；1=random_from_list, 2=rotate_from_list, 3=pick_from_participants 等）" },
           "extra_fields": { "$ref": "#/$defs/extra_fields" }
         }
       }

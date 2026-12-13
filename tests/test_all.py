@@ -620,6 +620,11 @@ class TestLeagueRulesAndValidator(unittest.TestCase):
                     self.assertEqual(inrl["ftye"], 17)
                     self.assertEqual(inrl["Bran"], 1)
                     self.assertNotIn("file", inrl)
+                    # Prerequisite `strl` (stadium_rules) must precede `hstn` so official Editor 27 preserves hosts on save
+                    tour_tags = [f["tag"] for f in meta["fles"]["value"][1]["value"]]
+                    self.assertIn("strl", tour_tags)
+                    self.assertEqual(tour["strl"], 9)
+                    self.assertLess(tour_tags.index("strl"), tour_tags.index("hstn"))
                     host = {f["tag"]: f["value"] for f in tour["hstn"][0]["value"]}
                     self.assertEqual(host["year"], 2026)
                     self.assertEqual(len(host["natl"]), 3)
@@ -1696,8 +1701,9 @@ class TestAdvancedLeagueRulesAndPresets(unittest.TestCase):
             self.assertEqual(reg_sq[0], -1)    # annual_wage_cap <=
             self.assertEqual(reg_sq[93], -1)   # foreign_wage_cap <=
 
-            # Verify Bundesliga Stage 0 custom points/deductions/prize + Stage 1 'rele'
+            # Verify Bundesliga Stage 0 custom points/deductions/prize + official rele/vsdp wiring
             div0 = {f["tag"]: f for f in fles[1]["value"]}
+            div1 = {f["tag"]: f for f in fles[2]["value"]}
             stgs0 = div0["stgs"]["value"]
             self.assertEqual(len(stgs0), 2)
             s0 = {f["tag"]: f for f in stgs0[0]["value"]}
@@ -1707,9 +1713,35 @@ class TestAdvancedLeagueRulesAndPresets(unittest.TestCase):
             self.assertIn("lwpz", s0)
             self.assertIn("drpz", s0)
             self.assertIn("apmn", s0)
+            # Stage 0 btpr.id, btpr.nmsn.id, and leag.ftac(type=17)
+            btpr0 = {f["tag"]: f for f in s0["btpr"]["value"]}
+            self.assertEqual(btpr0["id  "]["value"], dbc_codec.fourcc_to_u32("btpr"))
+            btpr0_nmsn = {f["tag"]: f for f in btpr0["nmsn"]["value"]}
+            self.assertEqual(btpr0_nmsn["id  "]["value"], dbc_codec.fourcc_to_u32("nmsn"))
+            s0_ftac0 = {f["tag"]: f["value"] for f in s0["ftac"]["value"][0]["value"]}
+            self.assertEqual(s0_ftac0["type"], 17)
+            self.assertEqual((s0_ftac0["tppl"], s0_ftac0["pplc"], s0_ftac0["bppu"], s0_ftac0["nwpt"]), (1, 2, 1, 1))
+            # Stage 1 'rele': advs, srnd.drrl, rnds without stnm + iqum/tvty, ftac[0..1].stag TYPE_I32
             s1 = {f["tag"]: f for f in stgs0[1]["value"]}
             self.assertEqual(s1["id  "]["value"], fm27_rules.LeagueRuleBuilder.STAGE_ID_RELE)
             self.assertEqual(len(s1["ftac"]["value"]), 4)
+            self.assertIn("advs", s1)
+            advs0 = {f["tag"]: f["value"] for f in s1["advs"]["value"][0]["value"]}
+            self.assertEqual(advs0["indx"], 1)
+            srnd1 = {f["tag"]: f["value"] for f in s1["srnd"]["value"]}
+            self.assertEqual(srnd1["drrl"], 67108864)
+            rnd1 = {f["tag"]: f["value"] for f in s1["rnds"]["value"][0]["value"]}
+            self.assertNotIn("stnm", rnd1)
+            self.assertIs(rnd1["iqum"], False)
+            self.assertEqual(rnd1["tvty"], 1)
+            for fi in (0, 1):
+                fa_stag = {f["tag"]: f for f in s1["ftac"]["value"][fi]["value"]}["stag"]
+                self.assertEqual(fa_stag["type"], dbc_codec.TYPE_I32)
+            # Lower division virtual stage dependency (`vsdp`) pointing to upper division rele stage
+            self.assertIn("vsdp", div1)
+            vsdp0 = {f["tag"]: f["value"] for f in div1["vsdp"]["value"][0]["value"]}
+            self.assertEqual(vsdp0["indx"], 1)
+            self.assertEqual(vsdp0["id  "], 1061109567)
 
             # Lossless roundtrip
             raw1 = dbc_codec.encode_dbc_raw(bundle["dbc"])
@@ -1855,6 +1887,15 @@ class TestAdvancedLeagueRulesAndPresets(unittest.TestCase):
                 tres = fm27_rules.test_rules(out_fmf, run_simulator=False)
                 self.assertTrue(tres["ok"], f"Preset {name!r} failed test_rules: {tres['errors']}")
                 bundle = dbc_codec.extract_fmf_docs(out_fmf)
+                if name == "world_cup":
+                    wc_meta = {f["tag"]: f for f in bundle["dbc"]["meta"]}
+                    wc_tour = {f["tag"]: f["value"] for f in wc_meta["fles"]["value"][1]["value"]}
+                    self.assertEqual(wc_tour.get("strl"), 9)
+                    self.assertTrue(wc_tour.get("hstn"))
+                elif name == "relegation_playoff":
+                    rp_meta = {f["tag"]: f for f in bundle["dbc"]["meta"]}
+                    rp_lo = {f["tag"]: f["value"] for f in rp_meta["fles"]["value"][2]["value"]}
+                    self.assertIn("vsdp", rp_lo)
                 raw1 = dbc_codec.encode_dbc_raw(bundle["dbc"])
                 raw2 = dbc_codec.encode_dbc_raw(dbc_codec.parse_dbc_raw(raw1))
                 self.assertEqual(raw1, raw2, f"Preset {name!r} failed lossless roundtrip")

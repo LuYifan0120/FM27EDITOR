@@ -168,12 +168,13 @@ Documents/Sports Interactive/Football Manager 27/editor data/
 
 启动 **Football Manager 27** 新建存档时勾选对应编辑器数据，或在 **Editor 27** 中加载查看 / 执行 `测试规则`。
 
-## 已知限制（2026-12）
+## 已知限制与已验证边界（2026-12）
 
-- `host_nations` / `host_stadiums` 生成的 `fles.hstn` 与官方 2026 世界杯结构一致，但官方 Editor 27 在 editor data 规则保存时会丢弃；主队国/球场需通过数据库或官方 comp 数据处理。
-- 跨级降级附加赛 `rele`（`relegation_playoff` 预设）离线测试通过，官方 Test Rules 当前报 `add_fate_action_set_league_fate ... round id -1`；请使用直接升降级，或等待该阶段结构补齐。
-- `AFav/AFpp/AFoc/AFgf` 记录结构来自官方 XML 且官方回写保留，但无效 index 不会被 Test Rules 拒绝，游戏内激活仍需实测。
-- 规则值比较保证“期望值不丢失”：允许官方追加列表项、重排记录字段；额外项计入 `extra_count`。
+- **已解决 — 东道主国家与球场（`fles.hstn`）**：官方 `comp.xml` 声明 `hstn` 依赖前置字段 `strl`（`stadium_rules`）。`TournamentRuleBuilder` 现已自动在 `hstn` 前输出 `strl`（默认 `9=pick_from_major_nations`，可通过 `host_selection_rule` 覆盖），官方 Editor 27 保存与 `Test Rules` 已实机验证 100% 保留。
+- **已解决 — 跨级降级附加赛（`rele` + `vsdp`）**：`LeagueRuleBuilder` 已补齐官方 `btpr.id`/`nmsn.id`、`leag.ftac(type=17)`、`rele` 阶段 `strq`/`advs`/`srnd`/`rnds`/`ftac(TYPE_I32 stag)` 以及下级联赛 `vsdp`（`virtual_stage_dependencies`），完全消除 `round id -1` 与 `virtual stage` 报错，`relegation_playoff` 预设已通过官方 Editor 27 `Test Rules` 与回写校验。
+- **原库欧洲区日志说明**：FM27 原库 `2700_fm` 在官方 `Test Rules` 激活任意欧洲国家（如德国 `nation=771`，即便是纯直接升降级）时，原库欧战资格赛（`Comp ID 1301394/1301396/31051584`）会对北马其顿/阿塞拜疆等第三国俱乐部向 `comp errors.txt` 输出 `on holiday` 模拟日志（但官方 `tsan` 本身通过并自动写入 `verf=["27.0.0"]`）；为保持 `fm27_editor_re_verify.py` 对 `comp errors.txt` 为空的零放宽校验，`relegation_playoff` 预设采用中国联赛（`nation=110`）展示德甲式两回合跨级附加赛。
+- **向导属性透传（`AFav`/`AFpp`/`AFoc`/`AFgf`）**：经对照组实验（非法 `index=99` 与虚构标签 `ZZZZ` 均原样回写保留且不触发规则校验报错）证实，官方 Editor 27 对 `AFav`/`AFpp`/`AFoc`/`AFgf` 仅作为向导阶段属性通过通用 `Record` 序列化透传保留，**未在规则引擎运行时直接激活**；需要真正生效的附加赛/分组赛制请使用构建器原生支持的 `promotion_playoff_teams`、`relegation_playoff_places` 与 `split_groups`。
+- **规则值比较语义**：`compare_rule_values` 保证“全部输入意图值在官方回写后不丢失且值相等”，允许官方编辑器重排记录字段或追加默认列表项（额外项计入 `extra_count`）。
 
 ## 免责声明
 

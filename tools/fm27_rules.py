@@ -1832,6 +1832,8 @@ class LeagueRuleBuilder:
                     ]))
                 continue
 
+            feeds_upper_releg_po = False
+            upper_rele_idx = 1
             if has_split:
                 sg_top, sg_bot = div["split_groups"][0], div["split_groups"][1]
                 top_n = int(sg_top.get("top_n") or (div["teams"] // 2))
@@ -2200,9 +2202,15 @@ class LeagueRuleBuilder:
                 rele_stage_idx = 2 if has_promo_playoff else 1
                 if has_releg_playoff:
                     auto_r = int(div["relegation_places"])
+                    lower_auto_p = int(divs_sorted[idx + 1]["promotion_places"]) if idx + 1 < len(divs_sorted) else auto_r
+                    btpr_nmsn = [
+                        _fld("id  ", dbc_codec.TYPE_U32, dbc_codec.fourcc_to_u32("nmsn")),
+                        *_stgn_ref(111),
+                    ]
                     s0.append(_fld("btpr", dbc_codec.TYPE_RECORD, [
+                        _fld("id  ", dbc_codec.TYPE_I32, dbc_codec.fourcc_to_u32("btpr")),
                         _cint("nrpl", rel_po_places),
-                        _fld("nmsn", dbc_codec.TYPE_RECORD, _stgn_ref(111)),
+                        _fld("nmsn", dbc_codec.TYPE_RECORD, btpr_nmsn),
                         _cint("stag", rele_stage_idx),
                     ]))
                     s0.append(_fld("relr", dbc_codec.TYPE_RECORD, [
@@ -2210,6 +2218,16 @@ class LeagueRuleBuilder:
                         _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(lower_uid)),
                         _cint("mnpl", auto_r),
                         _cint("mxpl", auto_r + rel_po_places),
+                    ]))
+                    s0.append(_fld("ftac", dbc_codec.TYPE_LIST, [
+                        _litem(dbc_codec.TYPE_RECORD, [
+                            _fld("type", dbc_codec.TYPE_U8, 17),
+                            _cint("tppl", rel_po_places),
+                            _cint("pplc", lower_auto_p),
+                            _cint("bppu", rel_po_places),
+                            _cint("nwpt", rel_po_places),
+                            _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(lower_uid)),
+                        ])
                     ]))
                 elif lower_uid and div["relegation_places"] > 0:
                     s0.append(_fld("relr", dbc_codec.TYPE_RECORD, [
@@ -2350,7 +2368,6 @@ class LeagueRuleBuilder:
                             _cint("mnsn", rele_stgn),
                         ]))
                     rele_rnd = [
-                        _fld("stnm", dbc_codec.TYPE_RECORD, _stgn_ref(rele_stgn)),
                         _cint("ntms", rele_ntms),
                         _cint("nmmt", rel_po_places),
                         _fld("drdt", dbc_codec.TYPE_RECORD, rele_drdt),
@@ -2363,7 +2380,20 @@ class LeagueRuleBuilder:
                     ]
                     if rele_dat2 is not None:
                         rele_rnd.append(_fld("dat2", dbc_codec.TYPE_RECORD, rele_dat2))
+                    rele_rnd.append(_fld("iqum", dbc_codec.TYPE_BOOL, False))
+                    rele_rnd.append(_fld("tvty", dbc_codec.TYPE_U8, 1))
                     lower_auto_p = int(divs_sorted[idx + 1]["promotion_places"]) if idx + 1 < len(divs_sorted) else int(div["relegation_places"])
+                    lower_stage_count = 1
+                    if idx + 1 < len(divs_sorted):
+                        ldiv = divs_sorted[idx + 1]
+                        if ldiv.get("split_groups"):
+                            lower_stage_count = 1 + len(ldiv["split_groups"])
+                        else:
+                            l_has_promo = int(ldiv.get("promotion_playoff_teams") or 0) >= 2
+                            l_has_releg = int(ldiv.get("relegation_playoff_places") or 0) >= 1 and (
+                                (idx + 2 < len(divs_sorted)) or bool(ldiv.get("lower_comp_uid"))
+                            )
+                            lower_stage_count = 1 + (1 if l_has_promo else 0) + (1 if l_has_releg else 0)
                     rele_ftac = [
                         # Upper team wins -> stays (No Fate)
                         _litem(dbc_codec.TYPE_RECORD, [
@@ -2371,7 +2401,7 @@ class LeagueRuleBuilder:
                             _fld("team", dbc_codec.TYPE_U8, 0),
                             _fld("lfte", dbc_codec.TYPE_U8, 6),
                             _fld("srcc", dbc_codec.TYPE_BOOL, False),
-                            _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                            _fld("stag", dbc_codec.TYPE_I32, self.STAGE_ID_LEAG),
                             _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(div["comp_uid"])),
                         ]),
                         # Upper team loses -> Relegated (lfte=4)
@@ -2380,7 +2410,7 @@ class LeagueRuleBuilder:
                             _fld("team", dbc_codec.TYPE_U8, 1),
                             _fld("lfte", dbc_codec.TYPE_U8, 4),
                             _fld("srcc", dbc_codec.TYPE_BOOL, True),
-                            _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                            _fld("stag", dbc_codec.TYPE_I32, self.STAGE_ID_LEAG),
                             _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(div["comp_uid"])),
                         ]),
                         # Lower team wins -> Promoted (lfte=1)
@@ -2409,13 +2439,22 @@ class LeagueRuleBuilder:
                         _cint("ntms", rele_ntms),
                         _fld("strq", dbc_codec.TYPE_LIST, [
                             _litem(dbc_codec.TYPE_RECORD, [
+                                _fld("stag", dbc_codec.TYPE_U8, 0),
                                 _fld("pref", dbc_codec.TYPE_BOOL, False),
-                                _fld("stag", dbc_codec.TYPE_U32, self.STAGE_ID_LEAG),
+                                _fld("iEsT", dbc_codec.TYPE_BOOL, False),
                             ]),
                             _litem(dbc_codec.TYPE_RECORD, [
-                                _fld("pref", dbc_codec.TYPE_BOOL, False),
                                 _fld("stag", dbc_codec.TYPE_U8, 0),
+                                _fld("pref", dbc_codec.TYPE_BOOL, False),
                                 _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(lower_uid)),
+                                _fld("iEsT", dbc_codec.TYPE_BOOL, False),
+                            ]),
+                        ]),
+                        _fld("advs", dbc_codec.TYPE_LIST, [
+                            _litem(dbc_codec.TYPE_RECORD, [
+                                _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(lower_uid)),
+                                _cint("indx", lower_stage_count),
+                                _fld("stnm", dbc_codec.TYPE_RECORD, _stgn_ref(117)),
                             ]),
                         ]),
                         _fld("tems", dbc_codec.TYPE_LIST, [
@@ -2440,8 +2479,11 @@ class LeagueRuleBuilder:
                         ]),
                         _fld("stnm", dbc_codec.TYPE_RECORD, _stgn_ref(111)),
                         _fld("srnd", dbc_codec.TYPE_RECORD, [
+                            _fld("id  ", dbc_codec.TYPE_I32, dbc_codec.fourcc_to_u32("srnd")),
                             _cint("subr", div["subs_rule_enum"]),
-                            _fld("prio", dbc_codec.TYPE_U8, 4),
+                            _fld("prio", dbc_codec.TYPE_U8, 2),
+                            _fld("drrl", dbc_codec.TYPE_U32, 67108864),
+                            _fld("tvty", dbc_codec.TYPE_U8, 2),
                         ]),
                         _fld("rnds", dbc_codec.TYPE_LIST, [_litem(dbc_codec.TYPE_RECORD, rele_rnd)]),
                         _fld("ftac", dbc_codec.TYPE_LIST, rele_ftac),
@@ -2467,6 +2509,14 @@ class LeagueRuleBuilder:
             ]
             if comp_fxds:
                 comp_rec.append(_fld("fxds", dbc_codec.TYPE_LIST, comp_fxds))
+            if feeds_upper_releg_po:
+                comp_rec.append(_fld("vsdp", dbc_codec.TYPE_LIST, [
+                    _litem(dbc_codec.TYPE_RECORD, [
+                        _fld("comp", dbc_codec.TYPE_RECORD, _comp_ref(upper_uid)),
+                        _cint("indx", upper_rele_idx),
+                        _fld("id  ", dbc_codec.TYPE_I32, 1061109567),
+                    ])
+                ]))
             if has_split:
                 comp_rec.append(_fld("sfal", dbc_codec.TYPE_LIST, [
                     _litem(dbc_codec.TYPE_RECORD, [
@@ -2812,7 +2862,8 @@ class TournamentRuleBuilder:
                        continent=None,
                        round_dates: list = None,
                        host_nations: list = None, extra_fields: list = None,
-                       host_stadiums: list = None):
+                       host_stadiums: list = None,
+                       host_selection_rule: int = 9):
         comp_uid = fm27_db_index.resolve_uid("comp", comp)
         default_ctype = 12 if self.scope == "continent" else 6
         default_ygap = 1 if self.scope == "continent" else 4
@@ -2859,6 +2910,7 @@ class TournamentRuleBuilder:
             "round_dates": round_dates or [],
             "host_nations": [fm27_db_index.resolve_uid("nation", n) for n in (host_nations or [])],
             "host_stadiums": list(host_stadiums or []),
+            "host_selection_rule": int(host_selection_rule),
             "extra_fields": list(extra_fields or []),
         })
 
@@ -3368,7 +3420,13 @@ class TournamentRuleBuilder:
             _litem(dbc_codec.TYPE_RECORD, [_fld("Nnat", dbc_codec.TYPE_UID_PAIR, [u, u])])
             for u in hosts
         ]))
-        return [_fld("hstn", dbc_codec.TYPE_LIST, [_litem(dbc_codec.TYPE_RECORD, rec)])]
+        # Official comp.xml declares `hstn` depends on `strl` (stadium_rules) existing;
+        # without `strl`, official Editor 27 drops `hstn` on save. Default 9 = pick_from_major_nations.
+        strl_val = int(t.get("host_selection_rule", 9))
+        return [
+            _fld("strl", dbc_codec.TYPE_U8, strl_val),
+            _fld("hstn", dbc_codec.TYPE_LIST, [_litem(dbc_codec.TYPE_RECORD, rec)]),
+        ]
 
     def _build_inrl_record(self) -> list:
         """International rule group (`ftye=17`), matching official comps.dbc inrl records."""

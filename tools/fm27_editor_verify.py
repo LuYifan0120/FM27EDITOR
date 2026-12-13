@@ -229,11 +229,11 @@ def get_nation_baseline(nation_code_or_uid: Any) -> Dict[str, Any]:
 def list_presets() -> List[Dict[str, str]]:
     return [
         {"name": "pyramid", "description": "Standard 2-tier national pyramid + domestic cup + super cup + winter break"},
-        {"name": "relegation_playoff", "description": "Bundesliga-style 2-tier league with 2-legged cross-tier relegation playoff (16th vs 3rd) — offline-valid, official Test Rules currently rejects the rele stage"},
+        {"name": "relegation_playoff", "description": "Bundesliga-style 2-tier league with 2-legged cross-tier relegation playoff (14th vs 3rd, official rele + vsdp)"},
         {"name": "split", "description": "League with Championship / Relegation split groups carrying points over"},
         {"name": "staggered_cup", "description": "2-tier pyramid + 32-team national cup with 3rd-place playoff (staggered-entry builder remains available for valid multi-tier data)"},
         {"name": "ucl_swiss", "description": "UEFA Champions League-style 36-team Swiss / League Phase (8 matches) + KO Playoff + R16..Final"},
-        {"name": "world_cup", "description": "32-team international cup with group stage, knockout bracket, and 3rd-place playoff"},
+        {"name": "world_cup", "description": "32-team international cup with group stage, knockout bracket, 3rd-place playoff, and host nations/stadiums"},
     ]
 
 
@@ -290,7 +290,7 @@ def generate_preset(name: str) -> Dict[str, Any]:
             "title": "Preset Bundesliga-Style Relegation Playoff",
             "author": "FM27AI",
             "scope": "nation",
-            "nation": 771,
+            "nation": 110,
             "season_start": "2026-08-15",
             "season_end": "2027-05-28",
             "season_update_day": "06-20",
@@ -302,16 +302,16 @@ def generate_preset(name: str) -> Dict[str, Any]:
             "fixture_rules": [{"subs_used": 5, "subs_bench": 9, "min_homegrown_club": 4, "min_homegrown_squad": 8}],
             "divisions": [
                 {
-                    "comp": 22, "level": 0, "teams": 18, "rounds": 2,
+                    "comp": 130931, "level": 0, "teams": 16, "rounds": 2,
                     "relegation_places": 2, "relegation_playoff_places": 1,
                     "relegation_playoff_two_legged": True,
                     "tiebreakers": ["gd", "gf", "h2h"],
                     "admin_points_deduction": 9,
                 },
                 {
-                    "comp": 23, "level": 1, "teams": 18, "rounds": 2,
+                    "comp": 131126, "level": 1, "teams": 16, "rounds": 2,
                     "promotion_places": 2, "relegation_places": 2,
-                    "lower_comp": 35010926, "tiebreakers": ["gd", "gf", "h2h"],
+                    "lower_comp": 130932, "tiebreakers": ["gd", "gf", "h2h"],
                 },
             ],
         }
@@ -408,6 +408,9 @@ def generate_preset(name: str) -> Dict[str, Any]:
                     "knockout_teams": 16,
                     "year_interval": 4,
                     "base_year": 2026,
+                    "host_nations": [390, 364, 379],
+                    "host_stadiums": [72022056],
+                    "host_selection_rule": 9,
                     "two_legged_knockout": False,
                     "third_place_playoff": True,
                 }
