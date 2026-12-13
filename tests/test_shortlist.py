@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -18,6 +19,7 @@ for path in (REPO_ROOT, TOOLS_DIR):
 
 import dbc_codec
 import fm27
+import fm27_editor_re_verify
 import fmf_pack
 import fmf_shortlist
 import mcp_server
@@ -212,6 +214,96 @@ class ShortlistArchiveTests(unittest.TestCase):
             self.assertTrue(ex["ok"] and im["ok"])
             self.assertEqual(ex["players"], 3)
             self.assertEqual(fmf_shortlist.extract_shortlist_fmf(mcp_restored), exported)
+
+
+class ShortlistReVerifyTests(unittest.TestCase):
+    def test_inner_payload_inspector_accepts_slf(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = os.path.join(td, "source.fmf")
+            write_shortlist_fmf(source)
+            self.assertEqual(
+                fm27_editor_re_verify._inspect_fmf_inner_payload(source),
+                ("Synthetic Shortlist", ".slf"),
+            )
+
+    def test_skip_offline_shortlist_reaches_mocked_frida_load(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = os.path.join(td, "source.fmf")
+            editor_exe = os.path.join(td, "editor.exe")
+            write_shortlist_fmf(source)
+            with open(editor_exe, "wb") as f:
+                f.write(b"mock executable; never launched")
+
+            captured = {}
+            payload = {
+                "event": "re_verify_done",
+                "on_lodc_ret": 1,
+                "load_succeeded": True,
+                "db_changes": 0,
+                "has_rules_in_editor": False,
+                "division_count": 0,
+                "test_branch": "skipped",
+                "test_call_ret": 0,
+                "tester_err_vec_count": 0,
+                "load_modal_boxes": [],
+                "test_modal_boxes": [],
+                "rule_test_errors": [],
+                "save_ret": 0,
+                "save_error": "",
+            }
+
+            def fake_frida_run(_exe, agent_js, _timeout):
+                config_json = agent_js.split("const CONFIG = ", 1)[1].split(";\n", 1)[0]
+                captured.update(json.loads(config_json))
+                return payload, 0, False
+
+            with (
+                mock.patch.object(fm27_editor_re_verify, "_require_windows", return_value=None),
+                mock.patch.dict(sys.modules, {"frida": mock.Mock()}),
+                mock.patch.object(
+                    fm27_editor_re_verify.fm27_db_index,
+                    "detect_fm27_paths",
+                    return_value={"editor_exe": editor_exe, "editor_root": td},
+                ),
+                mock.patch.object(
+                    fm27_editor_re_verify.fm27_editor_verify,
+                    "check_fm_processes",
+                    return_value={"fm27_running": False, "editor_running": False},
+                ),
+                mock.patch.object(fm27_editor_re_verify, "_editor_appdata_dir", return_value=None),
+                mock.patch.object(
+                    fm27_editor_re_verify.dbc_codec,
+                    "extract_fmf_docs",
+                    side_effect=AssertionError("shortlist must not use the DBC parser"),
+                ) as dbc_extract,
+                mock.patch.object(
+                    fm27_editor_re_verify.fm27_db_verify, "verify_db_patch"
+                ) as offline_db,
+                mock.patch.object(fm27_editor_re_verify.fm27_rules, "test_rules") as offline_rules,
+                mock.patch.object(
+                    fm27_editor_re_verify,
+                    "_run_editor_frida_once",
+                    side_effect=fake_frida_run,
+                ) as frida_run,
+            ):
+                result = fm27_editor_re_verify.verify_with_editor_re(
+                    source,
+                    run_rules_test=False,
+                    skip_offline=True,
+                )
+
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(result["load_ok"])
+            self.assertIsNone(result["test_rules_ok"])
+            self.assertEqual(result["mode"], "db_only")
+            self.assertEqual(captured["inner_stem"], "Synthetic Shortlist")
+            self.assertEqual(captured["inner_ext"], ".slf")
+            self.assertTrue(captured["allow_empty_patch"])
+            self.assertFalse(captured["run_rules_test"])
+            self.assertEqual(frida_run.call_count, 1)
+            dbc_extract.assert_not_called()
+            offline_db.assert_not_called()
+            offline_rules.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ Reverse-engineered internal architecture (ImageBase ``0x140000000``):
          decrypts (``afe.`` AES-128-CTR) and mounts the ``.fmf`` archive as an
          ``ARCHIVE_FOLDER_ITEM*`` (vtable ``0x141D678E8``).
       4. Constructs a ``lodc`` (``0x6c6f6463``) ``EVENT`` with ``sfol``,
-         ``sfil`` (inner ``.dbc``/``.xml`` stem), ``styp`` (``".dbc"``/``".xml"``),
+         ``sfil`` (inner ``.dbc``/``.xml``/``.slf`` stem), ``styp`` (the matching extension),
          ``arCF`` (full ``.fmf`` path), ``merg=0``, ``impx=0`` and invokes
          ``CONTROLS_PANEL::on_lodc`` (``0x140055E60``).
   * Native ``Rules -> Test Rules``:
@@ -61,6 +61,7 @@ import fm27_db_verify
 import fm27_editor_verify
 import fm27_rules
 import fmf_decrypt
+import fmf_shortlist
 
 
 FRIDA_AGENT_JS_TEMPLATE = r"""
@@ -446,7 +447,7 @@ def _read_text(path: Optional[str]) -> str:
 
 
 def _inspect_fmf_inner_payload(fmf_path: str) -> Tuple[str, str]:
-    """Return ``(inner_stem, inner_ext_with_dot)`` of the primary ``.dbc``/``.xml`` inside ``fmf_path``."""
+    """Return the primary ``.dbc``/``.xml``/``.slf`` stem and extension inside ``fmf_path``."""
     with tempfile.TemporaryDirectory(prefix="fm27_re_inspect_") as td:
         with contextlib.redirect_stdout(io.StringIO()):
             fmf_decrypt.extract_archive(fmf_path, td)
@@ -456,9 +457,9 @@ def _inspect_fmf_inner_payload(fmf_path: str) -> Tuple[str, str]:
                 if rel.lower().startswith("_data/"):
                     continue
                 stem, ext = os.path.splitext(fn)
-                if ext.lower() in (".dbc", ".xml"):
+                if ext.lower() in (".dbc", ".xml", ".slf"):
                     return stem, ext.lower()
-    raise ValueError(f"No .dbc or .xml editor-data payload found inside FMF archive: {fmf_path}")
+    raise ValueError(f"No .dbc, .xml or .slf editor-data payload found inside FMF archive: {fmf_path}")
 
 
 def _backup_preferences(appdata_dir: Optional[str]) -> Optional[Tuple[str, str]]:
@@ -1079,10 +1080,17 @@ def verify_with_editor_re(
     rule_report = None
     bundle = None
     try:
-        bundle = dbc_codec.extract_fmf_docs(abs_fmf)
-        meta = {f["tag"]: f for f in bundle["dbc"]["meta"]}
-        has_rules = bool(meta.get("fles", {}).get("value")) or any(k in meta for k in ("rlgr", "ctrl", "inrl"))
-        allow_empty_patch = len(bundle["dbc"].get("changes", [])) == 0 and not has_rules
+        if inner_ext == ".slf":
+            # Shortlists have no DBC metadata, rule group, or DB-change count.
+            # Their official load success therefore uses the same explicit
+            # empty-payload allowance as an otherwise empty DB patch.
+            bundle = fmf_shortlist.extract_shortlist_fmf(abs_fmf)
+            allow_empty_patch = True
+        else:
+            bundle = dbc_codec.extract_fmf_docs(abs_fmf)
+            meta = {f["tag"]: f for f in bundle["dbc"]["meta"]}
+            has_rules = bool(meta.get("fles", {}).get("value")) or any(k in meta for k in ("rlgr", "ctrl", "inrl"))
+            allow_empty_patch = len(bundle["dbc"].get("changes", [])) == 0 and not has_rules
     except Exception as e:
         if not skip_offline:
             return _fail(f"Offline DBC extraction failed: {e}")
