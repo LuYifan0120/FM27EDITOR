@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 import zstandard as z
 from Crypto.Cipher import AES
 
@@ -70,14 +71,19 @@ def encode_entry(plain: bytes, encrypted: bool = True, comp_mode: int = 0,
 
 
 def _encode_tree_node(node: dict, payload: bytearray, toc: bytearray,
-                      encrypted: bool, comp_mode: int):
+                      encrypted: bool, comp_mode: int, entry_secrets=None,
+                      prefix: bytes = b""):
     """Recursively encode a folder tree node `{name, files, subfolders}` into payload & TOC."""
     toc += _pack_str(node["name"])
     files = node.get("files", [])
     toc += struct.pack("<I", len(files))
     for name, ext, plain, t1, t2 in files:
         rel = len(payload)
-        chunk = encode_entry(plain, encrypted=encrypted, comp_mode=comp_mode)
+        rel_path = (prefix + b"/" + name + ext) if prefix else (name + ext)
+        key, iv = (entry_secrets or {}).get(rel_path, (None, None))
+        chunk = encode_entry(
+            plain, encrypted=encrypted, comp_mode=comp_mode, key=key, iv=iv
+        )
         payload += chunk
         toc += _pack_str(name) + _pack_str(ext) + struct.pack(
             "<5Q", rel, len(chunk), len(plain), t1, t2
@@ -85,27 +91,48 @@ def _encode_tree_node(node: dict, payload: bytearray, toc: bytearray,
     subfolders = node.get("subfolders", [])
     toc += struct.pack("<I", len(subfolders))
     for sub in subfolders:
-        _encode_tree_node(sub, payload, toc, encrypted=encrypted, comp_mode=comp_mode)
+        sub_prefix = (prefix + b"/" + sub["name"]) if prefix else sub["name"]
+        _encode_tree_node(
+            sub, payload, toc, encrypted=encrypted, comp_mode=comp_mode,
+            entry_secrets=entry_secrets, prefix=sub_prefix,
+        )
 
 
 def build_fmf_from_tree(root_node: dict, magic: bytes = b"afe.", comp_mode: int = 0,
-                        hdr_u64: int = 0x11) -> bytes:
-    """Build a complete FM27 .fmf container from an arbitrary-depth folder tree."""
+                        hdr_u64: int = 0x11, layout: str = "direct-zstd",
+                        entry_secrets=None) -> bytes:
+    """Build an FM27 or reverse-engineered legacy .fmf from a folder tree.
+
+    ``entry_secrets`` maps relative file paths to their original (key, IV),
+    allowing deterministic legacy repacks. It does not affect the FM27 default.
+    """
     if magic not in (b"afe.", b"fmf."):
         raise ValueError(f"magic must be b'afe.' or b'fmf.', got {magic!r}")
+    if layout not in ("direct-zstd", "legacy-sized-zstd", "legacy-zlib"):
+        raise ValueError(f"unsupported FMF TOC layout: {layout!r}")
     encrypted = magic == b"afe."
 
     payload = bytearray()
     toc = bytearray()
-    _encode_tree_node(root_node, payload, toc, encrypted=encrypted, comp_mode=comp_mode)
+    _encode_tree_node(
+        root_node, payload, toc, encrypted=encrypted, comp_mode=comp_mode,
+        entry_secrets=entry_secrets,
+    )
 
-    toc_z = z.ZstdCompressor(level=3).compress(bytes(toc))
+    if layout == "legacy-zlib":
+        toc_z = zlib.compress(bytes(toc))
+        version = b"\x07\x00\x00"
+    else:
+        toc_z = z.ZstdCompressor(level=3).compress(bytes(toc))
+        version = b"\x08\x00\x00"
+    if layout == "legacy-sized-zstd":
+        toc_z = struct.pack("<I", len(toc_z)) + toc_z
     hdr = (
-        b"\x02\x01" + magic + b"\x08\x00\x00"
+        b"\x02\x01" + magic + version
         + struct.pack("<QQB", 17 + len(payload), hdr_u64, comp_mode)
     )
     assert len(hdr) == 26
-    trailer = b"\x02\x01fmf.\x08\x00\x00" + toc_z
+    trailer = b"\x02\x01fmf." + version + toc_z
     return hdr + bytes(payload) + trailer
 
 
@@ -145,20 +172,28 @@ def repack_fmf(in_path: str, out_path: str, replacements: dict = None,
 
     top_out_summary = []
     folder_out_summary = []
+    entry_secrets = {}
 
     def _convert_node(node: dict, prefix: bytes = b"") -> dict:
         out_files = []
         for name, ext, rel, span, raw, t1, t2 in node["files"]:
             rel_path_b = (prefix + b"/" + name + ext) if prefix else (name + ext)
             key_name = rel_path_b.decode("utf-8", "replace")
+            chunk = payload[rel:rel + span]
             if key_name in replacements:
                 pt = replacements[key_name]
             else:
                 pt = fmf_decrypt.decrypt_entry(
-                    payload[rel:rel + span], raw, encrypted=src_enc, comp_mode=src_mode
+                    chunk, raw, encrypted=src_enc, comp_mode=src_mode
                 )
             out_name = b"image" if (not prefix and rename_jpg_to_image and ext == b".jpg") else name
             out_files.append((out_name, ext, pt, t1, t2))
+            out_rel_path = (prefix + b"/" + out_name + ext) if prefix else (out_name + ext)
+            if src_enc:
+                klen, ivlen = struct.unpack_from("<II", chunk, 0)
+                entry_secrets[out_rel_path] = (
+                    chunk[8:8 + klen], chunk[8 + klen:8 + klen + ivlen]
+                )
             if not prefix:
                 top_out_summary.append((out_name + ext, pt))
             else:
@@ -170,7 +205,24 @@ def repack_fmf(in_path: str, out_path: str, replacements: dict = None,
         return {"name": node["name"], "files": out_files, "subfolders": out_subs}
 
     out_tree = _convert_node(info["tree"])
-    out_bytes = build_fmf_from_tree(out_tree, magic=magic, comp_mode=comp_mode)
+    preserve_legacy = (
+        info.get("layout", "direct-zstd").startswith("legacy-")
+        and magic == info["magic"]
+        and comp_mode == src_mode
+    )
+    if preserve_legacy and not replacements and not rename_jpg_to_image:
+        # Reuse the original compressed TOC and AES chunks. Some old zstd/zlib
+        # producer settings are not reproducible by the local codec version;
+        # retaining them is what guarantees byte-for-byte container round-trip.
+        out_bytes = b
+    elif preserve_legacy:
+        out_bytes = build_fmf_from_tree(
+            out_tree, magic=magic, comp_mode=comp_mode,
+            hdr_u64=struct.unpack("<Q", info["hdr_tail"][:8])[0],
+            layout=info["layout"], entry_secrets=entry_secrets,
+        )
+    else:
+        out_bytes = build_fmf_from_tree(out_tree, magic=magic, comp_mode=comp_mode)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "wb") as f:
         f.write(out_bytes)
