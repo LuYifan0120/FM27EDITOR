@@ -45,18 +45,130 @@ def get_sicomps_path() -> Optional[str]:
     return p if os.path.isfile(p) else None
 
 
+# ``sicomps/comps.dbc`` contains three on-disk layouts (Editor 27, 1,347 members):
+#
+# * 1,276 competition records use the normal TLV record layout below.
+# * 68 ``fixtures_N`` members use byte 8 = 0x09, a u32 fixture-set id, a u32
+#   record count, then exactly N fixed-width 25-byte rows (no FourCC/TLV tags).
+#   Each row starts with two u32 team UIDs, a four-byte FM date and a u16 round;
+#   the remaining eleven bytes are retained as raw hex because their semantics
+#   have not been established.  No compression or external reference table is
+#   involved: the archive layer has already decrypted/decompressed these bytes.
+# * 3 ``nation_start_dates*`` members use normal nested TLV records, plus value
+#   type 0x0c: a u32 byte length followed by UTF-8 bytes.  It is a string wire
+#   type distinct from the already-supported 0x1a string, not a new container.
+#
+# Keep this support local to the read-only official inspector.  The general DBC
+# encoder/decoder is deliberately unchanged, preserving its lossless invariants.
+_SICOMPS_STRING = 0x0C
+_SICOMPS_FIXTURE_ROW_SIZE = 25
+
+
+def _read_sicomps_value(r: dbc_codec._Reader, value_type: int):
+    """Read a sicomps value, including its private string and nested records."""
+    if value_type == _SICOMPS_STRING:
+        size = r.u32()
+        if size > r.rem():
+            raise ValueError(f"Truncated sicomps 0x0c string at offset 0x{r.p:x}")
+        raw = r.raw(size)
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return {"raw_hex": raw.hex()}
+    if value_type == dbc_codec.TYPE_RECORD:
+        return _read_sicomps_record(r)
+    if value_type == dbc_codec.TYPE_LIST:
+        count = r.u32()
+        items = []
+        for _ in range(count):
+            flag = r.u8()
+            item_type = r.u8()
+            items.append({
+                "flag": flag,
+                "type": item_type,
+                "value": _read_sicomps_value(r, item_type),
+            })
+        return items
+    return dbc_codec._read_value(r, value_type)
+
+
+def _read_sicomps_record(r: dbc_codec._Reader) -> list:
+    """TLV record reader equivalent to dbc_codec, with sicomps type 0x0c."""
+    count = r.u32()
+    fields = []
+    for _ in range(count):
+        tag = r.raw(4)[::-1].decode("latin1")
+        flag = r.u8()
+        value_type = r.u8()
+        item = {
+            "tag": tag,
+            "type": value_type,
+            "value": _read_sicomps_value(r, value_type),
+        }
+        if flag != 1:
+            item["flag"] = flag
+        fields.append(item)
+    return fields
+
+
+def _parse_sicomps_fixtures(raw_bytes: bytes) -> Dict[str, Any]:
+    """Decode the untagged, fixed-width fixture table (header byte 0x09)."""
+    r = dbc_codec._Reader(raw_bytes)
+    r.raw(9)
+    fixture_set_id = r.u32()
+    count = r.u32()
+    expected_size = r.p + count * _SICOMPS_FIXTURE_ROW_SIZE
+    if expected_size != len(raw_bytes):
+        raise ValueError(
+            f"Invalid sicomps fixture table: {count} rows require {expected_size} bytes, "
+            f"got {len(raw_bytes)}"
+        )
+    fixtures = []
+    for index in range(count):
+        row = r.raw(_SICOMPS_FIXTURE_ROW_SIZE)
+        fixtures.append({
+            "index": index,
+            # Team order is preserved; home/away roles are not assumed here.
+            "team_uids": [
+                int.from_bytes(row[0:4], "little"),
+                int.from_bytes(row[4:8], "little"),
+            ],
+            "date": dbc_codec.decode_fm_date(row[8:12]),
+            "round": int.from_bytes(row[12:14], "little"),
+            # Unknown bytes stay visible rather than receiving invented names.
+            "raw_hex": row.hex(),
+        })
+    return {
+        "layout": "fixtures_fixed25",
+        "fixture_set_id": fixture_set_id,
+        "fixture_count": count,
+        "fixture_record_bytes": _SICOMPS_FIXTURE_ROW_SIZE,
+        "fixtures": fixtures,
+        "parsed_bytes": r.p,
+        "total_bytes": len(raw_bytes),
+    }
+
+
 def _parse_sicomps_member(raw_bytes: bytes) -> Dict[str, Any]:
-    """Decode an uncompressed SI competition `.dbc` member from `sicomps/comps.dbc`."""
+    """Decode an uncompressed competition, fixture, or start-date sicomps member."""
     if len(raw_bytes) < 16 or raw_bytes[:8] != b"\x03\x01cbd.\x05\x00":
         raise ValueError(f"Unrecognized sicomps member header: {raw_bytes[:8]!r}")
+    if raw_bytes[8] == 0x09:
+        return _parse_sicomps_fixtures(raw_bytes)
     r = dbc_codec._Reader(raw_bytes)
     r.raw(8)
     hdr3 = r.raw(3)
     _fl = r.u8()
     tp = r.u8()
-    key_val = dbc_codec._read_value(r, tp)
-    fields = dbc_codec._read_record(r)
+    key_val = _read_sicomps_value(r, tp)
+    fields = _read_sicomps_record(r)
+    layout = (
+        "nation_start_dates_tlv"
+        if any(field["tag"] == "Nstd" for field in fields)
+        else "competition_tlv"
+    )
     return {
+        "layout": layout,
         "hdr3_hex": hdr3.hex(),
         "key": key_val,
         "fields": fields,
@@ -119,6 +231,87 @@ def _summarize_sicomps_record(fields: list) -> Dict[str, Any]:
     return summary
 
 
+def _empty_sicomps_summary(layout: str) -> Dict[str, Any]:
+    """Keep the CLI's standard summary keys available for non-competition layouts."""
+    return {
+        "layout": layout,
+        "ftye": None,
+        "comp_uid": None,
+        "nation_uid": None,
+        "type": None,
+        "level": None,
+        "year": None,
+        "ygap": None,
+        "top_tags": [],
+        "stages": [],
+        "fxrl_count": 0,
+    }
+
+
+def _summarize_sicomps_member(parsed: Dict[str, Any]) -> Dict[str, Any]:
+    """Summarize every supported layout without discarding unknown raw fields."""
+    layout = parsed.get("layout", "competition_tlv")
+    if layout == "fixtures_fixed25":
+        summary = _empty_sicomps_summary(layout)
+        summary.update({
+            "fixture_set_id": parsed["fixture_set_id"],
+            "fixture_count": parsed["fixture_count"],
+            "fixture_record_bytes": parsed["fixture_record_bytes"],
+            "fixtures": parsed["fixtures"],
+        })
+        return summary
+
+    fields = parsed["fields"]
+    root = {field["tag"]: field for field in fields}
+    if "Nstd" not in root:
+        summary = _summarize_sicomps_record(fields)
+        summary["layout"] = layout
+        return summary
+
+    # Start-date files have a root Nstd record whose stdr list contains ordinary
+    # records.  Only observed tags receive semantic labels; each complete record
+    # is also retained so unrecognised fields and future additions remain visible.
+    summary = _empty_sicomps_summary("nation_start_dates_tlv")
+    summary["top_tags"] = [field["tag"] for field in fields]
+    nstd_value = root["Nstd"].get("value")
+    nstd = {field["tag"]: field for field in nstd_value} if isinstance(nstd_value, list) else {}
+    rule_items = nstd.get("stdr", {}).get("value", [])
+    rules = []
+    for index, item in enumerate(rule_items):
+        record = item.get("value", []) if isinstance(item, dict) else []
+        values = {field["tag"]: field for field in record} if isinstance(record, list) else {}
+        rules.append({
+            "index": index,
+            "type": values.get("type", {}).get("value"),
+            "comp_uid": fm27_rules._extract_uid(values.get("comp")),
+            "nation_uid": fm27_rules._extract_uid(values.get("nati")),
+            "date": values.get("date", {}).get("value"),
+            "raw_record": record,
+        })
+    summary["start_date_rule_count"] = len(rules)
+    summary["start_date_rules"] = rules
+    summary["raw_fields"] = fields
+    return summary
+
+
+def _read_sicomps_members(sicomps_path: str) -> List[Any]:
+    """Return ``(filename, bytes)`` pairs; temporary plaintext is always removed."""
+    with open(sicomps_path, "rb") as f:
+        raw = f.read()
+    members = []
+    with tempfile.TemporaryDirectory() as td:
+        inner = pathlib.Path(td) / "inner.fmf"
+        with open(inner, "wb") as f:
+            f.write(raw[8:])
+        out = pathlib.Path(td) / "out"
+        with contextlib.redirect_stdout(io.StringIO()):
+            fmf_decrypt.extract_archive(str(inner), str(out))
+        for path in sorted(f for f in out.rglob("*.dbc") if f.is_file()):
+            with open(path, "rb") as f:
+                members.append((path.name, f.read()))
+    return members
+
+
 def search_official_comps(query: str, limit: int = 25, sicomps_path: str = None) -> Dict[str, Any]:
     """Search official Editor 27 `shared/data/sicomps/comps.dbc` member filenames."""
     sp = sicomps_path or get_sicomps_path()
@@ -128,15 +321,9 @@ def search_official_comps(query: str, limit: int = 25, sicomps_path: str = None)
             "error": "Editor 27 `shared/data/sicomps/comps.dbc` not found (Editor 27 not installed).",
             "matches": [],
         }
-    raw = pathlib.Path(sp).read_bytes()
+    members = _read_sicomps_members(sp)
+    all_files = [name for name, _raw in members]
     q = (query or "").strip().lower()
-    with tempfile.TemporaryDirectory() as td:
-        inner = pathlib.Path(td) / "inner.fmf"
-        inner.write_bytes(raw[8:])
-        out = pathlib.Path(td) / "out"
-        with contextlib.redirect_stdout(io.StringIO()):
-            fmf_decrypt.extract_archive(str(inner), str(out))
-        all_files = sorted(f.name for f in out.rglob("*.dbc") if f.is_file())
     matches = [n for n in all_files if not q or q in n.lower()]
     return {
         "ok": True,
@@ -148,35 +335,68 @@ def search_official_comps(query: str, limit: int = 25, sicomps_path: str = None)
 
 
 def inspect_official_comp(name_or_query: str, sicomps_path: str = None) -> Dict[str, Any]:
-    """Decode and summarize an official FM27 competition `.dbc` from Editor 27 `comps.dbc`."""
+    """Decode and summarize any supported member from Editor 27 ``comps.dbc``."""
     sp = sicomps_path or get_sicomps_path()
     if not sp or not os.path.isfile(sp):
         return {
             "ok": False,
             "error": "Editor 27 `shared/data/sicomps/comps.dbc` not found (Editor 27 not installed).",
         }
-    raw = pathlib.Path(sp).read_bytes()
+    members = _read_sicomps_members(sp)
     q = (name_or_query or "").strip().lower()
-    with tempfile.TemporaryDirectory() as td:
-        inner = pathlib.Path(td) / "inner.fmf"
-        inner.write_bytes(raw[8:])
-        out = pathlib.Path(td) / "out"
-        with contextlib.redirect_stdout(io.StringIO()):
-            fmf_decrypt.extract_archive(str(inner), str(out))
-        files = sorted(f for f in out.rglob("*.dbc") if f.is_file())
-        exact = [f for f in files if f.name.lower() == q or f.stem.lower() == q]
-        chosen = exact[0] if exact else next((f for f in files if q in f.name.lower()), None)
-        if chosen is None:
-            return {"ok": False, "error": f"No official sicomps file matching {name_or_query!r}"}
-        parsed = _parse_sicomps_member(chosen.read_bytes())
-        summary = _summarize_sicomps_record(parsed["fields"])
+    exact = [m for m in members if m[0].lower() == q or os.path.splitext(m[0])[0].lower() == q]
+    chosen = exact[0] if exact else next((m for m in members if q in m[0].lower()), None)
+    if chosen is None:
+        return {"ok": False, "error": f"No official sicomps file matching {name_or_query!r}"}
+    name, raw = chosen
+    try:
+        parsed = _parse_sicomps_member(raw)
+        summary = _summarize_sicomps_member(parsed)
+    except Exception as exc:
+        return {"ok": False, "file": name, "error": f"Cannot parse sicomps member: {exc}"}
+    return {
+        "ok": True,
+        "file": name,
+        "layout": parsed["layout"],
+        "parsed_bytes": parsed["parsed_bytes"],
+        "total_bytes": parsed["total_bytes"],
+        "summary": summary,
+    }
+
+
+def audit_official_comps(sicomps_path: str = None) -> Dict[str, Any]:
+    """Parse every member independently and report layout and failure counts."""
+    sp = sicomps_path or get_sicomps_path()
+    if not sp or not os.path.isfile(sp):
         return {
-            "ok": True,
-            "file": chosen.name,
-            "parsed_bytes": parsed["parsed_bytes"],
-            "total_bytes": parsed["total_bytes"],
-            "summary": summary,
+            "ok": False,
+            "error": "Editor 27 `shared/data/sicomps/comps.dbc` not found (Editor 27 not installed).",
         }
+    layout_counts: Dict[str, int] = {}
+    errors = []
+    parseable = 0
+    for name, raw in _read_sicomps_members(sp):
+        try:
+            parsed = _parse_sicomps_member(raw)
+            # Exercise summary generation too: a valid TLV payload must never
+            # make inspection of one member abort the aggregate audit.
+            _summarize_sicomps_member(parsed)
+        except Exception as exc:
+            errors.append({"file": name, "error": str(exc)})
+        else:
+            parseable += 1
+            layout = parsed["layout"]
+            layout_counts[layout] = layout_counts.get(layout, 0) + 1
+    total = parseable + len(errors)
+    return {
+        "ok": not errors,
+        "sicomps_path": sp,
+        "total_files": total,
+        "parseable_files": parseable,
+        "unparseable_files": len(errors),
+        "layout_counts": layout_counts,
+        "errors": errors,
+    }
 
 
 def get_nation_baseline(nation_code_or_uid: Any) -> Dict[str, Any]:
