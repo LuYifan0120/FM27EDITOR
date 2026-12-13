@@ -2178,6 +2178,8 @@ class TestAdvancedLeagueRulesAndPresets(unittest.TestCase):
         """activation_baseline_spec: minimal, generic, offline-valid for Germany & China."""
         import fm27_editor_verify
 
+        if not os.path.isdir(fm27_editor_verify.BASIC_COMPS_DIR):
+            self.skipTest("official basic_comps not extracted (run fm27.py init)")
         for uid in (771, 110):
             spec = fm27_editor_verify.activation_baseline_spec(uid)
             self.assertEqual(spec["nation"], uid)
