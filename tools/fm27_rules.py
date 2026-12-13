@@ -241,6 +241,29 @@ def _rule_schema_fields() -> dict:
     return _RAW_RULE_SCHEMA_FIELDS
 
 
+# Built-in core rule fields for offline fallback (when work/schema/ is not available)
+_BUILTIN_RULE_FIELDS = {
+    "OvSY": {
+        "code": "OvSY",
+        "name": "Overridden Start Year",
+        "type": "integer",
+        "source": "builtin"
+    },
+    "OvEY": {
+        "code": "OvEY",
+        "name": "Overridden End Year",
+        "type": "integer",
+        "source": "builtin"
+    },
+    "vwon": {
+        "code": "vwon",
+        "name": "View-Only",
+        "type": "boolean",
+        "source": "builtin"
+    }
+}
+
+
 _RULE_UI_TAG_MAP = None
 
 
@@ -286,6 +309,9 @@ def resolve_rule_field(name: str):
         for ui, tag in mapping.items():
             if tag == name:
                 return name, (fields.get(ui) or {})
+    # Fallback to builtin fields if schema fields are empty
+    if len(name) == 4 and name in _BUILTIN_RULE_FIELDS:
+        return name, _BUILTIN_RULE_FIELDS[name]
     raise ValueError(
         f"Unknown rule field {name!r}; use a 4-char DBC tag or a known official UI field name."
     )
@@ -304,7 +330,8 @@ def encode_raw_rule_field(tag: str, value, value_type: str = None, ref_tag: str 
 
     The official rule-group XMLs use long UI names for many fields; only the
     4-char DBC tags are directly encodable. Type inference and enum handling
-    come from ``work/schema/fm27_rules_schema.json``.
+    come from ``work/schema/fm27_rules_schema.json``. When the schema is not available,
+    builtin fields are used as a fallback.
     """
     tag, info = resolve_rule_field(tag)
 
@@ -4494,6 +4521,18 @@ def rules_coverage() -> dict:
 
     schema = load_rules_schema() or {}
     fields = schema.get("fields", {})
+    # Check if we're using builtin fields due to empty schema
+    if not fields and len(schema) > 0:
+        # Schema exists but is empty, use builtin fields
+        fields = _BUILTIN_RULE_FIELDS
+        schema_source = "builtin"
+    elif not schema:
+        # No schema file exists at all, use builtin fields
+        fields = _BUILTIN_RULE_FIELDS
+        schema_source = "builtin"
+    else:
+        schema_source = "extracted"
+
     feature = []
     for tag, info in fields.items():
         src = info.get("source") or ""
@@ -4528,6 +4567,7 @@ def rules_coverage() -> dict:
             for t, i in long_ui
         ],
         "missing_by_source": dict(by_source.most_common()),
+        "schema_source": schema_source,
     }
 
 

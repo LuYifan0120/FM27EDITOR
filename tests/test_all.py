@@ -2050,6 +2050,52 @@ class TestAdvancedLeagueRulesAndPresets(unittest.TestCase):
                 self.assertIn(tag, tags)
             self.assertTrue(fm27_rules.test_rules(out, run_simulator=False)["ok"])
 
+
+    def test_offline_rule_field_fallback(self):
+        """Test that rule fields work in offline mode when schema is not available."""
+        import fm27_rules
+        import unittest.mock
+
+        # Save original function to restore later
+        original_load_rules_schema = fm27_rules.load_rules_schema
+        original_fields = fm27_rules._RAW_RULE_SCHEMA_FIELDS
+
+        try:
+            # Mock load_rules_schema to return empty schema (simulate no schema file)
+            with unittest.mock.patch('fm27_rules.load_rules_schema') as mock_load:
+                mock_load.return_value = {}
+
+                # Clear the cached schema fields
+                fm27_rules._RAW_RULE_SCHEMA_FIELDS = None
+
+                # Test the builtin fields work correctly
+                f1 = fm27_rules.encode_raw_rule_field("OvSY", 2025)
+                self.assertEqual(f1["tag"], "OvSY")
+                self.assertEqual(f1["value"], 2025)
+
+                f2 = fm27_rules.encode_raw_rule_field("OvEY", 2030)
+                self.assertEqual(f2["tag"], "OvEY")
+                self.assertEqual(f2["value"], 2030)
+
+                f3 = fm27_rules.encode_raw_rule_field("vwon", True)
+                self.assertEqual(f3["tag"], "vwon")
+                self.assertTrue(f3["value"])
+
+                # Test that invalid field still raises ValueError
+                with self.assertRaises(ValueError):
+                    fm27_rules.encode_raw_rule_field("not_a_field", 1)
+
+                # Test that rules_coverage works in offline mode
+                coverage = fm27_rules.rules_coverage()
+
+                self.assertEqual(coverage["schema_source"], "builtin")
+                self.assertGreater(coverage["feature_field_count"], 0)
+
+        finally:
+            # Restore original values
+            fm27_rules.load_rules_schema = original_load_rules_schema
+            fm27_rules._RAW_RULE_SCHEMA_FIELDS = original_fields
+
 class TestEditorReVerifyModule(unittest.TestCase):
     """Offline & structural unit tests for pure-RE verifier tools/fm27_editor_re_verify.py."""
 
