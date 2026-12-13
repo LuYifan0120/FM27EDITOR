@@ -172,7 +172,7 @@ python -W error::ResourceWarning -m unittest discover -s tests -v
 ## 已知限制
 
 - **`AFav` / `AFpp` / `AFoc` / `AFgf`**：官方 Editor 27 仅将其作为向导属性原样保存；对照实验（非法 `index`、虚构标签）表明规则引擎未据此执行。需要实际生效的附加赛 / 分组请使用 `promotion_playoff_teams`、`relegation_playoff_places`、`split_groups`。
-- **欧洲国家原库日志**：在官方 `测试规则` 中激活任意欧洲国家时，FM27 原库欧战资格赛（Comp `1301394` / `1301396` / `31051584`）会向 `comp errors.txt` 写入大量第三国球队 `on holiday` 日志，与补丁无关；真机验证器要求该文件为空，因此这类补丁会被判为未通过。`relegation_playoff` 预设因此使用中国联赛演示。
+- **欧洲国家原库日志**：在官方 `测试规则` 中激活任意欧洲国家时，FM27 原库欧战资格赛（Comp `1301394` / `1301396` / `31051584`）会向 `comp errors.txt` 写入大量第三国球队 `on holiday` 日志，与补丁无关。该噪声随每次测试的随机 seed 改变：同一基线两次运行为 985/988 行，`(comp, team, date)` 三元组仅约 52% 重叠；`--random_seed=N` 与 `--random_seed N` 实验均未固定 seed。因此单次基线差分不能可靠用于欧洲国家，会把随机噪声误判为新增错误。工具仍提供 `activation_baseline_spec` + `--baseline-fmf` 精确多重集差分，供噪声可复现的场景使用；strict 模式（默认）仍要求该文件严格为空。`relegation_playoff` 预设保留中国 `nation=110`。
 - **官方测试 CLI**：`editor.exe -run_fm_test` 只加载基础数据库，不读取 `editor data`，无法测试 `.fmf` 补丁；请使用 `--re-verify`。
 - **真机验证环境**：仅支持 Windows + 本机 Editor 27（已验证 27.2 / Build 2531741）；运行期间不要同时打开 FM27 或 Editor 27。
 - **规则比对语义**：保证所有意图值在官方回写后不丢失且相等；允许官方重排字段或追加默认列表项（计入 `extra_count`）。

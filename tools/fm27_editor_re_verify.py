@@ -1176,7 +1176,8 @@ def verify_with_editor_re(
             payload, exit_code, timed_out = _run_editor_frida_once(ed_exe, agent_js, float(timeout))
 
         ed_log = _read_text(log_path)
-        comp_errors = _read_text(comp_err_path).strip()
+        comp_errors_raw = _read_text(comp_err_path)
+        comp_errors = comp_errors_raw.strip()
         activated = [m.strip().replace("\u200b", "") for m in re.findall(r"Leagues activated:\s*([^\r\n]+)", ed_log)]
         log_errors = [m.strip().replace("\u200b", "") for m in re.findall(r"\bERROR:\s*([^\r\n]+)", ed_log)]
 
@@ -1347,6 +1348,13 @@ def verify_with_editor_re(
                 "db_changes": payload.get("db_changes", 0),
                 "test_branch": payload.get("test_branch"),
                 "value_report": value_report,
+                # Structured diagnostics for baseline-diff verification: full,
+                # untruncated comp errors text plus the error counters strict mode
+                # already uses internally.  Never used by the strict verdict itself.
+                "comp_errors_raw": comp_errors_raw,
+                "rule_error_count": len(rule_errs),
+                "log_error_count": len(log_errors),
+                "tester_err_count": tester_err_cnt,
                 "editor_messages": messages,
                 "elapsed_sec": round(time.time() - started, 2),
             }
@@ -1390,6 +1398,187 @@ def verify_with_editor_re(
         shutil.rmtree(verify_tmp, ignore_errors=True)
 
 
+def _normalize_comp_error_lines(text: Optional[str]) -> List[str]:
+    """Normalize comp-errors text into comparable lines.
+
+    Removes zero-width characters (U+200B), strips surrounding whitespace and
+    discards blank lines.  Order is preserved; duplicates are kept (callers that
+    need multiset semantics use :func:`_diff_comp_error_lines`).
+    """
+    out: List[str] = []
+    for ln in (text or "").splitlines():
+        norm = ln.replace("\u200b", "").strip()
+        if norm:
+            out.append(norm)
+    return out
+
+
+def _diff_comp_error_lines(baseline_text: str, actual_text: str) -> Tuple[List[str], List[str]]:
+    """Multiset-diff comp error lines between a baseline run and an actual run.
+
+    Normalize: remove zero-width characters, strip whitespace, discard empty lines.
+    Return ``(noise_lines, new_lines)`` where noise=lines present in both texts
+    (counted against the baseline multiset) and new=lines the actual run produced
+    beyond what the baseline contained.  Order-independent; duplicate lines are
+    counted as a multiset.  Baseline-only lines (noise that disappeared) are
+    tolerated and intentionally not reported.
+    """
+    baseline_counter = Counter(_normalize_comp_error_lines(baseline_text))
+    noise_lines: List[str] = []
+    new_lines: List[str] = []
+    for line in _normalize_comp_error_lines(actual_text):
+        if baseline_counter[line] > 0:
+            baseline_counter[line] -= 1
+            noise_lines.append(line)
+        else:
+            new_lines.append(line)
+    return (noise_lines, new_lines)
+
+
+def _activated_patch_specific_leagues(activated: Optional[List[str]]) -> bool:
+    """True when the editor log shows activation of patch-specific leagues (not base DB 'ALL')."""
+    return bool(activated) and any(
+        a.split("Test random seed")[0].strip().upper() != "ALL" for a in activated
+    )
+
+
+def verify_with_baseline_diff(
+    fmf_path: str,
+    baseline_fmf_path: str,
+    timeout: int = 180,
+    force: bool = False,
+    save_after_load: bool = False,
+    expected_values: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Verify an ``.fmf`` patch by diffing its comp errors against an activation baseline.
+
+    Step 1 runs ``baseline_fmf_path`` (a league-activation-only patch produced by
+    :func:`fm27_editor_verify.activation_baseline_spec`) in official Editor 27.
+    The baseline may fail strict rules testing *only* when the sole cause is
+    base-database comp noise (``on holiday`` logs emitted by European qualifying
+    competitions).  Step 2 runs the real patch and reuses its strict verdict, but
+    only comp error lines that are *new* relative to the baseline multiset count as
+    failures.  Every other strict criterion (load, rule errors, log errors, tester
+    errors, saved-value comparison) fails regardless of the diff.  Verdicts are made
+    exclusively from structured fields, never from ``editor_messages`` prefixes.
+    """
+    started = time.time()
+
+    def _diff_block(noise_norm: List[str], new_lines: List[str], ok: bool) -> Dict[str, Any]:
+        return {
+            "baseline_fmf": baseline_fmf_path,
+            "baseline_noise_count": len(noise_norm),
+            "baseline_noise_lines": noise_norm[:25],
+            "new_error_lines": new_lines,
+            "ok": bool(ok),
+        }
+
+    def _invalid_baseline(reason: str, baseline_result: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "ok": False,
+            "load_ok": False,
+            "test_rules_ok": False,
+            "activated_leagues": [],
+            "editor_messages": [],
+            "error": f"Baseline verification invalid: {reason}",
+            "baseline_error": reason,
+            "baseline_result": baseline_result,
+            "baseline_diff": _diff_block([], [], False),
+            "elapsed_sec": round(time.time() - started, 2),
+        }
+
+    # --- Step 1: baseline run (only comp-noise-induced strict failure is tolerated) ---
+    baseline_result = verify_with_editor_re(
+        baseline_fmf_path,
+        timeout=timeout,
+        run_rules_test=True,
+        skip_offline=False,
+        force=force,
+        save_after_load=False,
+        expected_values=None,
+    )
+    if not baseline_result.get("load_ok"):
+        return _invalid_baseline(
+            f"baseline failed to load or complete ({baseline_result.get('error') or 'unknown reason'}).",
+            baseline_result,
+        )
+    missing = [
+        k
+        for k in ("comp_errors_raw", "rule_error_count", "log_error_count", "tester_err_count")
+        if k not in baseline_result
+    ]
+    if missing:
+        return _invalid_baseline(
+            f"baseline did not reach the rules-test result path (missing {', '.join(missing)}).",
+            baseline_result,
+        )
+    if not _activated_patch_specific_leagues(baseline_result.get("activated_leagues")):
+        return _invalid_baseline("baseline did not activate patch-specific leagues.", baseline_result)
+    bad_counts = {
+        "rule_error_count": baseline_result["rule_error_count"],
+        "log_error_count": baseline_result["log_error_count"],
+        "tester_err_count": baseline_result["tester_err_count"],
+    }
+    if any(v != 0 for v in bad_counts.values()):
+        return _invalid_baseline(
+            "baseline reported errors other than comp noise "
+            f"(rule={bad_counts['rule_error_count']}, log={bad_counts['log_error_count']}, "
+            f"tester={bad_counts['tester_err_count']}).",
+            baseline_result,
+        )
+    baseline_norm = _normalize_comp_error_lines(baseline_result["comp_errors_raw"])
+
+    # --- Step 2: real patch run ---
+    actual_result = verify_with_editor_re(
+        fmf_path,
+        timeout=timeout,
+        run_rules_test=True,
+        skip_offline=False,
+        force=force,
+        save_after_load=save_after_load,
+        expected_values=expected_values,
+    )
+
+    # --- Step 3: structured verdict ---
+    actual_raw = actual_result.get("comp_errors_raw")
+    if actual_raw is None:
+        # Real run never reached the rules-test result path (load failure, timeout,
+        # premature exit, offline fast-fail, ...): propagate that failure unchanged.
+        result = dict(actual_result)
+        result["ok"] = False
+        result.setdefault("error", "Actual patch verification did not reach the rules-test result path.")
+        result["baseline_diff"] = _diff_block(baseline_norm, [], False)
+        return result
+
+    _noise_lines, new_lines = _diff_comp_error_lines(baseline_result["comp_errors_raw"], actual_raw)
+    value_report = actual_result.get("value_report")
+    values_ok = value_report.get("ok") if isinstance(value_report, dict) else True
+    clean_apart_from_noise = bool(
+        actual_result.get("load_ok")
+        and _activated_patch_specific_leagues(actual_result.get("activated_leagues"))
+        and actual_result.get("rule_error_count") == 0
+        and actual_result.get("log_error_count") == 0
+        and actual_result.get("tester_err_count") == 0
+        and values_ok
+    )
+
+    result = dict(actual_result)
+    if clean_apart_from_noise and not new_lines:
+        result["ok"] = True
+        result["test_rules_ok"] = True
+        result.pop("error", None)
+    else:
+        result["ok"] = False
+        if clean_apart_from_noise and new_lines:
+            result["error"] = "New comp errors beyond the activation baseline (first): " + new_lines[0]
+        else:
+            result.setdefault(
+                "error", "Official Editor 27 verification failed (see baseline_diff and editor_messages)."
+            )
+    result["baseline_diff"] = _diff_block(baseline_norm, new_lines, result.get("ok"))
+    return result
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     ap = argparse.ArgumentParser(
         description="Verify an .fmf patch in official Football Manager 27 Editor via pure in-process RE (no GUI automation)."
@@ -1399,15 +1588,45 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--no-rules-test", action="store_true", help="Only load the .fmf in-process; skip Rules -> Test Rules")
     ap.add_argument("--skip-offline", action="store_true", help="Skip offline fast-fail checks and test directly in Editor 27")
     ap.add_argument("--force", action="store_true", help="Launch even if FM27/Editor process check reports running")
+    ap.add_argument(
+        "--baseline-fmf",
+        help="Minimal activation-baseline .fmf (see fm27_editor_verify.activation_baseline_spec); "
+             "only comp error lines new vs. this baseline count as failures",
+    )
+    ap.add_argument(
+        "--verify-values",
+        action="store_true",
+        help="Also run official Save Editor Data and compare every saved value against the input patch "
+             "(expected values loaded from <fmf>.values.json when present)",
+    )
     args = ap.parse_args(argv)
 
-    res = verify_with_editor_re(
-        args.fmf,
-        timeout=args.timeout,
-        run_rules_test=not args.no_rules_test,
-        skip_offline=args.skip_offline,
-        force=args.force,
-    )
+    expected_values = None
+    if args.verify_values:
+        manifest_path = os.path.abspath(args.fmf) + ".values.json"
+        if os.path.isfile(manifest_path):
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                expected_values = json.load(mf).get("values")
+
+    if args.baseline_fmf:
+        res = verify_with_baseline_diff(
+            args.fmf,
+            args.baseline_fmf,
+            timeout=args.timeout,
+            force=args.force,
+            save_after_load=args.verify_values,
+            expected_values=expected_values,
+        )
+    else:
+        res = verify_with_editor_re(
+            args.fmf,
+            timeout=args.timeout,
+            run_rules_test=not args.no_rules_test,
+            skip_offline=args.skip_offline,
+            force=args.force,
+            save_after_load=args.verify_values,
+            expected_values=expected_values,
+        )
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:

@@ -420,6 +420,68 @@ def generate_preset(name: str) -> Dict[str, Any]:
     raise ValueError(f"Unknown preset {name!r}; available presets: {valid}")
 
 
+def activation_baseline_spec(nation_uid: int) -> Dict[str, Any]:
+    """Minimal league-activation-only rules spec used as a comp errors baseline.
+
+    Contains just enough structure for official Editor 27 to activate the nation's
+    leagues: nation header, season dates, discipline, transfer windows and the top
+    two divisions with their official ``basic_comps`` minimum team counts (div0 a
+    plain ``relegation_places``, div1 a plain promotion/relegation chain pointing at
+    the baseline's third-tier comp as ``lower_comp``).  Deliberately excludes cups, playoffs, relegation-playoff
+    specials, points deductions, fixture rules and every other feature under test:
+    a baseline carrying the tested feature would mask the feature's own errors as
+    'noise' and defeat the whole purpose of :func:`fm27_editor_re_verify.verify_with_baseline_diff`.
+    Nations whose baseline lists fewer than two divisions fall back to the top
+    division only.
+    """
+    baseline = get_nation_baseline(nation_uid)
+    if not baseline.get("ok"):
+        raise ValueError(f"Cannot get official baseline for nation {nation_uid}: {baseline.get('error')}")
+    reqs = baseline.get("required_teams") or []
+    if not reqs:
+        raise ValueError(f"Official baseline for nation {nation_uid} lists no divisions")
+
+    divisions: List[Dict[str, Any]] = [
+        {
+            "comp": reqs[0]["comp_uid"],
+            "level": 0,
+            "teams": reqs[0]["min_teams"],
+            "rounds": 2,
+            # Plain relegation only (no playoff): required so the level 0->1
+            # promotion/relegation conservation check stays valid.
+            "relegation_places": 2,
+        }
+    ]
+    if len(reqs) >= 2:
+        div1: Dict[str, Any] = {
+            "comp": reqs[1]["comp_uid"],
+            "level": 1,
+            "teams": reqs[1]["min_teams"],
+            "rounds": 2,
+            "promotion_places": 2,
+            "relegation_places": 2,
+        }
+        if len(reqs) >= 3:
+            div1["lower_comp"] = reqs[2]["comp_uid"]
+        divisions.append(div1)
+
+    return {
+        "title": f"Activation Baseline for Nation {nation_uid}",
+        "author": "FM27AI",
+        "scope": "nation",
+        "nation": nation_uid,
+        "season_start": "2026-08-15",
+        "season_end": "2027-05-28",
+        "season_update_day": "06-20",
+        "discipline": {"yellow_limit": 5, "yellow_ban": 1, "red_ban": 1},
+        "transfer_windows": [
+            {"start": "07-01", "end": "08-31", "deadline_day": True},
+            {"start": "01-01", "end": "01-31", "deadline_day": True},
+        ],
+        "divisions": divisions,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Safe Editor 27 Process Check & Verification Staging Bridge
 # ---------------------------------------------------------------------------

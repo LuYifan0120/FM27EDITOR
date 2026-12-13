@@ -17,7 +17,7 @@ FM27EDITOR 是面向 **Football Manager 27 (FM27)** 的纯 Python 离线 `.fmf` 
 | `tools/dbc_codec.py` | `.dbc` TLV 与 `_data/details.aom` 100% 无损编解码器 + `PatchBuilder` 数据库全功能高层 API |
 | `tools/fm27_rules.py` | `LeagueRuleBuilder`（国家联赛/分组/升级附加赛/德甲式跨级升降级附加赛 `rele`/子分区/分轮次加入杯赛/三四名决赛/自定义积分与扣分/14+ 阵容与工资帽规则）、`TournamentRuleBuilder`（洲际 `ftye=5` / 国际 `ftye=6` / 36 队瑞士轮 `cftp` 联赛阶段）、`advanced_overrides`（按路径注入任意官方 4 字符 DBC 规则字段）与综合规则测试器 `test_rules()` |
 | `tools/fm27_editor_verify.py` | 官方 Editor 27 `sicomps/comps.dbc`（1,347 份赛事）解析器、`basic_comps` 国家基线查询、6 套即用高级规则预设生成器，以及防打扰 FM27 进程的 Editor 27 暂存/拉起验证桥 |
-| `tools/fm27_editor_re_verify.py` | 官方 Editor 27 纯逆向真机验证：Frida 进程内挂载 `.fmf`、触发 `Rules -> Test Rules`，零 GUI 自动化，输入始终用临时副本；`--verify-values` 通过官方 `Save Editor Data` 回写并按 `<fmf>.values.json` 逐字段比对意图值（标量/引用/日期/颜色/null/列表项/AOM/规则值） |
+| `tools/fm27_editor_re_verify.py` | 官方 Editor 27 纯逆向真机验证：Frida 进程内挂载 `.fmf`、触发 `Rules -> Test Rules`，零 GUI 自动化，输入始终用临时副本；`--verify-values` 通过官方 `Save Editor Data` 回写并按 `<fmf>.values.json` 逐字段比对意图值（标量/引用/日期/颜色/null/列表项/AOM/规则值）；`--baseline-fmf` 基线差分：先用 `activation_baseline_spec` 生成仅激活国家联赛的最小基线补丁采集原库 comp errors 噪声，再只对**新增**错误行判失败（`verify_with_baseline_diff`） |
 | `tools/fm27_rule_field_map.json` | 从 editor.exe 属性注册表提取的 65 个官方长 UI 规则字段名 → 4 字符 DBC 标签映射（如 `end_date`→`endt`、`priority`→`prio`）；divisions/cups/tournaments/fixture_rules 支持实体级 `extra_fields`，根级支持 `overridden_start_year`/`overridden_end_year`，division 支持 `average_points`/`promotion_playoffs`/`opening_closing`/`fixture_schedule_across_groups`（AFav/AFpp/AFoc/AFgf） |
 | `tools/fm27_schema.py` | 从本机官方 Editor 27 提取并索引 22 张表、33 组枚举、2,199 个数据库 FourCC（内置核心表 ID 回退，无 Editor 27 也可正常构建） |
 | `tools/fm27_db_catalog.py` | 内置 215 个已与官方 Editor 27 `fm27_schema.json` 100% 对齐值域的 FM27 数据库 FourCC 目录，驱动离线 `schema` 检索与 `PatchBuilder` 编译期防错守卫 |
@@ -31,7 +31,7 @@ FM27EDITOR 是面向 **Football Manager 27 (FM27)** 的纯 Python 离线 `.fmf` 
 ## 1.1 已知限制与已验证边界
 
 - `fles.hstn`（`host_nations` / `host_stadiums`）：已通过在前置位置输出官方依赖字段 `strl`（`stadium_rules`，默认 `9=pick_from_major_nations`）解决官方保存丢弃问题，官方 Editor 27 真机验证 100% 保留。
-- 跨级降级附加赛 `rele` + `vsdp`：已补齐官方 `btpr.id`/`nmsn.id`、`leag.ftac(type=17)`、`rele` (`strq`/`advs`/`srnd`/`rnds`/`ftac` `TYPE_I32 stag`) 与下级 `vsdp`，已通过官方 Editor 27 `Test Rules` 与回写验证。（注：FM27 原库 `2700_fm` 在激活欧洲国家时会由原库欧战资格赛 `1301394/1301396/31051584` 向 `comp errors.txt` 输出第三国球队 `on holiday` 日志；`relegation_playoff` 预设默认使用中国 `nation=110` 以确保 `comp errors.txt` 严格为空。）
+- 跨级降级附加赛 `rele` + `vsdp`：已补齐官方 `btpr.id`/`nmsn.id`、`leag.ftac(type=17)`、`rele` (`strq`/`advs`/`srnd`/`rnds`/`ftac` `TYPE_I32 stag`) 与下级 `vsdp`，已通过官方 Editor 27 `Test Rules` 与回写验证；`relegation_playoff` 预设保留中国 `nation=110`（14th vs 3rd）。FM27 原库 `2700_fm` 在激活欧洲国家时会由原库欧战资格赛 `1301394/1301396/31051584` 向 `comp errors.txt` 输出第三国球队 `on holiday` 噪声；该噪声随每次官方测试的随机 seed 改变，同一基线两次运行分别为 985/988 行，`(comp, team, date)` 三元组仅约 52% 重叠，`--random_seed=N` 与 `--random_seed N` 实验均未固定 seed。因此单次 `--baseline-fmf` 精确多重集差分不能可靠用于欧洲国家（会把随机噪声误判为新增错误），只适用于噪声可复现的场景；strict 模式仍为默认且要求 `comp errors.txt` 严格为空。
 - `AFav/AFpp/AFoc/AFgf`：对照组实验已证实它们在官方 Editor 27 中仅作为向导属性被通用 `Record` 序列化透传保留，未在规则引擎运行时直接激活（需要实际生效的附加赛/分组请使用 `promotion_playoff_teams` / `relegation_playoff_places` / `split_groups`）。
 
 ## 2. 二进制协议核心不变量（严禁破坏）

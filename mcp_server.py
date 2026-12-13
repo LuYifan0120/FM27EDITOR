@@ -311,6 +311,7 @@ def tool_re_verify_fmf(
     skip_offline: bool = False,
     force: bool = False,
     verify_values: bool = False,
+    baseline_fmf: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Load an .fmf in official Editor 27 via pure in-process RE, run Test Rules, and optionally verify every saved value."""
     import fm27_editor_re_verify
@@ -322,15 +323,25 @@ def tool_re_verify_fmf(
             with open(manifest_path, "r", encoding="utf-8") as mf:
                 expected_values = json.load(mf).get("values")
 
-    return fm27_editor_re_verify.verify_with_editor_re(
-        fmf_path,
-        timeout=timeout,
-        run_rules_test=run_rules_test,
-        skip_offline=skip_offline,
-        force=force,
-        save_after_load=verify_values,
-        expected_values=expected_values,
-    )
+    if baseline_fmf:
+        return fm27_editor_re_verify.verify_with_baseline_diff(
+            fmf_path,
+            baseline_fmf,
+            timeout=timeout,
+            force=force,
+            save_after_load=verify_values,
+            expected_values=expected_values,
+        )
+    else:
+        return fm27_editor_re_verify.verify_with_editor_re(
+            fmf_path,
+            timeout=timeout,
+            run_rules_test=run_rules_test,
+            skip_offline=skip_offline,
+            force=force,
+            save_after_load=verify_values,
+            expected_values=expected_values,
+        )
 
 
 def tool_inspect_fmf(fmf_path: str, limit: int = 30) -> Dict[str, Any]:

@@ -1893,12 +1893,276 @@ class TestAdvancedLeagueRulesAndPresets(unittest.TestCase):
                     self.assertEqual(wc_tour.get("strl"), 9)
                     self.assertTrue(wc_tour.get("hstn"))
                 elif name == "relegation_playoff":
+                    self.assertEqual(spec["nation"], 110)
+                    self.assertEqual([d["comp"] for d in spec["divisions"]], [130931, 131126])
+                    self.assertEqual(spec["divisions"][1]["lower_comp"], 130932)
                     rp_meta = {f["tag"]: f for f in bundle["dbc"]["meta"]}
                     rp_lo = {f["tag"]: f["value"] for f in rp_meta["fles"]["value"][2]["value"]}
                     self.assertIn("vsdp", rp_lo)
                 raw1 = dbc_codec.encode_dbc_raw(bundle["dbc"])
                 raw2 = dbc_codec.encode_dbc_raw(dbc_codec.parse_dbc_raw(raw1))
                 self.assertEqual(raw1, raw2, f"Preset {name!r} failed lossless roundtrip")
+
+    def test_diff_comp_error_lines(self):
+        """_diff_comp_error_lines: multiset diff with zero-width/whitespace normalization."""
+        import fm27_editor_re_verify
+
+        diff = fm27_editor_re_verify._diff_comp_error_lines
+
+        # Identical text -> everything is noise, nothing new
+        noise, new = diff("Line 1\nLine 2\nLine 3", "Line 1\nLine 2\nLine 3")
+        self.assertEqual(noise, ["Line 1", "Line 2", "Line 3"])
+        self.assertEqual(new, [])
+
+        # Order-independence (shuffled identical multiset)
+        noise, new = diff("Line 1\nLine 2\nLine 3", "Line 3\nLine 1\nLine 2")
+        self.assertEqual(sorted(noise), ["Line 1", "Line 2", "Line 3"])
+        self.assertEqual(new, [])
+
+        # Lines newly added in the actual run are detected
+        noise, new = diff("Line 1\nLine 2", "Line 1\nLine 2\nLine 3\nLine 4")
+        self.assertEqual(noise, ["Line 1", "Line 2"])
+        self.assertEqual(new, ["Line 3", "Line 4"])
+
+        # Baseline-only lines (noise that disappeared) are tolerated
+        noise, new = diff("Line 1\nLine 2\nLine 3", "Line 1\nLine 3")
+        self.assertEqual(noise, ["Line 1", "Line 3"])
+        self.assertEqual(new, [])
+
+        # Duplicates are counted as a multiset
+        noise, new = diff("Line 1\nLine 1\nLine 2", "Line 1\nLine 1\nLine 1\nLine 2\nLine 3")
+        self.assertEqual(noise, ["Line 1", "Line 1", "Line 2"])
+        self.assertEqual(new, ["Line 1", "Line 3"])
+
+        # Whitespace normalization
+        noise, new = diff("Line 1 \n  Line 2\t\nLine 3", "Line 1\nLine 2\nLine 3")
+        self.assertEqual(noise, ["Line 1", "Line 2", "Line 3"])
+        self.assertEqual(new, [])
+
+        # Zero-width character (U+200B) removal
+        noise, new = diff("Line 1\u200b\nLine 2", "Line 1\nLine 2")
+        self.assertEqual(noise, ["Line 1", "Line 2"])
+        self.assertEqual(new, [])
+
+        # Empty/whitespace-only lines are discarded
+        noise, new = diff("\nLine 1\n\nLine 2\n  \nLine 3\n", "Line 1\nLine 2\nLine 3\nLine 4")
+        self.assertEqual(noise, ["Line 1", "Line 2", "Line 3"])
+        self.assertEqual(new, ["Line 4"])
+
+        # Empty texts
+        self.assertEqual(diff("", ""), ([], []))
+        noise, new = diff("Line 1", "")
+        self.assertEqual(noise, [])
+        self.assertEqual(new, [])
+
+    def _mocked_rules_result(self, **overrides):
+        """Fake verify_with_editor_re rules-test result for hermetic baseline-diff tests."""
+        res = {
+            "ok": False,
+            "mode": "rules",
+            "offline_ok": True,
+            "load_ok": True,
+            "test_rules_ok": False,
+            "activated_leagues": ["Germany Test random seed"],
+            "division_count": 2,
+            "db_changes": 0,
+            "test_branch": "rules_test",
+            "value_report": None,
+            "comp_errors_raw": "",
+            "rule_error_count": 0,
+            "log_error_count": 0,
+            "tester_err_count": 0,
+            "editor_messages": ["Leagues activated: Germany"],
+            "elapsed_sec": 1.0,
+        }
+        res.update(overrides)
+        return res
+
+    def test_verify_with_baseline_diff_mocked(self):
+        """Hermetic verdict-logic tests for verify_with_baseline_diff (Editor calls mocked)."""
+        import fm27_editor_re_verify
+        from unittest import mock
+
+        mod = fm27_editor_re_verify
+        noise = "\n".join(f"ERROR: club {i} on holiday" for i in range(300))
+
+        # 1. Baseline fails only from comp noise (expected noise state) -> accepted;
+        #    actual produces exactly the same noise -> ok, no new error lines.
+        baseline_res = self._mocked_rules_result(comp_errors_raw=noise, error=noise.splitlines()[0])
+        actual_res = self._mocked_rules_result(comp_errors_raw=noise)
+        with mock.patch.object(mod, "verify_with_editor_re", side_effect=[baseline_res, actual_res]) as m:
+            res = mod.verify_with_baseline_diff("real.fmf", "baseline.fmf")
+        self.assertEqual(m.call_count, 2)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["test_rules_ok"])
+        self.assertNotIn("error", res)
+        bd = res["baseline_diff"]
+        self.assertEqual(bd["new_error_lines"], [])
+        self.assertEqual(bd["baseline_noise_count"], 300)
+        self.assertEqual(len(bd["baseline_noise_lines"]), 25)
+        self.assertTrue(bd["ok"])
+
+        # 2. Actual noise shuffled + zero-width chars + trailing spaces -> still all noise.
+        lines = noise.splitlines()
+        zw_actual = "\n".join(
+            ln.replace("club", "clu\u200bb") + (" " if i % 7 == 0 else "")
+            for i, ln in enumerate(reversed(lines))
+        )
+        actual_res = self._mocked_rules_result(comp_errors_raw=zw_actual)
+        with mock.patch.object(mod, "verify_with_editor_re", side_effect=[baseline_res, actual_res]):
+            res = mod.verify_with_baseline_diff("real.fmf", "baseline.fmf")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["baseline_diff"]["new_error_lines"], [])
+
+        # 3. Actual = baseline noise + one genuinely new line -> fails, line identified.
+        actual_res = self._mocked_rules_result(comp_errors_raw=noise + "\nERROR: brand new problem")
+        with mock.patch.object(mod, "verify_with_editor_re", side_effect=[baseline_res, actual_res]):
+            res = mod.verify_with_baseline_diff("real.fmf", "baseline.fmf")
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["test_rules_ok"])
+        self.assertEqual(res["baseline_diff"]["new_error_lines"], ["ERROR: brand new problem"])
+        self.assertFalse(res["baseline_diff"]["ok"])
+        self.assertIn("New comp errors beyond the activation baseline", res["error"])
+
+        # 4. Actual has rule errors -> failure propagates (the diff cannot mask it).
+        actual_res = self._mocked_rules_result(
+            comp_errors_raw=noise, rule_error_count=2, error="rule err: broken rele"
+        )
+        with mock.patch.object(mod, "verify_with_editor_re", side_effect=[baseline_res, actual_res]):
+            res = mod.verify_with_baseline_diff("real.fmf", "baseline.fmf")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "rule err: broken rele")
+        self.assertFalse(res["baseline_diff"]["ok"])
+
+        # 4b. Editor log errors are structured failures too; an empty line diff
+        # must never mask them (covered by the real invalid-vsdp-UID regression).
+        actual_res = self._mocked_rules_result(
+            comp_errors_raw=noise, log_error_count=1, error="ERROR: broken vsdp UID"
+        )
+        with mock.patch.object(mod, "verify_with_editor_re", side_effect=[baseline_res, actual_res]):
+            res = mod.verify_with_baseline_diff("real.fmf", "baseline.fmf")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "ERROR: broken vsdp UID")
+        self.assertEqual(res["baseline_diff"]["new_error_lines"], [])
+        self.assertFalse(res["baseline_diff"]["ok"])
+
+        # 5. Actual value comparison fails -> propagates even with a clean noise diff.
+        actual_res = self._mocked_rules_result(
+            comp_errors_raw=noise,
+            value_report={"ok": False, "checked": 10, "error": "mismatch"},
+            error="Official Editor 27 saved values differ from the input patch.",
+        )
+        with mock.patch.object(mod, "verify_with_editor_re", side_effect=[baseline_res, actual_res]):
+            res = mod.verify_with_baseline_diff("real.fmf", "baseline.fmf", save_after_load=True)
+        self.assertFalse(res["ok"])
+        self.assertIn("saved values differ", res["error"])
+
+        # 6. Baseline load failure -> rejected immediately (real run never happens).
+        baseline_bad = self._mocked_rules_result(load_ok=False, error="load dialog")
+        with mock.patch.object(mod, "verify_with_editor_re", side_effect=[baseline_bad]) as m:
+            res = mod.verify_with_baseline_diff("real.fmf", "baseline.fmf")
+        self.assertEqual(m.call_count, 1)
+        self.assertFalse(res["ok"])
+        self.assertIn("Baseline verification invalid", res["error"])
+
+        # 7. Baseline with rule errors -> rejected.
+        baseline_bad = self._mocked_rules_result(comp_errors_raw=noise, rule_error_count=3)
+        with mock.patch.object(mod, "verify_with_editor_re", side_effect=[baseline_bad]) as m:
+            res = mod.verify_with_baseline_diff("real.fmf", "baseline.fmf")
+        self.assertEqual(m.call_count, 1)
+        self.assertFalse(res["ok"])
+        self.assertIn("Baseline verification invalid", res["error"])
+
+        # 8. save_after_load / expected_values pass-through to the real run only.
+        actual_res = self._mocked_rules_result(comp_errors_raw=noise, value_report={"ok": True, "checked": 10})
+        ev = [{"path": "x", "value": 1}]
+        with mock.patch.object(mod, "verify_with_editor_re", side_effect=[baseline_res, actual_res]) as m:
+            res = mod.verify_with_baseline_diff(
+                "real.fmf", "baseline.fmf", save_after_load=True, expected_values=ev
+            )
+        self.assertTrue(res["ok"])
+        first_call, second_call = m.call_args_list
+        self.assertFalse(first_call.kwargs["save_after_load"])
+        self.assertIsNone(first_call.kwargs["expected_values"])
+        self.assertTrue(second_call.kwargs["save_after_load"])
+        self.assertEqual(second_call.kwargs["expected_values"], ev)
+
+    def test_mcp_tool_re_verify_fmf_baseline_routing(self):
+        """MCP tool_re_verify_fmf routes to baseline diff only when baseline_fmf given (mocked)."""
+        import mcp_server
+        import fm27_editor_re_verify
+        from unittest import mock
+
+        if REPO_ROOT not in sys.path:
+            sys.path.insert(0, REPO_ROOT)
+        fake = {"ok": True}
+        with mock.patch.object(fm27_editor_re_verify, "verify_with_editor_re", return_value=fake) as m1, \
+             mock.patch.object(fm27_editor_re_verify, "verify_with_baseline_diff", return_value=fake) as m2:
+            res = mcp_server.tool_re_verify_fmf("x.fmf")
+            self.assertEqual(res, fake)
+            m1.assert_called_once()
+            m2.assert_not_called()
+            self.assertTrue(m1.call_args.kwargs["run_rules_test"])
+            self.assertFalse(m1.call_args.kwargs["save_after_load"])
+
+            res = mcp_server.tool_re_verify_fmf("x.fmf", baseline_fmf="b.fmf", verify_values=True)
+            self.assertEqual(res, fake)
+            m2.assert_called_once()
+            self.assertEqual(m2.call_args.args[0], "x.fmf")
+            self.assertEqual(m2.call_args.args[1], "b.fmf")
+            self.assertTrue(m2.call_args.kwargs["save_after_load"])
+
+    def test_activation_baseline_spec(self):
+        """activation_baseline_spec: minimal, generic, offline-valid for Germany & China."""
+        import fm27_editor_verify
+
+        for uid in (771, 110):
+            spec = fm27_editor_verify.activation_baseline_spec(uid)
+            self.assertEqual(spec["nation"], uid)
+            self.assertEqual(spec["scope"], "nation")
+            # Minimal & generic: no tested-feature fields may leak into the baseline
+            self.assertNotIn("fixture_rules", spec)
+            self.assertNotIn("cups", spec)
+            self.assertNotIn("super_cups", spec)
+            self.assertNotIn("tournaments", spec)
+            for d in spec["divisions"]:
+                for forbidden in (
+                    "relegation_playoff_places",
+                    "relegation_playoff_two_legged",
+                    "admin_points_deduction",
+                    "tiebreakers",
+                ):
+                    self.assertNotIn(forbidden, d)
+            self.assertGreaterEqual(len(spec["divisions"]), 1)
+            if len(spec["divisions"]) >= 2:
+                div0, div1 = spec["divisions"][0], spec["divisions"][1]
+                self.assertEqual(div1["level"], 1)
+                self.assertEqual(div1["promotion_places"], 2)
+                self.assertEqual(div1["relegation_places"], 2)
+                # level 0->1 conservation must hold for the spec to be valid
+                self.assertEqual(div0.get("relegation_places"), div1["promotion_places"])
+            # Team counts/comp UIDs come from the official basic_comps baseline (no hardcoding)
+            baseline = fm27_editor_verify.get_nation_baseline(uid)
+            reqs = baseline["required_teams"]
+            self.assertEqual(spec["divisions"][0]["comp"], reqs[0]["comp_uid"])
+            self.assertEqual(spec["divisions"][0]["teams"], reqs[0]["min_teams"])
+            if len(spec["divisions"]) >= 2:
+                self.assertEqual(spec["divisions"][1]["comp"], reqs[1]["comp_uid"])
+                self.assertEqual(spec["divisions"][1]["teams"], reqs[1]["min_teams"])
+                if len(reqs) >= 3:
+                    self.assertEqual(spec["divisions"][1]["lower_comp"], reqs[2]["comp_uid"])
+
+            vres = fm27_validate.validate_spec(spec, check_db=False)
+            self.assertTrue(vres["ok"], f"Baseline {uid} failed validate_spec: {vres['errors']}")
+            with tempfile.TemporaryDirectory() as td:
+                fmf = os.path.join(td, f"baseline_{uid}.fmf")
+                fm27_rules.build_rules_from_spec(spec, fmf)
+                tres = fm27_rules.test_rules(fmf, run_simulator=False)
+                self.assertTrue(tres["ok"], f"Baseline {uid} failed test_rules: {tres['errors']}")
+                bundle = dbc_codec.extract_fmf_docs(fmf)
+                raw1 = dbc_codec.encode_dbc_raw(bundle["dbc"])
+                raw2 = dbc_codec.encode_dbc_raw(dbc_codec.parse_dbc_raw(raw1))
+                self.assertEqual(raw1, raw2, f"Baseline {uid} failed lossless roundtrip")
 
     def test_official_inspector_and_editor_bridge_cli_and_mcp(self):
         if REPO_ROOT not in sys.path:
