@@ -47,21 +47,30 @@ EXPECTED_TYPES = {
 }
 
 # Blank labels and labels already claimed by a different official tag cannot be
-# mapped unambiguously: Position/posn, Points/pots and Priority/prio already exist.
+# mapped unambiguously: Position/posn, Points/pots and Priority/prio already exist;
+# year and team are themselves valid FourCC tags distinct from MlsY and Ttea.
 UNMAPPED_AMBIGUOUS = {
-    "AttP", "g19p", "nclp", "rpri", "crgt", "pts1", "pts2", "pts3", "pts4", "pts5",
+    "AttP", "MlsY", "Ttea", "g19p", "nclp", "rpri", "crgt", "pts1", "pts2", "pts3", "pts4", "pts5",
 }
 
 
 def _sample_value(value_type):
-    if value_type in ("integer", "enum"):
+    if value_type in ("integer", "enum", "multiple_enum", "month", "time", "day_of_week"):
         return 195
     if value_type == "cash":
         return 5_212_500
     if value_type == "boolean":
         return True
+    if value_type == "date":
+        return "2026-08-01"
     if value_type == "string":
         return "synthetic"
+    if value_type in ("color", "colour"):
+        return "#FF0000"
+    if value_type in ("real", "float", "f32"):
+        return 1.5
+    if value_type == "null":
+        return None
     if value_type in ("list", "database_record_list", "record"):
         return []
     if value_type == "database_record_unique_id":
@@ -148,7 +157,7 @@ class TestRuleFieldCoverage(unittest.TestCase):
         self.assertEqual(dbc_codec.encode_dbc_raw(parsed), raw)
 
     def test_unambiguous_official_long_names_resolve_offline(self):
-        self.assertEqual(len(UNMAPPED_AMBIGUOUS), 10)
+        self.assertEqual(len(UNMAPPED_AMBIGUOUS), 12)
         ui_map = fm27_rules._rule_ui_tag_map()
         for tag in EXPECTED_TYPES:
             with self.subTest(tag=tag):
@@ -160,6 +169,40 @@ class TestRuleFieldCoverage(unittest.TestCase):
                 resolved_tag, info = fm27_rules.resolve_rule_field(normalized)
                 self.assertEqual(resolved_tag, tag)
                 self.assertEqual(info["type"], EXPECTED_TYPES[tag])
+
+    def test_every_long_ui_name_and_mapping_tag_encodes_offline(self):
+        ui_map = fm27_rules._rule_ui_tag_map()
+        self.assertEqual(len(ui_map), 137)
+        for name, expected_tag in ui_map.items():
+            with self.subTest(name=name, tag=expected_tag):
+                self.assertIn(expected_tag, fm27_rules._BUILTIN_RULE_FIELDS)
+                tag, info = fm27_rules.resolve_rule_field(name)
+                self.assertEqual(tag, expected_tag)
+                field = fm27_rules.encode_raw_rule_field(name, _sample_value(info["type"]))
+                self.assertEqual(field["tag"], expected_tag)
+        self.assertEqual(fm27_rules.resolve_rule_field("end_date")[1]["type"], "date")
+        self.assertEqual(fm27_rules.resolve_rule_field("priority")[1]["type"], "enum")
+        self.assertEqual(fm27_rules.resolve_rule_field("team_2")[1]["type"], "enum")
+        self.assertEqual(fm27_rules.resolve_rule_field("tea2")[1]["type"], "database_record_unique_id")
+        for tag, expected_type in (("prio", "integer"), ("SBmx", "integer"), ("perd", "integer"), ("colr", "colour")):
+            self.assertEqual(fm27_rules.resolve_rule_field(tag)[1]["type"], expected_type)
+
+    def test_every_preset_and_example_emitted_tag_encodes_offline(self):
+        coverage = fm27_rules.rules_coverage()
+        emitted = set(coverage["emitted_tags"])
+        for filename in ("ai_league_rules.fmf", "csl_cross_year.fmf"):
+            path = os.path.join(REPO_ROOT, "examples", filename)
+            bundle = dbc_codec.extract_fmf_docs(path)
+            seen = {}
+            _walk_fields(bundle["dbc"]["meta"], seen)
+            emitted.update(seen)
+        self.assertGreaterEqual(len(emitted), 288)
+        self.assertFalse(emitted - set(fm27_rules._BUILTIN_RULE_FIELDS))
+        for tag in sorted(emitted):
+            with self.subTest(tag=tag):
+                info = fm27_rules._BUILTIN_RULE_FIELDS[tag]
+                field = fm27_rules.encode_raw_rule_field(tag, _sample_value(info["type"]))
+                self.assertEqual(field["tag"], tag)
 
     def test_coverage_distinguishes_supported_from_emitted(self):
         synthetic_schema = {
