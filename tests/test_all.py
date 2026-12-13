@@ -8,6 +8,7 @@ Usage:
 """
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -178,6 +179,67 @@ class TestDBCCodec(unittest.TestCase):
         parsed = dbc_codec.parse_dbc_raw(raw)
         self.assertEqual([f["value"] for f in parsed["summary"]], [0x12345678, 0x123456])
         self.assertEqual(dbc_codec.encode_dbc_raw(parsed), raw)
+
+    def test_community_type13_int8_lossless_roundtrip(self):
+        # Byte-level synthetic replica of FM26-converted/community-editor metadata:
+        # comp=11 is 0x13 + one byte; lvdo=-1 is 0x13 ff, not a two-byte int16.
+        raw = (
+            b"\x00\x00\x00\x00"  # empty summary record
+            b"\x01\x00\x00\x00vlvd\x01\x0b\x01\x00\x00\x00"
+            b"\x01\x0a\x02\x00\x00\x00pmoc\x01\x13\x0b"
+            b"frev\x01\x0b\x02\x00\x00\x00"
+            b"\x01\x1a\x06\x00\x00\x0027.0.0"
+            b"\x01\x1a\x06\x00\x00\x0027.0.0"
+            b"\x01\x00\x00\x00"  # one change
+            b"\x01\x00\x00\x00odvl\x01\x13\xff"
+        )
+        doc = dbc_codec.parse_dbc_raw(raw)
+        versioned_comp = doc["meta"][0]["value"][0]["value"]
+        self.assertEqual(versioned_comp[0]["value"], 11)
+        self.assertEqual([x["value"] for x in versioned_comp[1]["value"]], ["27.0.0", "27.0.0"])
+        self.assertEqual(doc["changes"][0][0]["value"], -1)
+        self.assertEqual(dbc_codec.encode_dbc_raw(doc), raw)
+
+    def test_community_type13_truncated_value_is_rejected(self):
+        truncated = b"\x01\x00\x00\x00odvl\x01\x13"
+        with self.assertRaises(struct.error):
+            dbc_codec.parse_dbc_raw(truncated)
+        with self.assertRaises(struct.error):
+            dbc_codec.parse_dbc_raw(truncated + b"\xff")
+
+    def test_community_type14_int16_and_i32_dchc_lossless_roundtrip(self):
+        # Daveincid realism dialect: I32 dchc=240 and nati=752 as 0x14 f0 02.
+        # The following updy record proves that the 2-byte nati read is aligned.
+        raw = (
+            b"\x01\x00\x00\x00chcd\x01\x01\xf0\x00\x00\x00"
+            b"\x01\x00\x00\x00self\x01\x0b\x01\x00\x00\x00"
+            b"\x01\x0a\x02\x00\x00\x00itan\x01\x14\xf0\x02"
+            b"ydpu\x01\x0a\x00\x00\x00\x00"
+            b"\x00\x00\x00\x00"
+        )
+        doc = dbc_codec.parse_dbc_raw(raw)
+        self.assertEqual((doc["summary"][0]["type"], doc["summary"][0]["value"]), (dbc_codec.TYPE_I32, 240))
+        nation_record = doc["meta"][0]["value"][0]["value"]
+        self.assertEqual((nation_record[0]["type"], nation_record[0]["value"]), (0x14, 752))
+        self.assertEqual(nation_record[1]["tag"], "updy")
+        self.assertEqual(dbc_codec.encode_dbc_raw(doc), raw)
+
+    def test_community_i32_dchc_and_type14_truncated_values_are_rejected(self):
+        truncated_dchc = b"\x01\x00\x00\x00chcd\x01\x01\xf0\x00\x00"
+        with self.assertRaises(struct.error):
+            dbc_codec.parse_dbc_raw(truncated_dchc)
+        truncated_nati = b"\x01\x00\x00\x00itan\x01\x14\xf0"
+        with self.assertRaises(struct.error):
+            dbc_codec.parse_dbc_raw(truncated_nati)
+
+    def test_explicit_i16_spec_still_uses_two_byte_type(self):
+        value_type, value = dbc_codec._resolve_typed_value("i16", 1000)
+        self.assertEqual((value_type, value), (dbc_codec.TYPE_U16, 1000))
+        doc = {"summary": [{"tag": "test", "type": value_type, "value": value}], "meta": [], "changes": []}
+        raw = dbc_codec.encode_dbc_raw(doc)
+        self.assertEqual(raw[10:12], b"\xe8\x03")
+        self.assertEqual(dbc_codec.parse_dbc_raw(raw)["summary"][0]["value"], 1000)
+        self.assertEqual(dbc_codec._resolve_typed_value("i64", 1000), (dbc_codec.TYPE_U64, 1000))
 
     def test_fm_date_roundtrip_leap_and_common_years(self):
         for iso in ("1900-01-01", "2000-02-29", "2009-08-08", "2024-12-31", "2026-07-01", "2027-05-29"):

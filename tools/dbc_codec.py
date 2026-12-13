@@ -24,10 +24,10 @@ Value types:
     0x0d: Color (4B RGBA/BGRA)
     0x0f: db_unique_id pair -> (u32 db_id, u32 unique_id) (8B)
     0x10: i8 (1B)
-    0x11: u8 (1B)
-    0x12: u16 (2B LE)
-    0x13: i16 (2B LE)
-    0x14: i64 (8B LE)
+    0x11: u8 (1B; decoded with Editor 27's signed-int8 semantics)
+    0x12: u16 (2B LE; decoded with Editor 27's signed-int16 semantics)
+    0x13: i8 (1B; used by community-editor comp/lvdo metadata)
+    0x14: i16 (2B LE; used by community-editor nati metadata)
     0x15: u32 single record/comp ID (4B LE)
     0x18: u64 (8B LE)
     0x1a: UTF-8 string -> u32 byte_len + bytes
@@ -72,9 +72,18 @@ TYPE_UID_PAIR = 0x0F
 TYPE_I8 = 0x10
 TYPE_U8 = 0x11
 TYPE_U16 = 0x12
-TYPE_I16 = 0x13
-TYPE_I64 = 0x14
+# 0x13 is a signed int8 in FM26-converted/community-editor metadata (comp/lvdo/inud).
+# The former 2-byte definition was inferred, not verified against an official occurrence.
+# No official examples or 1,276 parseable official sicomps members use this type.
+TYPE_I8_ALT = 0x13
+TYPE_I16 = TYPE_I8_ALT  # Backward-compatible legacy name; the on-disk width is 1 byte.
+# Likewise 0x14 is signed int16 in the same dialect (for example nati=0x02f0).
+# No official examples or 1,276 parseable official sicomps members use this type.
+TYPE_I16_ALT = 0x14
+TYPE_I64 = TYPE_I16_ALT  # Backward-compatible legacy name; the on-disk width is 2 bytes.
 TYPE_ID32 = 0x15
+# dchc uses its tagged width: official examples are 3x U64; realism has 66x I32, 101x U64.
+# Official sicomps records do not contain dchc; both integer widths need no special case.
 TYPE_U64 = 0x18
 TYPE_ID32_ALT = 0x19  # FM27 schema-4 rule groups: extra 32-bit id value
 TYPE_STRING = 0x1A
@@ -209,10 +218,10 @@ def _read_value(r: _Reader, t: int):
         return r.i8()
     if t == TYPE_U16:
         return r.i16()
-    if t == TYPE_I16:
+    if t == TYPE_I8_ALT:
+        return r.i8()
+    if t == TYPE_I16_ALT:
         return r.i16()
-    if t == TYPE_I64:
-        return r.i64()
     if t == TYPE_ID32:
         return r.u32()
     if t == TYPE_ID32_ALT:
@@ -280,10 +289,10 @@ def _write_value(out: bytearray, t: int, val):
         out.append(val & 0xFF)
     elif t == TYPE_U16:
         out += struct.pack("<H", val & 0xFFFF)
-    elif t == TYPE_I16:
+    elif t == TYPE_I8_ALT:
+        out += struct.pack("<b", val)
+    elif t == TYPE_I16_ALT:
         out += struct.pack("<h", val)
-    elif t == TYPE_I64:
-        out += struct.pack("<q", val)
     elif t == TYPE_ID32:
         out += struct.pack("<I", val)
     elif t == TYPE_ID32_ALT:
@@ -454,8 +463,8 @@ _STRING_VALUE_TYPES = {
     "i8": TYPE_I8,
     "u8": TYPE_U8,
     "u16": TYPE_U16,
-    "i16": TYPE_I16,
-    "i64": TYPE_I64,
+    "i16": TYPE_U16,  # 0x12 is the real 2-byte signed integer; 0x13 is an int8 dialect.
+    "i64": TYPE_U64,  # 0x18 is the real 8-byte integer; 0x14 is an int16 dialect.
     "id32": TYPE_ID32,
     "u64": TYPE_U64,
     "string": TYPE_STRING,
