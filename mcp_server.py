@@ -33,6 +33,7 @@ import fm27_rules
 import fm27_schema
 import fm27_validate
 import fmf_pack
+import fmf_shortlist
 
 
 # ---------------------------------------------------------------------------
@@ -345,7 +346,9 @@ def tool_re_verify_fmf(
 
 
 def tool_inspect_fmf(fmf_path: str, limit: int = 30) -> Dict[str, Any]:
-    """Inspect metadata, summary of DB changes, and rule files inside any .fmf archive."""
+    """Inspect metadata and a bounded summary of any DB, rules, or shortlist .fmf."""
+    if fmf_shortlist.is_shortlist_fmf(fmf_path):
+        return fmf_shortlist.inspect_shortlist_fmf(fmf_path, limit=limit)
     bundle = dbc_codec.extract_fmf_docs(fmf_path)
     dbc = bundle["dbc"]
     meta = {f["tag"]: f for f in dbc["meta"]}
@@ -393,15 +396,23 @@ def tool_inspect_fmf(fmf_path: str, limit: int = 30) -> Dict[str, Any]:
 def tool_roundtrip_json(action: str, src_path: str, out_path: str, mode: str = "afe0") -> Dict[str, Any]:
     """Losslessly export a .fmf to JSON (`action='export'`) or pack a JSON back to .fmf (`action='import'`)."""
     if action == "export":
-        bundle = dbc_codec.extract_fmf_docs(src_path)
+        if fmf_shortlist.is_shortlist_fmf(src_path):
+            bundle = fmf_shortlist.extract_shortlist_fmf(src_path)
+            summary = {"kind": "shortlist", "players": len(bundle["slf"]["uids"])}
+        else:
+            bundle = dbc_codec.extract_fmf_docs(src_path)
+            summary = {"changes": len(bundle["dbc"]["changes"])}
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(bundle, f, ensure_ascii=False, indent=2)
-        return {"ok": True, "action": "export", "out_path": out_path, "changes": len(bundle["dbc"]["changes"])}
+        return {"ok": True, "action": "export", "out_path": out_path, **summary}
     if action == "import":
         with open(src_path, encoding="utf-8") as f:
             bundle = json.load(f)
-        res = dbc_codec.pack_from_lossless_json(bundle, out_path, mode=mode)
+        if fmf_shortlist.is_shortlist_bundle(bundle):
+            res = fmf_shortlist.pack_shortlist_fmf(bundle, out_path, mode=mode)
+        else:
+            res = dbc_codec.pack_from_lossless_json(bundle, out_path, mode=mode)
         summary = {k: v for k, v in res.items() if not isinstance(v, (bytes, bytearray))}
         return {"ok": True, "action": "import", **summary}
     return {"ok": False, "error": f"Unsupported action {action!r}; expected 'export' or 'import'"}

@@ -30,6 +30,7 @@ import fm27_schema
 import fm27_validate
 import fmf_decrypt
 import fmf_pack
+import fmf_shortlist
 
 # Windows 控制台常为 GBK；规则报告含箭头等字符，替换不可编码字符而不是崩溃。
 for _stream in (sys.stdout, sys.stderr):
@@ -531,6 +532,9 @@ def cmd_rules_coverage(args):
 
 
 def cmd_inspect(args):
+    if fmf_shortlist.is_shortlist_fmf(args.fmf):
+        fmf_shortlist.cmd_inspect(args.fmf, limit=args.limit)
+        return
     dbc_codec.cmd_inspect(args.fmf, limit=args.limit)
     bundle = dbc_codec.extract_fmf_docs(args.fmf)
     meta = {f["tag"]: f for f in bundle["dbc"]["meta"]}
@@ -557,16 +561,28 @@ def cmd_validate(args):
 
 
 def cmd_export_json(args):
-    bundle = dbc_codec.extract_fmf_docs(args.fmf)
+    if fmf_shortlist.is_shortlist_fmf(args.fmf):
+        bundle = fmf_shortlist.extract_shortlist_fmf(args.fmf)
+        summary = f"players={len(bundle['slf']['uids'])}, handler={bundle['handler']}"
+    else:
+        bundle = dbc_codec.extract_fmf_docs(args.fmf)
+        summary = f"changes={len(bundle['dbc']['changes'])}"
     os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
     with open(args.out_json, "w", encoding="utf-8") as f:
         json.dump(bundle, f, ensure_ascii=False, indent=2)
-    print(f"Exported {args.fmf} -> {args.out_json} (changes={len(bundle['dbc']['changes'])})")
+    print(f"Exported {args.fmf} -> {args.out_json} ({summary})")
 
 
 def cmd_import_json(args):
     with open(args.in_json, encoding="utf-8") as f:
         bundle = json.load(f)
+    if fmf_shortlist.is_shortlist_bundle(bundle):
+        res = fmf_shortlist.pack_shortlist_fmf(bundle, args.out_fmf, mode=args.mode)
+        print(
+            f"Packed {res['out_path']} ({res['fmf_size']}B, "
+            f"slf={res['slf_size']}B, aom={res['aom_size']}B, players={res['players']})"
+        )
+        return
     res = dbc_codec.pack_from_lossless_json(bundle, args.out_fmf, mode=args.mode)
     print(f"Packed {res['out_path']} ({res['fmf_size']}B, dbc={res['dbc_size']}B, aom={res['aom_size']}B)")
 
