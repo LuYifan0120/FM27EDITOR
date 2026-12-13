@@ -1,4 +1,4 @@
-"""Lossless FM27 .dbc & details.aom codec, inspector, and high-level AI patch builder.
+"""Lossless FM27/legacy .dbc & details.aom codec and high-level patch builder.
 
 Binary .dbc format (verified 100% lossless across all 6 real FM27 editor data files):
     9-byte header: 03 01 "cbd." + u16 schema (0x0006) + 00
@@ -7,6 +7,14 @@ Binary .dbc format (verified 100% lossless across all 6 real FM27 editor data fi
         rec2:        Record (editor metadata & optional rule_group: EdBr, EdDt, svvs, ...)
         u32 count:   number of db_changes records
         changes:     `count` Records (each with dtty, duni, prty, nwvl, vers, [rdui], [odvl], ...)
+
+Legacy dialects verified against the 741-file falsobohemio corpus (2026-12-13):
+    FM20: 02 01 "cbd." 05 00 00 + zlib(TLV); the TLV has one leading 00
+          byte. Its 332,036-byte stream and all 1,753 changes round-trip.
+    FM21-23: 03 01 "cbd." 06 00 00 followed by chunks of
+          ``u32 compressed_frame_size + zstd(frame)``. Large files contain
+          multiple frames, commonly with 128 KiB of TLV per frame.
+    All 740 FM21-23 TLV streams round-trip through parse/encode byte-exactly.
 
 Record format:
     u32 field_count
@@ -40,6 +48,7 @@ import os
 import secrets
 import struct
 import sys
+import zlib
 from typing import Any, Dict, List
 
 import zstandard as z
@@ -332,8 +341,18 @@ def _write_record(out: bytearray, fields: list):
         _write_value(out, f["type"], f["value"])
 
 
-def parse_dbc_raw(raw_bytes: bytes) -> dict:
-    """Parse uncompressed .dbc TLV payload into a lossless JSON-serializable dict."""
+def parse_dbc_raw(raw_bytes: bytes, legacy_prefix: bool = False) -> dict:
+    """Parse uncompressed .dbc TLV into a lossless JSON-serializable dict.
+
+    FM20/schema-5 streams have one leading zero byte. It is opt-in here rather
+    than guessed from the bytes, because a schema-6 record count of 2,048 has
+    the same initial five bytes as legacy prefix 00 + record count 8.
+    """
+    prefix = b""
+    if legacy_prefix:
+        if not raw_bytes or raw_bytes[:1] != b"\x00":
+            raise ValueError("FM20/schema-5 TLV must start with a zero prefix byte")
+        prefix, raw_bytes = raw_bytes[:1], raw_bytes[1:]
     r = _Reader(raw_bytes)
     summary = _read_record(r)
     header_meta = _read_record(r)
@@ -341,16 +360,19 @@ def parse_dbc_raw(raw_bytes: bytes) -> dict:
     changes = [_read_record(r) for _ in range(count)]
     if r.rem() != 0:
         raise ValueError(f"Unconsumed {r.rem()} bytes at end of .dbc")
-    return {
+    doc = {
         "summary": summary,
         "meta": header_meta,
         "changes": changes,
     }
+    if prefix:
+        doc["raw_prefix_hex"] = prefix.hex()
+    return doc
 
 
 def encode_dbc_raw(doc: dict) -> bytes:
     """Encode lossless .dbc dict back into exact uncompressed TLV bytes."""
-    out = bytearray()
+    out = bytearray.fromhex(doc.get("raw_prefix_hex", ""))
     _write_record(out, doc["summary"])
     _write_record(out, doc["meta"])
     changes = doc["changes"]
@@ -360,23 +382,78 @@ def encode_dbc_raw(doc: dict) -> bytes:
     return bytes(out)
 
 
+def _decode_sized_zstd_frames(data: bytes) -> bytes:
+    """Decode the FM21-23 sequence of sized zstd frames without data loss."""
+    out = []
+    offset = 0
+    while offset < len(data):
+        if len(data) - offset < 5:
+            raise ValueError("truncated legacy DBC frame header")
+        size = struct.unpack_from("<I", data, offset)[0]
+        start = offset + 4
+        end = start + size
+        if size == 0 or end > len(data):
+            raise ValueError(
+                f"invalid legacy DBC zstd frame length {size} at offset {offset}"
+            )
+        dec = z.ZstdDecompressor().decompressobj()
+        out.append(dec.decompress(data[start:end]))
+        if not dec.eof or dec.unused_data:
+            raise ValueError("legacy DBC zstd frame is truncated or has trailing bytes")
+        offset = end
+    return b"".join(out)
+
+
 def parse_dbc(dbc_bytes: bytes) -> dict:
-    """Parse full .dbc file (9-byte header + zstd frame)."""
-    if len(dbc_bytes) < 13 or dbc_bytes[:6] != b"\x03\x01cbd.":
+    """Parse FM27 direct-zstd, FM21-23 sized-zstd, or FM20 zlib .dbc."""
+    if len(dbc_bytes) < 13 or dbc_bytes[2:6] != b"cbd.":
         raise ValueError("Invalid .dbc magic header")
+    if dbc_bytes[:2] not in (b"\x02\x01", b"\x03\x01"):
+        raise ValueError(f"Unsupported .dbc header version: {dbc_bytes[:2].hex()}")
     hdr9 = dbc_bytes[:9]
-    raw = z.ZstdDecompressor().decompressobj().decompress(dbc_bytes[9:])
-    doc = parse_dbc_raw(raw)
+    layout = "direct-zstd"
+    legacy_prefix = False
+    try:
+        if dbc_bytes[:2] == b"\x02\x01":
+            dec = zlib.decompressobj()
+            raw = dec.decompress(dbc_bytes[9:]) + dec.flush()
+            if not dec.eof or dec.unused_data:
+                raise ValueError("FM20 zlib payload has a truncated frame or trailing data")
+            layout = "legacy-zlib"
+            legacy_prefix = True
+        elif dbc_bytes[9:13] == b"\x28\xb5\x2f\xfd":
+            # Original FM27 path, including its decompressor behavior.
+            raw = z.ZstdDecompressor().decompressobj().decompress(dbc_bytes[9:])
+        elif dbc_bytes[13:17] == b"\x28\xb5\x2f\xfd":
+            raw = _decode_sized_zstd_frames(dbc_bytes[9:])
+            layout = "legacy-sized-zstd"
+        else:
+            raise ValueError("Unsupported .dbc compression variant (not zstd or zlib)")
+    except (z.ZstdError, zlib.error) as exc:
+        raise ValueError(f"Invalid compressed .dbc payload: {exc}") from exc
+    doc = parse_dbc_raw(raw, legacy_prefix=legacy_prefix)
     doc["header_hex"] = hdr9.hex()
+    if layout != "direct-zstd":
+        doc["compression"] = layout
+    if layout == "legacy-sized-zstd":
+        doc["compression_prefix_hex"] = dbc_bytes[9:13].hex()
     return doc
 
 
 def encode_dbc(doc: dict, zstd_level: int = 3) -> bytes:
-    """Encode .dbc dict into 9-byte header + zstd-compressed bytes."""
+    """Encode a .dbc dict, preserving its FM27 or legacy compression dialect."""
     hdr9 = bytes.fromhex(doc["header_hex"]) if "header_hex" in doc else DBC_MAGIC
     if len(hdr9) != 9:
         raise ValueError(f".dbc header must be 9 bytes, got {len(hdr9)}")
     raw = encode_dbc_raw(doc)
+    layout = doc.get("compression", "direct-zstd")
+    if layout == "legacy-zlib":
+        return hdr9 + zlib.compress(raw)
+    if layout == "legacy-sized-zstd":
+        comp = z.ZstdCompressor(level=zstd_level, write_checksum=False).compress(raw)
+        return hdr9 + struct.pack("<I", len(comp)) + comp
+    if layout != "direct-zstd":
+        raise ValueError(f"Unsupported .dbc compression layout: {layout!r}")
     comp = z.ZstdCompressor(level=zstd_level, write_checksum=True).compress(raw)
     return hdr9 + comp
 

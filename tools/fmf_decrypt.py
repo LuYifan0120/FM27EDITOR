@@ -1,4 +1,4 @@
-"""Decrypt / extract FM27 .fmf (afe. and fmf.) archives (including recursive folders).
+"""Decrypt / extract FM27 and legacy FM .fmf archives (including folders).
 
 Verified entry chunk layout (2026-11-29):
     For encrypted archives (header magic == b"afe."):
@@ -13,11 +13,27 @@ Verified entry chunk layout (2026-11-29):
     fmf archives), entry data is zstd-compressed (after AES decryption if afe.).
     For unencrypted archives (header magic == b"fmf."), chunk holds raw or
     zstd-compressed bytes directly without the 40-byte AES header.
+
+Legacy container families (byte-level RE, 2026-12-13; all 741 pre-FM24
+files in the falsobohemio corpus, cross-checked across FM20/21/22/23 folders):
+    Common: 26-byte outer header; u64 at 9 gives payload length, so the TOC
+    trailer starts at ``toff = 9 + u64(9)``. Payload and TOC records retain the
+    FM27 layout, including recursive strings, five u64 file metadata values,
+    and the 40-byte AES-128-CTR entry prefix. header[6] is NOT a reliable
+    format discriminator (FM21 through FM26 all use 8 in this corpus).
+    FM20 (1 file): trailer is 02 01 "fmf." 07 00 00 + zlib(TOC).
+    FM21-23 (740 files): trailer is 02 01 "fmf." 08 00 00 followed by one
+        or more chunks of ``u32 compressed_frame_size + zstd(frame)``.
+        The size includes only the zstd frame, not its four-byte prefix.
+    FM24+ community files use the already-supported direct zstd(TOC) form.
+    All 741 target archives store entries uncompressed (span = raw + 40 for
+    afe.), and all 2,223 entries decrypt to exactly their TOC raw length.
 """
 import io
 import os
 import struct
 import sys
+import zlib
 import zstandard as z
 from Crypto.Cipher import AES
 
@@ -62,20 +78,92 @@ def _flatten_tree(node, prefix=b""):
         yield from _flatten_tree(sub, sub_prefix)
 
 
+def _decode_sized_zstd_frames(data):
+    """Decode consecutive ``u32 frame_size + zstd(frame)`` chunks strictly."""
+    out = []
+    offset = 0
+    while offset < len(data):
+        if len(data) - offset < 5:
+            raise ValueError("truncated sized-zstd chunk header")
+        size = _u32(data, offset)
+        start = offset + 4
+        end = start + size
+        if size == 0 or end > len(data):
+            raise ValueError(
+                f"invalid sized-zstd frame length {size} at offset {offset}"
+            )
+        frame = data[start:end]
+        dec = z.ZstdDecompressor().decompressobj()
+        out.append(dec.decompress(frame))
+        if not dec.eof or dec.unused_data:
+            raise ValueError("sized-zstd frame is truncated or has trailing bytes")
+        offset = end
+    return b"".join(out)
+
+
+def _decode_legacy_toc(b, toff):
+    """Return (layout, TOC, prefix, compressed_offset) for a legacy trailer.
+
+    Detection deliberately uses frame signatures, not the unreliable version
+    byte. Unknown variants fail closed instead of being passed to the FM27
+    decoder and potentially being misread.
+    """
+    if toff < 26 or toff + 9 > len(b) or b[toff:toff + 6] != b"\x02\x01fmf.":
+        raise ValueError("invalid or truncated FM archive TOC trailer")
+    direct_zstd = b[toff + 9:toff + 13] == b"\x28\xb5\x2f\xfd"
+    sized_zstd = b[toff + 13:toff + 17] == b"\x28\xb5\x2f\xfd"
+    zlib_head = b[toff + 9:toff + 11]
+    is_zlib = (
+        len(zlib_head) == 2
+        and zlib_head[0] & 0x0F == 8
+        and int.from_bytes(zlib_head, "big") % 31 == 0
+    )
+    try:
+        if direct_zstd:
+            # This is the original FM27 path; do not alter its decompressor
+            # behavior. The same container layout is also used by FM24+.
+            toc = z.ZstdDecompressor().stream_reader(
+                io.BytesIO(b[toff + 9:]), read_across_frames=True
+            ).read()
+            return "direct-zstd", toc, b"", toff + 9
+        if sized_zstd:
+            toc = _decode_sized_zstd_frames(b[toff + 9:])
+            return "legacy-sized-zstd", toc, b[toff + 9:toff + 13], toff + 13
+        if is_zlib:
+            dec = zlib.decompressobj()
+            toc = dec.decompress(b[toff + 9:]) + dec.flush()
+            if not dec.eof or dec.unused_data:
+                raise ValueError("legacy zlib TOC has a truncated frame or trailing data")
+            return "legacy-zlib", toc, b"", toff + 9
+    except (z.ZstdError, zlib.error) as exc:
+        raise ValueError(f"invalid compressed FM archive TOC: {exc}") from exc
+    raise ValueError(
+        "unsupported FM archive TOC variant: expected direct zstd, "
+        "four-byte-prefix zstd, or zlib"
+    )
+
+
 def parse_archive(path):
     """Parse full .fmf container metadata, header flags, and recursive TOC."""
     with open(path, "rb") as f:
         b = f.read()
     if b[:2] != b"\x02\x01" or b[2:6] not in (b"afe.", b"fmf."):
         raise ValueError("not an FM archive")
+    if len(b) < 26:
+        raise ValueError("truncated FM archive header")
     magic = b[2:6]
     toff = 9 + _u64(b, 9)
     hdr_tail = b[17:26]
     comp_mode = b[25]
-    toc = z.ZstdDecompressor().stream_reader(
-        io.BytesIO(b[toff + 9:]), read_across_frames=True
-    ).read()
-    root_node, _end_o = _parse_folder_node(toc, 0)
+    layout, toc, toc_prefix, toc_offset = _decode_legacy_toc(b, toff)
+    try:
+        root_node, end_o = _parse_folder_node(toc, 0)
+    except (IndexError, struct.error) as exc:
+        raise ValueError(f"invalid {layout} folder TOC: {exc}") from exc
+    if layout.startswith("legacy-") and end_o != len(toc):
+        raise ValueError(
+            f"invalid {layout} folder TOC: {len(toc) - end_o} unconsumed bytes"
+        )
     folder_entries = [
         (sub["name"], sub["files"]) for sub in root_node["subfolders"]
     ]
@@ -85,6 +173,10 @@ def parse_archive(path):
         "toff": toff,
         "hdr_tail": hdr_tail,
         "comp_mode": comp_mode,
+        "layout": layout,
+        "toc_prefix": toc_prefix,
+        "toc_offset": toc_offset,
+        "toc_raw": toc,
         "title": root_node["name"],
         "top_entries": root_node["files"],
         "folder_entries": folder_entries,
