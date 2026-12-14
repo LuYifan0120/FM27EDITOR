@@ -632,14 +632,35 @@ class PatchBuilder:
         self.changes = []
         self.schema = fm27_schema.load_schema()
         self._table_name_to_id = {
-            v.lower(): int(k) for k, v in self.schema["tables"].items()
-            if k.lstrip("-").isdigit()
+            **fm27_schema.ENTITY_TO_DTTY,
+            **{
+                v.lower(): int(k) for k, v in self.schema["tables"].items()
+                if k.lstrip("-").isdigit()
+            },
         }
         self._next_new_db_id = 2002200001
         self._allocated_uids = set()
+        self._existing_db_uids = None
         self.refs = {}  # symbolic ref name -> {"kind", "db_id", "uid"}
         # Pre-encoding scalar values for official Editor value verification.
         self.value_manifest: List[Dict[str, Any]] = []
+
+    def _load_existing_db_uids(self) -> set:
+        if self._existing_db_uids is not None:
+            return self._existing_db_uids
+        uids = set()
+        sp = fm27_db_index.DEFAULT_SQLITE_PATH
+        if os.path.isfile(sp):
+            import sqlite3
+            conn = sqlite3.connect(sp)
+            try:
+                for tbl in ("entities", "people"):
+                    for row in conn.execute(f"SELECT uid FROM {tbl}"):
+                        uids.add(int(row[0]))
+            finally:
+                conn.close()
+        self._existing_db_uids = uids
+        return uids
 
     def _alloc_new_ids(self, db_id: int = None, uid: int = None) -> tuple:
         """Allocate collision-free (db_id, uid) cleanly above FM27's 2700_fm max UID (2002042637)."""
@@ -647,9 +668,10 @@ class PatchBuilder:
             db_id = self._next_new_db_id
             self._next_new_db_id += 1
         if uid is None:
+            existing = self._load_existing_db_uids()
             while True:
                 cand = secrets.randbelow(140_000_000) + 2002200001
-                if cand not in self._allocated_uids:
+                if cand not in self._allocated_uids and cand not in existing:
                     uid = cand
                     break
         self._allocated_uids.add(uid)
@@ -660,6 +682,9 @@ class PatchBuilder:
         "staff": "person",
         "comp": "competition",
         "national_team": "national team",
+        "media_source": "media source",
+        "stage_name": "stage name",
+        "local_region": "local region",
     }
 
     def resolve_table(self, table) -> int:
@@ -694,6 +719,21 @@ class PatchBuilder:
             TYPE_I32, TYPE_U32, TYPE_I64, TYPE_U64,
             TYPE_F32, TYPE_F64, TYPE_STRING,
         }
+        if dtty == 55 and prty in ("ADDR", "REMR") and nwvl_type == TYPE_RECORD and isinstance(nwvl_val, list):
+            nf = {f.get("tag"): f for f in nwvl_val if isinstance(f, dict)}
+            tgt_dtty = nf.get("dtty", {}).get("value")
+            tgt_duni = nf.get("duni", {}).get("value")
+            if isinstance(tgt_dtty, int) and isinstance(tgt_duni, list) and len(tgt_duni) == 2:
+                self.value_manifest.append({
+                    "dtty": dtty,
+                    "duni": [db_id, uid],
+                    "prty": prty,
+                    "kind": "meta_op",
+                    "target_dtty": tgt_dtty,
+                    "target_duni": list(tgt_duni),
+                    "value": tgt_duni[-1],
+                })
+                return
         if not any(isinstance(f, dict) and f.get("tag") == "lsop" for f in (extra_fields or [])):
             list_field = None
             if nwvl_type == TYPE_RECORD and isinstance(nwvl_val, list):
@@ -767,21 +807,26 @@ class PatchBuilder:
         if db_id is None:
             db_id = uid
 
-        # Catalog-guided guards: catch casing typos, wrong table, and auto-coerce date/color/ref values
-        finfo = fm27_db_catalog.get_field_info(field_code)
+        # Catalog-guided guards: catch casing typos, wrong table, and auto-coerce date/color/ref/float values
+        auto_ref = None
+        finfo = fm27_db_catalog.get_field_info(field_code, dtty=dtty)
         if finfo is None:
+            valid_dttys = fm27_db_catalog.get_field_dttys(field_code)
+            if valid_dttys:
+                first_info = fm27_db_catalog.get_field_info(field_code, dtty=valid_dttys[0])
+                expected_names = "/".join(
+                    fm27_schema.BUILTIN_TABLES.get(str(d), f"table#{d}") for d in valid_dttys
+                )
+                raise ValueError(
+                    f"Field {field_code!r} ({first_info['name']}) belongs to table {expected_names!r} "
+                    f"(dtty={list(valid_dttys)}), not {table!r} (dtty={dtty})"
+                )
             suggested = fm27_db_catalog.suggest_fourcc(field_code)
             if suggested:
                 raise ValueError(
                     f"FourCC case mismatch {field_code!r}; official FM27 FourCC is {suggested!r}"
                 )
         else:
-            if dtty != finfo["dtty"]:
-                expected_name = fm27_schema.BUILTIN_TABLES.get(str(finfo["dtty"]), f"table#{finfo['dtty']}")
-                raise ValueError(
-                    f"Field {field_code!r} ({finfo['name']}) belongs to table {expected_name!r} "
-                    f"(dtty={finfo['dtty']}), not {table!r} (dtty={dtty})"
-                )
             ftype = finfo["type"]
             no_explicit_ref = all(
                 x is None for x in (club_id, nation_id, comp_id, cont_id, city_id, stadium_id, award_id, person_id, date, color)
@@ -793,23 +838,20 @@ class PatchBuilder:
                     color, value = value, None
                 elif ftype.startswith("ref:"):
                     ref_kind = ftype.split(":", 1)[1]
-                    if ref_kind == "club":
-                        club_id, value = fm27_db_index.resolve_uid("club", value), None
-                    elif ref_kind == "nation":
-                        nation_id, value = fm27_db_index.resolve_uid("nation", value), None
-                    elif ref_kind == "comp":
-                        comp_id, value = fm27_db_index.resolve_uid("comp", value), None
-                    elif ref_kind == "city":
-                        city_id, value = fm27_db_index.resolve_uid("city", value), None
-                    elif ref_kind == "stadium":
-                        stadium_id, value = fm27_db_index.resolve_uid("stadium", value), None
-                    elif ref_kind == "award":
-                        award_id, value = fm27_db_index.resolve_uid("award", value), None
-                    elif ref_kind == "person":
-                        person_id, value = fm27_db_index.resolve_uid("person", value), None
-                    elif ref_kind == "cont":
-                        cont_id, value = int(value), None
-            if ftype == "int" and isinstance(value, int) and not isinstance(value, bool):
+                    meta = fm27_db_catalog.REF_TARGET_META.get(ref_kind)
+                    if meta:
+                        sub_tag, skind, _td = meta
+                        resolved_uid = fm27_db_index.resolve_uid(skind, value) if skind else int(value)
+                        if ref_kind == "club":
+                            club_id, value = resolved_uid, None
+                        elif ref_kind in ("nation", "national_team"):
+                            nation_id, value = resolved_uid, None
+                        else:
+                            auto_ref = (sub_tag, resolved_uid)
+                            value = None
+                elif ftype == "float" and value_type is None and isinstance(value, (int, float)) and not isinstance(value, bool):
+                    value = float(value)
+            if ftype in ("int", "float") and isinstance(value, (int, float)) and not isinstance(value, bool):
                 mn, mx = finfo.get("min"), finfo.get("max")
                 if (mn is not None and value < mn) or (mx is not None and value > mx):
                     raise ValueError(
@@ -819,7 +861,10 @@ class PatchBuilder:
         od_t, od_v = None, None
         old_p = self._lookup_old_person(uid) if (dtty == 1 and old_value is None) else None
 
-        if club_id is not None:
+        if auto_ref is not None:
+            nw_t, nw_v = TYPE_RECORD, _ref_record(auto_ref[0], auto_ref[1])["value"]
+            od_t, od_v = TYPE_NULL, None
+        elif club_id is not None:
             nw_t, nw_v = TYPE_RECORD, _ref_record("Ttea", club_id)["value"]
             if old_p and old_p[2]:
                 od_t, od_v = TYPE_RECORD, [_fld("Ttea", TYPE_UID_PAIR, [old_p[2], old_p[2]])]
@@ -2482,27 +2527,45 @@ def apply_spec_to_builder(pb: PatchBuilder, spec: dict):
         uid = ed.get("uid")
         db_id = ed.get("db_id")
         if uid is None:
-            for k, kind in [("player", "player"), ("person", "person"), ("staff", "staff"),
-                            ("club", "club"), ("nation", "nation"), ("comp", "comp"),
-                            ("city", "city"), ("stadium", "stadium"), ("award", "award")]:
+            for k, kind in [
+                ("player", "player"), ("person", "person"), ("staff", "staff"),
+                ("club", "club"), ("nation", "nation"), ("comp", "comp"),
+                ("city", "city"), ("stadium", "stadium"), ("award", "award"),
+                ("continent", "continent"), ("injury", "injury"), ("media_source", "media_source"),
+                ("language", "language"), ("national_team", "national_team"), ("derby", "derby"),
+                ("region", "region"), ("stage_name", "stage_name"), ("team", "team"),
+                ("weather", "weather"), ("description", "description"), ("currency", "currency"),
+                ("local_region", "local_region"), ("agreement", "agreement"),
+            ]:
                 if k in ed:
                     c_hint = _opt_resolve("club", ed.get("player_club"), refs) if k in ("player", "person", "staff") else None
-                    ref_db_id, uid = _resolve_target_pair(kind, ed[k], refs, club_uid=c_hint)
+                    if kind in ("player", "person", "staff", "club", "nation", "comp", "city", "stadium", "award") or (isinstance(ed[k], str) and ed[k].startswith("$")):
+                        ref_db_id, uid = _resolve_target_pair(kind, ed[k], refs, club_uid=c_hint)
+                    else:
+                        ref_db_id, uid = None, int(ed[k])
                     if db_id is None and ref_db_id is not None:
                         db_id = ref_db_id
                     if "table" not in ed:
                         if k == "nation" and ed.get("field") in fm27_db_catalog.NATIONAL_TEAM_FIELDS:
                             table = "National Team"
                         else:
-                            table = {"player": "Person", "person": "Person", "staff": "Person",
-                                     "club": "Club", "nation": "Nation", "comp": "Competition",
-                                     "city": "City", "stadium": "Stadium", "award": "Award"}[k]
+                            table = {
+                                "player": "Person", "person": "Person", "staff": "Person",
+                                "club": "Club", "nation": "Nation", "comp": "Competition",
+                                "city": "City", "stadium": "Stadium", "award": "Award",
+                                "continent": "Continent", "injury": "Injury", "media_source": "Media Source",
+                                "language": "Language", "national_team": "National Team", "derby": "Derby",
+                                "region": "Region", "stage_name": "Stage Name", "team": "Team",
+                                "weather": "Weather", "description": "Description", "currency": "Currency",
+                                "local_region": "Local Region", "agreement": "Agreement",
+                            }[k]
                     break
         if uid is None:
             raise ValueError(f"Edit entry missing 'uid' or entity name: {ed!r}")
         raw_val = ed.get("value")
         if isinstance(raw_val, str) and raw_val.startswith("$"):
-            raw_val = _opt_resolve("club", raw_val, refs)
+            alias = raw_val[1:].strip()
+            raw_val = refs[alias]["uid"] if alias in refs else _opt_resolve("club", raw_val, refs)
         pb.edit_field(
             table=table,
             uid=uid,
@@ -2658,14 +2721,16 @@ def apply_spec_to_builder(pb: PatchBuilder, spec: dict):
         uid = rm.get("uid")
         db_id = rm.get("db_id")
         if uid is None:
-            for k, kind in [("player", "player"), ("person", "person"), ("club", "club"),
-                            ("comp", "comp"), ("stadium", "stadium")]:
+            for k, kind in [("player", "player"), ("person", "person"), ("staff", "staff"),
+                            ("club", "club"), ("comp", "comp"), ("stadium", "stadium"),
+                            ("city", "city"), ("award", "award"), ("nation", "nation")]:
                 if k in rm:
                     ref_db_id, uid = _resolve_target_pair(kind, rm[k], refs)
                     if db_id is None and ref_db_id is not None:
                         db_id = ref_db_id
-                    table = {"player": "Person", "person": "Person", "club": "Club",
-                             "comp": "Competition", "stadium": "Stadium"}[k]
+                    table = {"player": "Person", "person": "Person", "staff": "Person",
+                             "club": "Club", "comp": "Competition", "stadium": "Stadium",
+                             "city": "City", "award": "Award", "nation": "Nation"}[k]
                     break
         pb.remove_record(table, uid, db_id=db_id)
 

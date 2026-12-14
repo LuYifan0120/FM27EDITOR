@@ -18,16 +18,16 @@ FM27EDITOR 是面向 **Football Manager 27 (FM27)** 的纯 Python 离线 `.fmf` 
 | `tools/dbc_codec.py` | `.dbc` TLV 与 `_data/details.aom` 100% 无损编解码器 + `PatchBuilder` 数据库全功能高层 API；支持 FM20 schema-5 TLV 前导 `00` 与 FM21–FM23 多帧压缩；社区/FM26 方言 `0x13=i8`、`0x14=i16`（`TYPE_I8_ALT`/`TYPE_I16_ALT`，旧名保留兼容别名），显式 `i16`/`i64` 路由 `0x12`/`0x18`，`dchc` 按标签宽度（I32/U64）无损；1,528 个真实 FM27 社区补丁全量解析且解压流逐字节无损往返（约 2,090 万 changes，离线验证） |
 | `tools/fm27_rules.py` | `LeagueRuleBuilder`（国家联赛/分组/升级附加赛/德甲式跨级升降级附加赛 `rele`/子分区/分轮次加入杯赛/三四名决赛/自定义积分与扣分/14+ 阵容与工资帽规则）、`TournamentRuleBuilder`（洲际 `ftye=5` / 国际 `ftye=6` / 36 队瑞士轮 `cftp` 联赛阶段）、`advanced_overrides`（按路径注入任意官方 4 字符 DBC 规则字段）与综合规则测试器 `test_rules()`；内置静态类型表覆盖 409 个标签（含补齐的 82 个官方字段），新增 `attendance_prize_money`/`extra_tv_money`/`continental_money`/`mls_rules` 财务规格，`rules_coverage()` 区分 `supported` 与 `emitted` |
 | `tools/fm27_editor_verify.py` | 官方 Editor 27 `sicomps/comps.dbc` 1,347/1,347 全成员解析（`competition_tlv` 1,276 + `fixtures_fixed25` 68 + `nation_start_dates_tlv` 3），`audit_official_comps()` 审计与单成员失败隔离；`basic_comps` 国家基线查询、6 套即用高级规则预设生成器，以及防打扰 FM27 进程的 Editor 27 暂存/拉起验证桥 |
-| `tools/fm27_editor_re_verify.py` | 官方 Editor 27 纯逆向真机验证：Frida 进程内挂载 `.fmf`、触发 `Rules -> Test Rules`，零 GUI 自动化，输入始终用临时副本；识别 `.slf` 候选名单并以 `db_only` 加载（已真机验证）；`--verify-values` 通过官方 `Save Editor Data` 回写并按 `<fmf>.values.json` 逐字段比对意图值（标量/引用/日期/颜色/null/列表项/AOM/规则值）；`--baseline-fmf` 基线差分：先用 `activation_baseline_spec` 生成仅激活国家联赛的最小基线补丁采集原库 comp errors 噪声，再只对**新增**错误行判失败（`verify_with_baseline_diff`） |
+| `tools/fm27_editor_re_verify.py` | 官方 Editor 27 纯逆向真机验证：Frida 进程内挂载 `.fmf`、触发 `Rules -> Test Rules`，零 GUI 自动化，输入始终用临时副本；识别 `.slf` 候选名单并以 `db_only` 加载（已真机验证）；`--verify-values` 通过官方 `Save Editor Data` 回写并按 `<fmf>.values.json` 逐字段比对意图值（标量/引用/日期/颜色/float `0x0d`/null/列表项/`ADDR`/`REMR` 元操作多重集/AOM/规则值）；`--baseline-fmf` 基线差分：先用 `activation_baseline_spec` 生成仅激活国家联赛的最小基线补丁采集原库 comp errors 噪声，再只对**新增**错误行判失败（`verify_with_baseline_diff`） |
 | `tools/fm27_rule_field_map.json` | 从 editor.exe 属性注册表提取的 137 个官方长 UI 规则字段名 → 4 字符 DBC 标签映射（如 `end_date`→`endt`、`priority`→`prio`）；divisions/cups/tournaments/fixture_rules 支持实体级 `extra_fields`，根级支持 `overridden_start_year`/`overridden_end_year`，division 支持 `average_points`/`promotion_playoffs`/`opening_closing`/`fixture_schedule_across_groups`（AFav/AFpp/AFoc/AFgf） |
 | `tools/fm27_schema.py` | 从本机官方 Editor 27 提取并索引 22 张表、33 组枚举、2,199 个数据库 FourCC（内置核心表 ID 回退，无 Editor 27 也可正常构建） |
-| `tools/fm27_db_catalog.py` | 内置 215 个已与官方 Editor 27 `fm27_schema.json` 100% 对齐值域的 FM27 数据库 FourCC 目录，驱动离线 `schema` 检索与 `PatchBuilder` 编译期防错守卫 |
+| `tools/fm27_db_catalog.py` | 内置覆盖官方全部 22 张表、`2,035+` 条 `(dtty, code)` 可编辑字段与 20 个 `editor.exe` 实证引用子标签的离线数据库 FourCC 目录（含 `tools/fm27_db_catalog_data.py` 与多表 FourCC 消歧），驱动离线 `schema` 检索与 `PatchBuilder` 编译期防错守卫 |
 | `tools/fm27_db_verify.py` | 11 项数据库补丁语义、跨字段一致性与实库 UID 校验器（接入 `fm27.py build/test/merge` 与 `mcp_server.py`） |
 | `tools/fm27_validate.py` | 零依赖构建前 JSON 规格校验器（检查 Schema 键名、FourCC、表类型、日期/颜色/范围、实库 UID/同名歧义、冬歇期拆分与升降级守恒） |
 | `tools/fm27_ucl_template.py` | 基于 `rlgr + fles` 模板生成欧冠（UCL）规则包并支持 `--host-package` 宿主国家切换 |
 | `tools/fm27_db_index.py` | Steam 多库自动探测 + 解析本机 `2700_fm` 数据库为离线 SQLite 实体名 → UID 索引 |
 | `examples/` | 已验证的 JSON 规格与成品 `.fmf` 示例 |
-| `tests/` | 全量自动化单元测试套件共 92 项（含 shortlist/sicomps/legacy/规则字段覆盖测试；干净 clone 无 `work/` 提取物与游戏安装时全量通过，环境依赖项优雅 skip） |
+| `tests/` | 全量自动化单元测试套件共 99 项（含 shortlist/sicomps/legacy/全 22 表 DB 目录/规则字段覆盖测试；含或不含 `work/` 提取物均全量通过，环境依赖项优雅 skip） |
 
 ## 1.1 已知限制与已验证边界
 

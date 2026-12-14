@@ -13,7 +13,9 @@ Used by:
   - `fm27_validate.py` & `fm27_db_verify.py`: powers pre-build spec validation
     and post-build 10-point DB patch semantic verification.
 """
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+
+from fm27_db_catalog_data import SCHEMA_FIELD_ROWS
 
 # Table ID (dtty) -> entity slug used by fm27_schema / fm27_db_index
 DTTY_TO_ENTITY = {
@@ -21,24 +23,49 @@ DTTY_TO_ENTITY = {
     1: "person",
     2: "city",
     3: "club",
+    5: "continent",
+    6: "injury",
+    7: "media_source",
+    8: "language",
     9: "national_team",
     10: "nation",
+    18: "derby",
+    19: "region",
     21: "stadium",
+    23: "stage_name",
+    24: "team",
     25: "competition",
+    27: "weather",
+    35: "description",
+    41: "currency",
+    47: "local_region",
     55: "database",
+    56: "agreement",
 }
 
 # Ref target kind -> (binary record sub-tag, fm27_db_index lookup kind, target dtty)
+# Sub-tags verified against editor.exe (0x140609010 switch table & 0x140895ca2)
 REF_TARGET_META = {
-    "club": ("Ttea", "club", 3),
-    "nation": ("Nnat", "nation", 10),
-    "comp": ("comp", "comp", 25),
-    "city": ("city", "city", 2),
-    "stadium": ("stad", "stadium", 21),
     "award": ("awrd", "award", 0),
     "person": ("Pers", "person", 1),
-    "cont": ("cont", None, None),
-    "lang": ("lang", None, None),
+    "city": ("city", "city", 2),
+    "club": ("Ttea", "club", 3),
+    "cont": ("cont", None, 5),
+    "injury": ("injr", None, 6),
+    "media_source": ("MedS", None, 7),
+    "lang": ("lang", None, 8),
+    "national_team": ("Nnat", "nation", 9),
+    "nation": ("Nnat", "nation", 10),
+    "derby": ("derb", None, 18),
+    "region": ("regi", None, 19),
+    "stadium": ("stad", "stadium", 21),
+    "stage_name": ("stgn", None, 23),
+    "team": ("Ttea", None, 24),
+    "comp": ("comp", "comp", 25),
+    "weather": ("wthr", None, 27),
+    "currency": ("curr", None, 41),
+    "local_region": ("lcrg", None, 47),
+    "agreement": ("agrm", None, 56),
 }
 
 
@@ -323,11 +350,35 @@ _ENTRIES = [
     _f("REMR", 55, "database", "record", "Remove Record / 删除数据库记录", category="Database"),
 ]
 
-BUILTIN_FIELDS: Dict[str, dict] = {code: info for code, info in _ENTRIES}
+_BY_DTTY_CODE: Dict[Tuple[int, str], dict] = {}
+for _code, _dtty, _kind, _name, _mn, _mx, _cat in SCHEMA_FIELD_ROWS:
+    _, _info = _f(_code, _dtty, DTTY_TO_ENTITY.get(_dtty, f"table#{_dtty}"), _kind, _name, mn=_mn, mx=_mx, category=_cat)
+    _BY_DTTY_CODE[(_dtty, _code)] = _info
+
+# Curated bilingual entries take precedence over generated schema rows on the same (dtty, code)
+_CURATED_MAP: Dict[str, dict] = {}
+for _code, _info in _ENTRIES:
+    _BY_DTTY_CODE[(_info["dtty"], _code)] = _info
+    _CURATED_MAP.setdefault(_code, _info)
+
+_CODE_TO_DTTYS: Dict[str, List[int]] = {}
+for (_dtty, _code) in _BY_DTTY_CODE:
+    _CODE_TO_DTTYS.setdefault(_code, []).append(_dtty)
+
+BUILTIN_FIELDS: Dict[str, dict] = {}
+for _code, _dttys in _CODE_TO_DTTYS.items():
+    if _code in _CURATED_MAP:
+        BUILTIN_FIELDS[_code] = _CURATED_MAP[_code]
+    else:
+        BUILTIN_FIELDS[_code] = _BY_DTTY_CODE[(_dttys[0], _code)]
+
 _LOWER_TO_CODE: Dict[str, str] = {code.lower(): code for code in BUILTIN_FIELDS}
 
 # National Team fields that AI often mistakenly targets at Nation (dtty=10)
-NATIONAL_TEAM_FIELDS = {code for code, info in BUILTIN_FIELDS.items() if info["dtty"] == 9}
+NATIONAL_TEAM_FIELDS = {
+    code for (d, code) in _BY_DTTY_CODE
+    if d == 9 and (10, code) not in _BY_DTTY_CODE and (3, code) not in _BY_DTTY_CODE
+}
 
 
 # Common AI field-name / typo mistakes -> exact official FM27 FourCC suggestions
@@ -366,9 +417,16 @@ COMMON_FIELD_SUGGESTIONS = {
 }
 
 
-def get_field_info(code: str) -> Optional[dict]:
-    """Return verified catalog metadata for an exact 4-char FourCC, or None."""
+def get_field_info(code: str, dtty: Optional[int] = None) -> Optional[dict]:
+    """Return verified catalog metadata for an exact 4-char FourCC (optionally scoped to `dtty`)."""
+    if dtty is not None:
+        return _BY_DTTY_CODE.get((dtty, code))
     return BUILTIN_FIELDS.get(code)
+
+
+def get_field_dttys(code: str) -> Tuple[int, ...]:
+    """Return all official FM27 table IDs (`dtty`) on which `code` is defined."""
+    return tuple(_CODE_TO_DTTYS.get(code, ()))
 
 
 def suggest_fourcc(code: str) -> Optional[str]:
@@ -384,9 +442,9 @@ def suggest_fourcc(code: str) -> Optional[str]:
 
 
 def build_by_entity() -> Dict[str, list]:
-    """Group built-in fields by entity slug (matching `fm27_schema.py` structure)."""
+    """Group all built-in fields by entity slug (matching `fm27_schema.py` structure)."""
     out: Dict[str, list] = {}
-    for info in BUILTIN_FIELDS.values():
+    for info in _BY_DTTY_CODE.values():
         ent = info["entity"]
         out.setdefault(ent, []).append(dict(info))
         if ent in ("player", "staff"):
@@ -442,7 +500,7 @@ def resolve_player_attr_code(name_or_code: str) -> str:
     if not isinstance(name_or_code, str):
         raise ValueError(f"Attribute key must be a string, got {name_or_code!r}")
     s = name_or_code.strip()
-    if s in BUILTIN_FIELDS and BUILTIN_FIELDS[s]["dtty"] == 1:
+    if (1, s) in _BY_DTTY_CODE:
         return s
     key = s.lower().replace("-", "_").replace(" ", "_")
     if key in PLAYER_ATTR_ALIASES:

@@ -112,13 +112,16 @@ class TestRuleFieldCoverage(unittest.TestCase):
     def setUp(self):
         self._old_fields = fm27_rules._RAW_RULE_SCHEMA_FIELDS
         self._old_ui_map = fm27_rules._RULE_UI_TAG_MAP
+        self._old_ui_extracted_path = fm27_rules.RULE_UI_EXTRACTED_MAP_JSON
         fm27_rules._RAW_RULE_SCHEMA_FIELDS = None
         fm27_rules._RULE_UI_TAG_MAP = None
+        fm27_rules.RULE_UI_EXTRACTED_MAP_JSON = ""
         self._schema_patch = mock.patch.object(fm27_rules, "load_rules_schema", return_value={})
         self._schema_patch.start()
 
     def tearDown(self):
         self._schema_patch.stop()
+        fm27_rules.RULE_UI_EXTRACTED_MAP_JSON = self._old_ui_extracted_path
         fm27_rules._RAW_RULE_SCHEMA_FIELDS = self._old_fields
         fm27_rules._RULE_UI_TAG_MAP = self._old_ui_map
 
@@ -330,6 +333,30 @@ class TestRuleFieldCoverage(unittest.TestCase):
         for kwargs in invalid_kwargs:
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 fm27_rules._competition_financial_extras(**kwargs)
+
+    def test_extracted_ui_map_does_not_hijack_known_fourcc_or_curated_map(self):
+        with tempfile.TemporaryDirectory() as td:
+            extracted_map = os.path.join(td, "ui_field_tag_map.json")
+            with open(extracted_map, "w", encoding="utf-8") as f:
+                json.dump({
+                    "high": "hgrk",
+                    "folder": "fold",
+                    "description": "desc",
+                    "percentage": "Per%",
+                    "help": "hlPe",
+                }, f)
+            fm27_rules.RULE_UI_EXTRACTED_MAP_JSON = extracted_map
+            fm27_rules._RULE_UI_TAG_MAP = None
+
+            # Curated fm27_rule_field_map.json must win over extracted UI aliases
+            self.assertEqual(fm27_rules.resolve_rule_field("folder")[0], "SubF")
+            self.assertEqual(fm27_rules.resolve_rule_field("description")[0], "text")
+            self.assertEqual(fm27_rules.resolve_rule_field("percentage")[0], "info")
+            # Known 4-char FourCC must not be hijacked by extracted UI words
+            self.assertEqual(fm27_rules.resolve_rule_field("high")[0], "high")
+            self.assertEqual(fm27_rules.encode_raw_rule_field("high", 1)["tag"], "high")
+            # Non-FourCC extra entries from extracted map still work
+            self.assertEqual(fm27_rules.resolve_rule_field("help")[0], "hlPe")
 
 
 if __name__ == "__main__":

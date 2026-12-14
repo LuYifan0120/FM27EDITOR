@@ -617,17 +617,7 @@ def _values_equal(a: Optional[Tuple[Any, Any]], b: Optional[Tuple[Any, Any]]) ->
         return True
     if a is None or b is None:
         return False
-    va, vb = a[1], b[1]
-    if isinstance(va, int) and isinstance(vb, int) and va == vb:
-        return True
-    if (
-        isinstance(va, (int, float)) and isinstance(vb, (int, float))
-        and not isinstance(va, bool) and not isinstance(vb, bool)
-    ):
-        return abs(float(va) - float(vb)) <= max(1e-6, abs(float(va)) * 1e-6)
-    if isinstance(va, str) and isinstance(vb, str):
-        return va.replace("\x00", "") == vb.replace("\x00", "")
-    return False
+    return _raw_values_equal(a[1], b[1])
 
 
 def _fourcc_u32(v: Any) -> int:
@@ -645,7 +635,7 @@ def _manifest_map(entries: List[Dict[str, Any]]) -> Dict[Tuple[Any, Any, Any], T
         if isinstance(duni, list):
             duni = tuple(duni)
         kind = e.get("kind") or "scalar"
-        if kind == "list":
+        if kind in ("list", "meta_op"):
             continue
         out[(e.get("dtty"), duni, _fourcc_u32(e.get("prty")))] = (
             kind,
@@ -897,11 +887,27 @@ def _compare_list_entries(
     }
 
 
+def _decode_editor_saved_float(actual: Any) -> Optional[float]:
+    """Decode Editor 27's saved `type=0x0d` float representation `[b2, b1, b0, b3]` back to float32."""
+    if not isinstance(actual, str) or len(actual) != 8:
+        return None
+    try:
+        raw = bytes.fromhex(actual)
+    except ValueError:
+        return None
+    import struct
+    return struct.unpack("<f", bytes((raw[2], raw[1], raw[0], raw[3])))[0]
+
+
 def _raw_values_equal(expected: Any, actual: Any) -> bool:
     if expected == actual:
         return True
     if isinstance(expected, int) and isinstance(actual, int):
         return expected == actual
+    if isinstance(expected, float) and isinstance(actual, str):
+        decoded = _decode_editor_saved_float(actual)
+        if decoded is not None:
+            return abs(float(expected) - decoded) <= max(1e-5, abs(float(expected)) * 1e-5)
     if (
         isinstance(expected, (int, float)) and isinstance(actual, (int, float))
         and not isinstance(expected, bool) and not isinstance(actual, bool)
@@ -932,10 +938,62 @@ def compare_patch_values(
             key = _change_key(ch)
             if key[2] is None:
                 continue
+            if key[0] == 55 and _fourcc_str(key[2]) in ("ADDR", "REMR"):
+                continue
             val = _change_value(ch)
             if val is not None:
                 out[key] = val
         return out
+
+    def _meta_ops_from_bundle(bundle: Dict[str, Any]) -> List[Tuple[str, Any, Any]]:
+        out: List[Tuple[str, Any, Any]] = []
+        for ch in bundle.get("dbc", {}).get("changes", []):
+            f = {x.get("tag"): x for x in ch if isinstance(x, dict) and "tag" in x}
+            if f.get("dtty", {}).get("value") != 55:
+                continue
+            prty_str = _fourcc_str(f.get("prty", {}).get("value"))
+            if prty_str not in ("ADDR", "REMR"):
+                continue
+            nw = f.get("nwvl", {})
+            if nw.get("type") != dbc_codec.TYPE_RECORD or not isinstance(nw.get("value"), list):
+                continue
+            nf = {x.get("tag"): x for x in nw["value"] if isinstance(x, dict) and "tag" in x}
+            tgt_dtty = nf.get("dtty", {}).get("value")
+            tgt_duni = nf.get("duni", {}).get("value")
+            out.append((prty_str, tgt_dtty, tuple(tgt_duni) if isinstance(tgt_duni, list) else tgt_duni))
+        return out
+
+    def _manifest_meta_ops(entries: List[Dict[str, Any]]) -> List[Tuple[str, Any, Any]]:
+        out: List[Tuple[str, Any, Any]] = []
+        for e in entries:
+            if e.get("kind") != "meta_op":
+                continue
+            td = e.get("target_duni")
+            out.append((
+                str(e.get("prty")),
+                e.get("target_dtty"),
+                tuple(td) if isinstance(td, list) else td,
+            ))
+        return out
+
+    def _compare_meta_ops(expected_ops: List[Tuple[str, Any, Any]], saved_ops: List[Tuple[str, Any, Any]]) -> Dict[str, Any]:
+        sc = Counter(saved_ops)
+        matched_ops = 0
+        missing_ops: List[Dict[str, Any]] = []
+        for op in expected_ops:
+            if sc[op] > 0:
+                sc[op] -= 1
+                matched_ops += 1
+            else:
+                missing_ops.append({"op": op[0], "target_dtty": op[1], "target_duni": list(op[2]) if isinstance(op[2], tuple) else op[2]})
+        return {
+            "ok": not missing_ops,
+            "checked": len(expected_ops),
+            "matched": matched_ops,
+            "missing_count": len(missing_ops),
+            "extra": sum(sc.values()),
+            "missing": missing_ops[:20],
+        }
 
     saved_map = _scalar_map(saved_bundle)
     if expected_values is not None:
@@ -1000,8 +1058,15 @@ def compare_patch_values(
     )
     list_saved = _list_entries_from_bundle(saved_bundle)
     list_rep = _compare_list_entries(list_expected, list_saved)
+    meta_expected = (
+        _manifest_meta_ops(expected_values)
+        if expected_values is not None
+        else _meta_ops_from_bundle(original_bundle)
+    )
+    meta_saved = _meta_ops_from_bundle(saved_bundle)
+    meta_rep = _compare_meta_ops(meta_expected, meta_saved)
     return {
-        "ok": (not missing and not mismatched) and list_rep["ok"],
+        "ok": (not missing and not mismatched) and list_rep["ok"] and meta_rep["ok"],
         "source": expected_label,
         "checked": len(original),
         "matched": matched,
@@ -1012,9 +1077,14 @@ def compare_patch_values(
         "list_matched": list_rep["matched"],
         "list_missing_count": list_rep["missing_count"],
         "list_extra": list_rep["extra"],
+        "meta_checked": meta_rep["checked"],
+        "meta_matched": meta_rep["matched"],
+        "meta_missing_count": meta_rep["missing_count"],
+        "meta_extra": meta_rep["extra"],
         "missing": missing[:20],
         "mismatched": mismatched[:20],
         "list_missing": list_rep["missing"],
+        "meta_missing": meta_rep["missing"],
     }
 
 
@@ -1097,30 +1167,47 @@ def verify_with_editor_re(
         allow_empty_patch = False
 
     if not skip_offline:
-        db_report = fm27_db_verify.verify_db_patch(abs_fmf, check_db_uids=True, run_simulator=True)
-        rule_report = fm27_rules.test_rules(abs_fmf, run_simulator=True) if has_rules else None
-        offline_ok = bool(db_report["ok"] and (rule_report["ok"] if rule_report is not None else True))
-        if not offline_ok:
-            off_msgs: List[str] = []
-            for err in db_report.get("errors", []):
-                msg = err.get("message") if isinstance(err, dict) else str(err)
-                off_msgs.append(f"[offline-db] {msg}")
-            if rule_report:
-                for err in rule_report.get("errors", []):
+        if inner_ext == ".slf":
+            try:
+                slf_raw = fmf_shortlist.encode_slf(bundle["slf"])
+                aom_raw = dbc_codec.encode_aom(bundle["aom"])
+                offline_ok = (
+                    fmf_shortlist.parse_slf(slf_raw) == bundle["slf"]
+                    and bool(aom_raw)
+                )
+            except Exception as e:
+                return _fail(
+                    f"Offline shortlist verification failed: {e}",
+                    load_ok=False,
+                    test_rules_ok=None,
+                    editor_messages=[f"[offline-shortlist] {e}"],
+                    extra={"mode": "db_only", "offline_ok": False},
+                )
+        else:
+            db_report = fm27_db_verify.verify_db_patch(abs_fmf, check_db_uids=True, run_simulator=True)
+            rule_report = fm27_rules.test_rules(abs_fmf, run_simulator=True) if has_rules else None
+            offline_ok = bool(db_report["ok"] and (rule_report["ok"] if rule_report is not None else True))
+            if not offline_ok:
+                off_msgs: List[str] = []
+                for err in db_report.get("errors", []):
                     msg = err.get("message") if isinstance(err, dict) else str(err)
-                    off_msgs.append(f"[offline-rules] {msg}")
-            return _fail(
-                "Offline verification failed; Editor 27 was not launched.",
-                load_ok=False,
-                test_rules_ok=False if has_rules else None,
-                editor_messages=off_msgs,
-                extra={
-                    "mode": "rules" if has_rules else "db_only",
-                    "offline_ok": False,
-                    "db_report": db_report,
-                    "rule_report": rule_report,
-                },
-            )
+                    off_msgs.append(f"[offline-db] {msg}")
+                if rule_report:
+                    for err in rule_report.get("errors", []):
+                        msg = err.get("message") if isinstance(err, dict) else str(err)
+                        off_msgs.append(f"[offline-rules] {msg}")
+                return _fail(
+                    "Offline verification failed; Editor 27 was not launched.",
+                    load_ok=False,
+                    test_rules_ok=False if has_rules else None,
+                    editor_messages=off_msgs,
+                    extra={
+                        "mode": "rules" if has_rules else "db_only",
+                        "offline_ok": False,
+                        "db_report": db_report,
+                        "rule_report": rule_report,
+                    },
+                )
 
     # 2. Locate Editor 27 & guard running processes.
     paths = fm27_db_index.detect_fm27_paths()

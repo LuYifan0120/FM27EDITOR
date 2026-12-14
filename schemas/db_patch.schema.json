@@ -204,7 +204,7 @@
         "type": "object",
         "required": ["field"],
         "properties": {
-          "table": { "type": "string", "description": "可选表名（Person/Club/Competition/Nation/National Team/City/Stadium/Award），按实体键自动推断" },
+          "table": { "type": "string", "description": "可选表名（支持全部 22 张官方表：Person/Club/Competition/Nation/National Team/City/Stadium/Award/Continent/Injury/Media Source/Language/Derby/Region/Stage Name/Team/Weather/Description/Currency/Local Region/Agreement），按实体键自动推断" },
           "uid": { "type": "integer", "description": "直接指定数据库 UID" },
           "db_id": { "type": "integer", "description": "可选 db_id，默认等于 uid" },
           "player": { "type": ["string", "integer"], "description": "球员中英文名或 UID" },
@@ -217,6 +217,20 @@
           "city": { "type": ["string", "integer"], "description": "城市中英文名或 UID" },
           "stadium": { "type": ["string", "integer"], "description": "球场中英文名或 UID" },
           "award": { "type": ["string", "integer"], "description": "奖项中英文名或 UID" },
+          "continent": { "type": "integer" },
+          "injury": { "type": "integer" },
+          "media_source": { "type": "integer" },
+          "language": { "type": "integer" },
+          "national_team": { "type": ["string", "integer"] },
+          "derby": { "type": "integer" },
+          "region": { "type": "integer" },
+          "stage_name": { "type": "integer" },
+          "team": { "type": "integer" },
+          "weather": { "type": "integer" },
+          "description": { "type": "integer" },
+          "currency": { "type": "integer" },
+          "local_region": { "type": "integer" },
+          "agreement": { "type": "integer" },
           "field": { "type": "string", "description": "4 字节官方 FourCC 字段码（如 PCAB/PPAB/PDfn/Crep/Ccba/Ctlv/Scpy），可用 fm27.py schema 查询" },
           "value": { "description": "新值（整数/浮点/布尔/字符串/null）" },
           "value_type": { "type": "string", "enum": ["int", "u8", "u16", "i32", "float", "bool", "string", "date", "color", "null"] },
@@ -545,9 +559,13 @@
           "uid": { "type": "integer" },
           "player": { "type": ["string", "integer"] },
           "person": { "type": ["string", "integer"] },
+          "staff": { "type": ["string", "integer"] },
           "club": { "type": ["string", "integer"] },
           "comp": { "type": ["string", "integer"] },
-          "stadium": { "type": ["string", "integer"] }
+          "stadium": { "type": ["string", "integer"] },
+          "city": { "type": ["string", "integer"] },
+          "award": { "type": ["string", "integer"] },
+          "nation": { "type": ["string", "integer"] }
         }
       }
     }

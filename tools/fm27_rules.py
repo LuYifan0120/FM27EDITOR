@@ -24,6 +24,7 @@ import fm27_db_index
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RULE_SCHEMA_JSON = os.path.join(REPO_ROOT, "work", "schema", "fm27_rules_schema.json")
+RULE_UI_EXTRACTED_MAP_JSON = os.path.join(REPO_ROOT, "work", "schema", "ui_field_tag_map.json")
 
 
 def _resolve_rule_xml_root() -> str:
@@ -767,12 +768,13 @@ def _rule_ui_tag_map() -> dict:
     if _RULE_UI_TAG_MAP is None:
         m = {}
         here = os.path.dirname(os.path.abspath(__file__))
-        repo = os.path.dirname(here)
+        # Load optional extracted ui_field_tag_map.json first so the curated repo
+        # fm27_rule_field_map.json always takes precedence on ambiguous labels.
         for p in (
+            RULE_UI_EXTRACTED_MAP_JSON,
             os.path.join(here, "fm27_rule_field_map.json"),
-            os.path.join(repo, "work", "schema", "ui_field_tag_map.json"),
         ):
-            if not os.path.isfile(p):
+            if not p or not os.path.isfile(p):
                 continue
             try:
                 with open(p, "r", encoding="utf-8") as f:
@@ -794,6 +796,13 @@ def resolve_rule_field(name: str):
         raise ValueError("Rule field must be a 4-char DBC tag or a known official UI field name.")
     fields = _rule_schema_fields()
     mapping = _rule_ui_tag_map()
+    # Known 4-char DBC tags take precedence so extracted UI aliases (e.g. 'high' -> 'hgrk')
+    # never hijack an explicit FourCC tag.
+    if len(name) == 4:
+        if name in fields:
+            return name, fields[name]
+        if name in _BUILTIN_RULE_FIELDS and (name not in mapping or mapping[name] != name):
+            return name, _BUILTIN_RULE_FIELDS[name]
     if name in mapping:
         tag = mapping[name]
         info = fields.get(name) or fields.get(tag)
@@ -803,13 +812,10 @@ def resolve_rule_field(name: str):
                 info["code"] = name
                 info["type"] = _BUILTIN_RULE_UI_FIELD_TYPES[name]
         return tag, info
-    if len(name) == 4 and name in fields:
-        return name, fields[name]
     if len(name) == 4:
         for ui, tag in mapping.items():
             if tag == name:
                 return name, (fields.get(ui) or _BUILTIN_RULE_FIELDS.get(tag) or {})
-    # Fallback to builtin fields if schema fields are empty
     if len(name) == 4 and name in _BUILTIN_RULE_FIELDS:
         return name, _BUILTIN_RULE_FIELDS[name]
     raise ValueError(

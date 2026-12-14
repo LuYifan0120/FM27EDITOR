@@ -305,6 +305,66 @@ class ShortlistReVerifyTests(unittest.TestCase):
             offline_db.assert_not_called()
             offline_rules.assert_not_called()
 
+    def test_offline_enabled_shortlist_reaches_mocked_frida_load(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = os.path.join(td, "source.fmf")
+            editor_exe = os.path.join(td, "editor.exe")
+            write_shortlist_fmf(source)
+            with open(editor_exe, "wb") as f:
+                f.write(b"mock executable; never launched")
+
+            payload = {
+                "event": "re_verify_done",
+                "on_lodc_ret": 1,
+                "load_succeeded": True,
+                "db_changes": 0,
+                "has_rules_in_editor": False,
+                "division_count": 0,
+                "test_branch": "skipped",
+                "test_call_ret": 0,
+                "tester_err_vec_count": 0,
+                "load_modal_boxes": [],
+                "test_modal_boxes": [],
+                "rule_test_errors": [],
+                "save_ret": 0,
+                "save_error": "",
+            }
+
+            with (
+                mock.patch.object(fm27_editor_re_verify, "_require_windows", return_value=None),
+                mock.patch.dict(sys.modules, {"frida": mock.Mock()}),
+                mock.patch.object(
+                    fm27_editor_re_verify.fm27_db_index,
+                    "detect_fm27_paths",
+                    return_value={"editor_exe": editor_exe, "editor_root": td},
+                ),
+                mock.patch.object(
+                    fm27_editor_re_verify.fm27_editor_verify,
+                    "check_fm_processes",
+                    return_value={"fm27_running": False, "editor_running": False},
+                ),
+                mock.patch.object(fm27_editor_re_verify, "_editor_appdata_dir", return_value=None),
+                mock.patch.object(
+                    fm27_editor_re_verify.fm27_db_verify,
+                    "verify_db_patch",
+                    side_effect=AssertionError("shortlist must not run DBC verifier"),
+                ),
+                mock.patch.object(
+                    fm27_editor_re_verify,
+                    "_run_editor_frida_once",
+                    return_value=(payload, 0, False),
+                ) as frida_run,
+            ):
+                result = fm27_editor_re_verify.verify_with_editor_re(
+                    source,
+                    run_rules_test=False,
+                    skip_offline=False,
+                )
+
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(result["offline_ok"])
+            self.assertEqual(frida_run.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

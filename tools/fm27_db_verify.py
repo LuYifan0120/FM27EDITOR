@@ -16,6 +16,7 @@ structural, type, range, lifecycle, and live-UID verification as league rules:
 import datetime
 import os
 import sqlite3
+import struct
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import dbc_codec
@@ -42,6 +43,7 @@ _DTTY_TO_SQLITE_KIND = {
 
 _REF_TAG_TO_SQLITE_KIND = {
     "Ttea": "club",
+    "Cclu": "club",
     "Nnat": "nation",
     "comp": "comp",
     "city": "city",
@@ -263,21 +265,22 @@ def verify_db_patch(
                     )
 
             # 4-6. Check catalog compatibility (dtty, binary type, ref tags, value bounds)
-            finfo = fm27_db_catalog.get_field_info(prty)
+            finfo = fm27_db_catalog.get_field_info(prty, dtty=dtty)
             if finfo is None:
+                valid_dttys = fm27_db_catalog.get_field_dttys(prty)
+                if valid_dttys:
+                    first_info = fm27_db_catalog.get_field_info(prty, dtty=valid_dttys[0])
+                    _err(
+                        f"{scope}({prty})",
+                        f"表类型不匹配：字段 {prty} ({first_info['name']}) 属于 dtty={list(valid_dttys)} ({first_info['entity']})，实际写入 dtty={dtty}",
+                    )
+                    continue
                 suggestion = fm27_db_catalog.suggest_fourcc(prty)
                 if suggestion:
                     _err(f"{scope}({prty})", f"FourCC 大小写错误：{prty!r}，官方应为 {suggestion!r}")
                 continue
 
             catalog_checked_count += 1
-            expected_dtty = finfo["dtty"]
-            if dtty != expected_dtty:
-                _err(
-                    f"{scope}({prty})",
-                    f"表类型不匹配：字段 {prty} ({finfo['name']}) 属于 dtty={expected_dtty} ({finfo['entity']})，实际写入 dtty={dtty}",
-                )
-
             ftype = finfo["type"]
 
             # 8. List operation verification
@@ -325,7 +328,8 @@ def verify_db_patch(
             # Reference fields (ref:club, ref:nation, ...)
             if ftype.startswith("ref:"):
                 ref_kind = ftype.split(":", 1)[1]
-                expected_tag, _lk, _td = fm27_db_catalog.REF_TARGET_META[ref_kind]
+                expected_tag, lk, _td = fm27_db_catalog.REF_TARGET_META[ref_kind]
+                allowed_tags = ("Ttea", "Cclu") if expected_tag == "Ttea" else expected_tag
                 if nw_t == dbc_codec.TYPE_NULL:
                     if not finfo.get("nullable"):
                         _warn(f"{scope}({prty})", f"字段 {prty} 写入了 null，请确认是否意图清空引用")
@@ -335,7 +339,10 @@ def verify_db_patch(
                         f"引用字段 {prty} ({ftype}) 必须编码为 TYPE_RECORD({expected_tag})，实际类型 0x{nw_t:02x}",
                     )
                 else:
-                    if _check_ref_record(nw_v, expected_tag, f"{scope}({prty})", uid_checker, created_records, _err):
+                    if _check_ref_record(
+                        nw_v, allowed_tags, f"{scope}({prty})", uid_checker, created_records, _err,
+                        check_sqlite=(lk is not None),
+                    ):
                         uid_checked_count += 1
             elif ftype == "date":
                 if nw_t != dbc_codec.TYPE_DATE or not _valid_iso_date(nw_v):
@@ -351,6 +358,22 @@ def verify_db_patch(
             elif ftype == "string":
                 if nw_t != dbc_codec.TYPE_STRING:
                     _err(f"{scope}({prty})", f"字符串字段 {prty} 必须为 TYPE_STRING，实际 type=0x{nw_t:02x}")
+            elif ftype == "float":
+                ok_f = (
+                    (nw_t in (dbc_codec.TYPE_F32, dbc_codec.TYPE_F64) and isinstance(nw_v, (int, float)) and not isinstance(nw_v, bool))
+                    or (nw_t == dbc_codec.TYPE_COLOR and isinstance(nw_v, str) and len(nw_v) == 8)
+                )
+                if not ok_f:
+                    _err(f"{scope}({prty})", f"浮点字段 {prty} 必须为 F32/F64 编码，实际 type=0x{nw_t:02x}, val={nw_v!r}")
+                else:
+                    if nw_t == dbc_codec.TYPE_COLOR:
+                        b = bytes.fromhex(nw_v)
+                        chk_v = struct.unpack("<f", bytes((b[2], b[1], b[0], b[3])))[0]
+                    else:
+                        chk_v = nw_v
+                    mn, mx = finfo.get("min"), finfo.get("max")
+                    if (mn is not None and chk_v < mn) or (mx is not None and chk_v > mx):
+                        _err(f"{scope}({prty})", f"数值 {chk_v} 超出官方范围 [{mn}..{mx}]")
             elif ftype == "int":
                 if nw_t not in _INT_TYPES or not isinstance(nw_v, int):
                     _err(f"{scope}({prty})", f"整数字段 {prty} 必须为整型编码，实际 type=0x{nw_t:02x}, val={nw_v!r}")
@@ -455,16 +478,19 @@ def _check_color_val(val: Any, scope: str, _err):
 
 def _check_ref_record(
     rec_fields: list,
-    expected_tag: Optional[str],
+    expected_tag: Optional[Any],
     scope: str,
     uid_checker: _UIDChecker,
     created_records: Set[Tuple[int, int]],
     _err,
+    check_sqlite: bool = True,
 ) -> bool:
     rm = _fmap(rec_fields)
-    if expected_tag is not None and expected_tag not in rm:
-        _err(scope, f"引用记录缺少必需子标签 {expected_tag!r}，实际标签 {list(rm.keys())}")
-        return False
+    if expected_tag is not None:
+        tags_ok = (expected_tag,) if isinstance(expected_tag, str) else tuple(expected_tag)
+        if not any(t in rm for t in tags_ok):
+            _err(scope, f"引用记录缺少必需子标签 {tags_ok!r}，实际标签 {list(rm.keys())}")
+            return False
     checked = False
     for tag, skind in _REF_TAG_TO_SQLITE_KIND.items():
         if tag not in rm:
@@ -475,7 +501,7 @@ def _check_ref_record(
             continue
         ref_uid = pair[1]
         ref_dtty = next((d for k, (t, _lk, d) in fm27_db_catalog.REF_TARGET_META.items() if t == tag), None)
-        if uid_checker.enabled and (ref_dtty, ref_uid) not in created_records:
+        if check_sqlite and uid_checker.enabled and (ref_dtty, ref_uid) not in created_records:
             checked = True
             if not uid_checker.exists(skind, ref_uid):
                 _err(scope, f"引用的 {skind} uid={ref_uid} ({tag}) 不存在于 FM27 数据库中")

@@ -135,9 +135,7 @@ def validate_spec(spec: Any, check_db: bool = False, sqlite_path: str = None) ->
 _TABLE_NAME_TO_DTTY = {
     v.lower(): int(k) for k, v in fm27_schema.BUILTIN_TABLES.items() if k.lstrip("-").isdigit()
 }
-_TABLE_NAME_TO_DTTY.update({
-    "player": 1, "staff": 1, "comp": 25, "national_team": 9,
-})
+_TABLE_NAME_TO_DTTY.update(fm27_schema.ENTITY_TO_DTTY)
 
 
 def _resolve_spec_table_dtty(ed: Dict[str, Any]) -> int:
@@ -149,10 +147,15 @@ def _resolve_spec_table_dtty(ed: Dict[str, Any]) -> int:
         if s.isdigit():
             return int(s)
         return _TABLE_NAME_TO_DTTY.get(s, -1)
-    for k, dtty in [
+    for k, dtty in (
         ("player", 1), ("person", 1), ("staff", 1),
-        ("club", 3), ("comp", 25), ("city", 2), ("stadium", 21), ("award", 0),
-    ]:
+        ("award", 0), ("city", 2), ("club", 3), ("continent", 5),
+        ("injury", 6), ("media_source", 7), ("language", 8),
+        ("national_team", 9), ("derby", 18), ("region", 19),
+        ("stadium", 21), ("stage_name", 23), ("team", 24),
+        ("comp", 25), ("weather", 27), ("description", 35),
+        ("currency", 41), ("local_region", 47), ("agreement", 56),
+    ):
         if k in ed:
             return dtty
     if "nation" in ed:
@@ -420,7 +423,11 @@ def _validate_db_sections(spec: Dict[str, Any], _err, _warn, use_db: bool = Fals
                 if not (len(tr_s) == 4 and tr_s.startswith("PM")) and tr_s.lower() not in dbc_codec.PatchBuilder._TRAIT_ALIAS:
                     _err(f"{p}.{tkey}[{ti}]", f"Unknown player trait {tr!r}")
 
-    entity_keys = ("uid", "player", "person", "staff", "club", "nation", "comp", "city", "stadium", "award")
+    entity_keys = (
+        "uid", "player", "person", "staff", "club", "nation", "comp", "city", "stadium", "award",
+        "continent", "injury", "media_source", "language", "national_team", "derby", "region",
+        "stage_name", "team", "weather", "description", "currency", "local_region", "agreement",
+    )
     for i, ed in enumerate(spec.get("edits") or []):
         p = f"$.edits[{i}]"
         if not isinstance(ed, dict):
@@ -434,36 +441,45 @@ def _validate_db_sections(spec: Dict[str, Any], _err, _warn, use_db: bool = Fals
             hint = f" (did you mean {sugg!r}?)" if sugg else ""
             _err(f"{p}.field", f"FourCC 'field' must be a 4-character string, got {fld!r}{hint}")
         else:
-            finfo = fm27_db_catalog.get_field_info(fld)
+            dtty = _resolve_spec_table_dtty(ed)
+            finfo = fm27_db_catalog.get_field_info(fld, dtty=None if dtty == -1 else dtty)
+            check_info = finfo
             if finfo is None:
-                sugg = fm27_db_catalog.suggest_fourcc(fld)
-                if sugg:
-                    _err(f"{p}.field", f"FourCC mismatch {fld!r}; official FM27 FourCC is {sugg!r}")
-                elif fld not in (fm27_schema.load_schema().get("fields") or {}):
-                    _err(f"{p}.field", f"Unknown FourCC {fld!r} (not in official FM27 field schema)")
-            else:
-                dtty = _resolve_spec_table_dtty(ed)
-                if dtty != -1 and dtty != finfo["dtty"]:
-                    exp_name = fm27_schema.BUILTIN_TABLES.get(str(finfo["dtty"]), f"table#{finfo['dtty']}")
+                valid_dttys = fm27_db_catalog.get_field_dttys(fld)
+                if valid_dttys:
+                    first_info = fm27_db_catalog.get_field_info(fld, dtty=valid_dttys[0])
+                    exp_name = "/".join(
+                        fm27_schema.BUILTIN_TABLES.get(str(d), f"table#{d}") for d in valid_dttys
+                    )
                     _err(
                         f"{p}.table",
-                        f"Field {fld!r} ({finfo['name']}) belongs to table {exp_name!r} (dtty={finfo['dtty']}), not dtty={dtty}",
+                        f"Field {fld!r} ({first_info['name']}) belongs to table {exp_name!r} (dtty={list(valid_dttys)}), not dtty={dtty}",
                     )
+                    if len(valid_dttys) == 1:
+                        check_info = first_info
+                else:
+                    sugg = fm27_db_catalog.suggest_fourcc(fld)
+                    if sugg:
+                        _err(f"{p}.field", f"FourCC mismatch {fld!r}; official FM27 FourCC is {sugg!r}")
+                    elif fld not in (fm27_schema.load_schema().get("fields") or {}):
+                        _err(f"{p}.field", f"Unknown FourCC {fld!r} (not in official FM27 field schema)")
+            if check_info is not None:
                 val = ed.get("value")
-                if finfo["type"] == "int" and isinstance(val, int) and not isinstance(val, bool):
-                    mn, mx = finfo.get("min"), finfo.get("max")
+                if check_info["type"] in ("int", "float") and isinstance(val, (int, float)) and not isinstance(val, bool):
+                    mn, mx = check_info.get("min"), check_info.get("max")
                     if (mn is not None and val < mn) or (mx is not None and val > mx):
                         _err(f"{p}.value", f"Value {val} for {fld!r} out of valid FM27 range [{mn}..{mx}]")
-                elif finfo["type"] == "date" and ed.get("date") is None and val is not None:
+                elif check_info["type"] == "date" and ed.get("date") is None and val is not None:
                     if not _is_valid_iso_date(val):
                         _err(f"{p}.value", f"Field {fld!r} expects ISO date YYYY-MM-DD, got {val!r}")
-                elif finfo["type"] == "color" and ed.get("color") is None and val is not None:
+                elif check_info["type"] == "color" and ed.get("color") is None and val is not None:
                     if not (isinstance(val, str) and _HEX_COLOR_RE.match(val.strip())):
                         _err(f"{p}.value", f"Field {fld!r} expects hex color (#RRGGBB or RRGGBBAA), got {val!r}")
-                elif finfo["type"].startswith("ref:") and val is not None:
-                    rk = finfo["type"].split(":", 1)[1]
-                    if rk in ("club", "nation", "comp", "city", "stadium", "award", "person"):
-                        _chk(rk, val, f"{p}.value")
+                elif check_info["type"].startswith("ref:") and val is not None:
+                    rk = check_info["type"].split(":", 1)[1]
+                    meta = fm27_db_catalog.REF_TARGET_META.get(rk)
+                    if meta and meta[1]:
+                        _chk(meta[1], val, f"{p}.value")
         vt = ed.get("value_type", ed.get("type"))
         if vt is not None and not isinstance(vt, int):
             if str(vt).strip().lower() not in _VALID_VALUE_TYPES:
@@ -751,7 +767,7 @@ def _validate_db_sections(spec: Dict[str, Any], _err, _warn, use_db: bool = Fals
             if sk:
                 _chk(sk, rm["uid"], f"{p}.uid")
         else:
-            for rk in ("player", "person", "club", "comp", "stadium"):
+            for rk in ("player", "person", "staff", "club", "comp", "stadium", "city", "award", "nation"):
                 if rk in rm and rm[rk] is not None:
                     _chk(rk, rm[rk], f"{p}.{rk}")
                     break

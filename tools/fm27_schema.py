@@ -18,11 +18,24 @@ BUILTIN_TABLES = {
     "1": "Person",
     "2": "City",
     "3": "Club",
+    "5": "Continent",
+    "6": "Injury",
+    "7": "Media Source",
+    "8": "Language",
     "9": "National Team",
     "10": "Nation",
+    "18": "Derby Name",
+    "19": "Region",
     "21": "Stadium",
+    "23": "Stage Name",
+    "24": "Team",
     "25": "Competition",
+    "27": "Weather",
+    "35": "Description",
+    "41": "Currency",
+    "47": "Local Region",
     "55": "Database (Add/Remove Record)",
+    "56": "Agreement",
 }
 
 
@@ -34,7 +47,10 @@ def has_extracted_xmls(xml_root: str = None) -> bool:
 
 def is_full_schema(schema: dict) -> bool:
     """Return True if `schema` contains extracted Editor 27 XML definitions (beyond built-in catalog)."""
-    return isinstance(schema, dict) and len(schema.get("fields", {})) > len(fm27_db_catalog.BUILTIN_FIELDS) + 50
+    return isinstance(schema, dict) and (
+        bool(schema.get("enums"))
+        or len(schema.get("fields", {})) > len(fm27_db_catalog.BUILTIN_FIELDS) + 50
+    )
 
 
 ENTITY_TO_DTTY = {
@@ -44,18 +60,37 @@ ENTITY_TO_DTTY = {
     "staff": 1,
     "non player": 1,
     "official": 1,
+    "agent": 1,
+    "journalist": 1,
+    "contract": 1,
     "city": 2,
     "club": 3,
     "club b team": 3,
     "club c team": 3,
     "club d team": 3,
     "continent": 5,
+    "injury": 6,
+    "media source": 7,
+    "media_source": 7,
+    "language": 8,
     "national team container": 9,
     "national_team": 9,
     "nation": 10,
+    "derby": 18,
+    "derby name": 18,
+    "region": 19,
     "stadium": 21,
+    "stage name": 23,
+    "stage_name": 23,
+    "team": 24,
     "comp": 25,
     "competition": 25,
+    "weather": 27,
+    "description": 35,
+    "currency": 41,
+    "local region": 47,
+    "local_region": 47,
+    "agreement": 56,
 }
 
 
@@ -197,7 +232,17 @@ def build_schema(xml_root: str = None, out_json: str = SCHEMA_JSON_PATH, write_e
                     cat_el = rec.find("./string[@id='category']")
                 category = _clean_name(cat_el.attrib.get("value", "")) if cat_el is not None else ""
                 min_el = rec.find("./integer[@id='min_value']")
+                if min_el is None:
+                    min_el = rec.find("./real[@id='min_value']")
                 max_el = rec.find("./integer[@id='max_value']")
+                if max_el is None:
+                    max_el = rec.find("./real[@id='max_value']")
+                db_ref_el = rec.find("./flags[@id='database_table_type']")
+                if db_ref_el is None and ftype == "database_record_unique_id":
+                    for fl in rec.iter("flags"):
+                        if fl.attrib.get("id") == "database_table_type":
+                            db_ref_el = fl
+                            break
                 enum_ref_el = rec.find("./flags[@id='enum_id']")
                 inline_enum_el = rec.find("./list[@id='enum_values']")
                 ro_el = rec.find("./boolean[@id='is_read_only']")
@@ -210,18 +255,30 @@ def build_schema(xml_root: str = None, out_json: str = SCHEMA_JSON_PATH, write_e
                     "entity": entity,
                     "top_level": is_top,
                 }
+                if entity in ENTITY_TO_DTTY:
+                    entry["dtty"] = ENTITY_TO_DTTY[entity]
+                if db_ref_el is not None and "value" in db_ref_el.attrib:
+                    entry["ref_table"] = db_ref_el.attrib["value"]
                 if category:
                     entry["category"] = category
                 if min_el is not None and "value" in min_el.attrib:
+                    raw_mn = min_el.attrib["value"]
                     try:
-                        entry["min"] = int(min_el.attrib["value"])
+                        entry["min"] = int(raw_mn)
                     except ValueError:
-                        pass
+                        try:
+                            entry["min"] = float(raw_mn)
+                        except ValueError:
+                            pass
                 if max_el is not None and "value" in max_el.attrib:
+                    raw_mx = max_el.attrib["value"]
                     try:
-                        entry["max"] = int(max_el.attrib["value"])
+                        entry["max"] = int(raw_mx)
                     except ValueError:
-                        pass
+                        try:
+                            entry["max"] = float(raw_mx)
+                        except ValueError:
+                            pass
                 if enum_ref_el is not None and "value" in enum_ref_el.attrib:
                     entry["enum_id"] = enum_ref_el.attrib["value"]
                 if inline_enum_el is not None:
