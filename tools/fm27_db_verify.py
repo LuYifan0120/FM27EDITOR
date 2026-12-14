@@ -291,8 +291,8 @@ def verify_db_patch(
                     continue
                 lm = _fmap(nw_v)
                 lsop = lm.get("lsop", {}).get("value")
-                if lsop not in (0, 1, 2):
-                    _err(f"{scope}({prty})", f"列表操作 lsop={lsop!r} 非法（应为 0/1/2）")
+                if lsop not in (0, 1, 2, 4):
+                    _err(f"{scope}({prty})", f"列表操作 lsop={lsop!r} 非法（应为 0/1/2/4）")
                     continue
                 lkey = (dtty, uid, prty)
                 if lsop == 0:

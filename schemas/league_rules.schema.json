@@ -99,6 +99,8 @@
   },
   "properties": {
     "title": { "type": "string", "description": "规则包标题" },
+    "base_fmf": { "type": "string", "description": "基于已有高级规则 .fmf 克隆并打补丁（配合 advanced_overrides / advanced_comps / DB 变更）" },
+    "from_fmf": { "type": "string", "description": "base_fmf 别名" },
     "author": { "type": "string", "default": "FM27AI" },
     "description": { "type": "string" },
     "edit_date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
@@ -117,11 +119,57 @@
     "discipline": {
       "type": "object",
       "properties": {
+        "name": { "type": "string", "default": "default" },
         "yellow_limit": { "type": "integer", "enum": [2, 3, 4, 5], "default": 5, "description": "累计黄牌停赛阈值（映射官方 DcSq 序列）" },
         "yellow_ban": { "type": "integer", "default": 1 },
-        "red_ban": { "type": "integer", "default": 1 }
+        "yellow_ban_list": { "type": "array", "items": { "type": "integer" } },
+        "red_ban": { "type": "integer", "default": 1 },
+        "red_card_rule": { "type": "integer", "default": 0 },
+        "ban_scope": { "type": "integer", "default": 3 },
+        "serious_red_ban_scope": { "type": "integer", "default": 3 },
+        "suspended_for_serious_red": { "type": "boolean", "default": false },
+        "extra_fields": { "$ref": "#/$defs/extra_fields" }
       }
     },
+    "transfer_rules": {
+      "type": "object",
+      "description": "国家高级转会规则（trrl）",
+      "properties": {
+        "use_bosman_rules": { "type": "boolean", "default": true },
+        "transfer_ban_days": { "type": "integer", "default": 183 },
+        "free_transfers_until_june": { "type": "boolean", "default": false },
+        "work_permit_rule_override": { "type": "boolean", "default": false },
+        "national_transfer_fee_limit": { "type": "boolean", "default": false },
+        "non_eu_players": { "type": "integer", "default": 5 },
+        "loan_players_counted_as_bought": { "type": "integer", "default": 1 },
+        "max_prices": { "type": "array", "items": { "type": "object" } },
+        "extra_fields": { "$ref": "#/$defs/extra_fields" }
+      }
+    },
+    "loan_rules": {
+      "type": "array",
+      "description": "国家高级租借规则（lnrl）",
+      "items": {
+        "type": "object",
+        "properties": {
+          "type": { "type": "integer" },
+          "subtype": { "type": "integer" },
+          "value": { "type": "integer" },
+          "player_type": { "type": "integer" },
+          "expiry_days": { "type": "integer" },
+          "extra_fields": { "$ref": "#/$defs/extra_fields" }
+        }
+      }
+    },
+    "work_permit_rules": {
+      "type": "object",
+      "description": "劳工证规则（wkpm）",
+      "additionalProperties": true
+    },
+    "preseason_preparation_days": { "type": "integer", "minimum": 0 },
+    "preseason_max_days_for_friendlies": { "type": "integer", "minimum": 0 },
+    "late_preseason_preparation_days": { "type": "integer", "minimum": 0 },
+    "start_date_rules": { "type": "array", "items": { "type": "object" } },
     "transfer_windows": {
       "type": "array",
       "items": {
@@ -130,7 +178,13 @@
         "properties": {
           "start": { "type": "string", "pattern": "^\\d{2}-\\d{2}$" },
           "end": { "type": "string", "pattern": "^\\d{2}-\\d{2}$" },
-          "deadline_day": { "type": "boolean", "default": false }
+          "deadline_day": { "type": "boolean", "default": false },
+          "window_type": { "type": "integer", "default": 1 },
+          "min_level": { "type": "integer" },
+          "max_level": { "type": "integer" },
+          "squad_selection_window": { "type": "boolean" },
+          "start_year": { "type": "integer" },
+          "extra_fields": { "$ref": "#/$defs/extra_fields" }
         }
       }
     },
@@ -151,7 +205,9 @@
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean", "default": false },
-        "reserve_type": { "type": "integer", "default": 6, "description": "6=U21 预备队联赛" }
+        "reserve_type": { "type": "integer", "default": 6, "description": "6=U21 预备队联赛" },
+        "non_optional_reserves": { "type": "array", "items": { "type": "integer" } },
+        "leagues": { "type": "array", "items": { "type": "object" } }
       }
     },
     "game_start_dates": {
@@ -261,7 +317,7 @@
           "extra_fields": { "$ref": "#/$defs/extra_fields" },
           "average_points": {
             "type": "object",
-            "description": "AFav 向导高级功能记录（官方编辑器按通用 Record 透传保留，但未由 Test Rules 证明在规则引擎运行时激活）",
+            "description": "AFav 平均积分降级规则（保留向导元数据，并在独立联赛中自动生成 avpt 记录与 type=8 'avgr' 运行时阶段；传 build_stages:false 可仅保留向导标签）",
             "properties": {
               "index": { "type": "integer", "default": 0 },
               "type": { "type": "integer", "enum": [0, 1], "default": 0, "description": "0=Average Points, 1=Summed Points" },
@@ -270,7 +326,7 @@
           },
           "promotion_playoffs": {
             "type": "object",
-            "description": "AFpp 向导高级功能记录（官方编辑器按通用 Record 透传保留，实际附加赛请使用 promotion_playoff_teams / relegation_playoff_places）",
+            "description": "AFpp 升级附加赛规则（保留向导元数据，并在 level>0 独立联赛中自动生成可执行 chpl 附加赛阶段）",
             "properties": {
               "index": { "type": "integer", "default": 0 },
               "end_date": { "type": "string" },
@@ -281,7 +337,7 @@
           },
           "opening_closing": {
             "type": "object",
-            "description": "AFoc 向导高级功能记录（官方编辑器按通用 Record 透传保留，未由 Test Rules 证明在规则引擎运行时激活）",
+            "description": "AFoc 开口/闭口赛季规则（保留向导元数据，并在独立联赛中自动生成 'lge1'->'lge2' 上下半季双阶段）",
             "required": ["comp_1", "comp_2", "start_date", "end_date"],
             "properties": {
               "index": { "type": "integer", "default": 0 },
@@ -293,7 +349,7 @@
           },
           "fixture_schedule_across_groups": {
             "type": "object",
-            "description": "AFgf 向导高级功能记录（官方编辑器按通用 Record 透传保留，未由 Test Rules 证明在规则引擎运行时激活）",
+            "description": "AFgf 跨分组赛程规则（保留向导元数据，并在非拆分独立联赛含 groups 时自动生成 type=2 分组阶段与 gcfp 赛程计划）",
             "properties": {
               "index": { "type": "integer", "default": 0 },
               "number_matches": { "type": "integer", "minimum": 0 },
@@ -438,15 +494,61 @@
     "create_clubs": { "$ref": "db_patch.schema.json#/properties/create_clubs" },
     "create_stadiums": { "$ref": "db_patch.schema.json#/properties/create_stadiums" },
     "remove_records": { "$ref": "db_patch.schema.json#/properties/remove_records" },
-    "advanced_overrides": {
+    "advanced_comps": {
       "type": "array",
-      "description": "Raw official advanced-rule fields injected by 4-char DBC tag at a record path (e.g. path='fles[0]', tag='OvSY').",
+      "description": "任意多阶段高级规则赛事（ftye=1/3，含自定义阶段 stgs: leag/grpu/cup /tems/strq/sche/qurl/rank/ftac/rnds/relr/prmr/przm）",
       "items": {
         "type": "object",
-        "required": ["path", "tag"],
+        "required": ["comp"],
         "properties": {
-          "path": { "type": "string", "description": "Dotted/indexed path to a record, e.g. fles[0] or fles[0].comps[0]" },
-          "tag": { "type": "string", "description": "Official 4-char DBC tag, or a long UI field name resolved via fm27_rule_field_map.json" },
+          "comp": { "type": ["string", "integer"] },
+          "type": { "type": "integer", "default": 1 },
+          "comp_type": { "type": "integer" },
+          "level": { "type": "integer" },
+          "teams": { "type": "integer" },
+          "inactive": { "type": "boolean", "default": false },
+          "child_comp": { "type": "boolean", "default": false },
+          "child_comps": { "type": "array", "items": { "type": ["string", "integer"] } },
+          "stages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "stage_id": { "type": ["string", "integer"] },
+                "index": { "type": "integer" },
+                "type": { "type": "integer", "enum": [0, 1, 2, 3] },
+                "teams": { "type": "integer" },
+                "rounds_count": { "type": "integer" },
+                "team_sources": { "type": "array", "items": { "type": "object" } },
+                "requirements": { "type": "array", "items": { "type": "object" } },
+                "schedule": {},
+                "qualification_rules": { "type": "array", "items": { "type": "object" } },
+                "ranking_rules": { "type": "array", "items": { "type": "object" } },
+                "ranking_level_info": { "type": "array", "items": { "type": "object" } },
+                "stage_fates": { "type": "array", "items": { "type": "object" } },
+                "round_defaults": { "type": "object" },
+                "cup_tie_mapping": { "type": "array", "items": { "type": "object" } },
+                "rounds": { "type": "array", "items": { "type": "object" } },
+                "knockout": { "type": "object" },
+                "prize_money": { "type": "array" },
+                "extra_fields": { "$ref": "#/$defs/extra_fields" }
+              }
+            }
+          },
+          "extra_fields": { "$ref": "#/$defs/extra_fields" }
+        }
+      }
+    },
+    "advanced_overrides": {
+      "type": "array",
+      "description": "Raw official advanced-rule fields injected/modified/removed at dotted/selector paths (e.g. fles[comp=102900].stgs[0].qurl).",
+      "items": {
+        "type": "object",
+        "required": ["path"],
+        "properties": {
+          "path": { "type": "string", "description": "Dotted/selector path, e.g. fles[0], fles[comp=102900].stgs[0]" },
+          "op": { "type": "string", "enum": ["set", "append", "remove", "delete"], "default": "set" },
+          "tag": { "type": "string", "description": "Official 4-char DBC tag or UI field name" },
           "value": {},
           "value_type": { "type": "string", "description": "Optional explicit encoder type: int/bool/string/date/color/real/ref/record/list" },
           "type": { "type": "string", "description": "Alias for value_type" },

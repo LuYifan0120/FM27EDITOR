@@ -55,17 +55,20 @@ UNMAPPED_AMBIGUOUS = {
 
 
 def _sample_value(value_type):
-    if value_type in ("integer", "enum", "multiple_enum", "month", "time", "day_of_week"):
+    if value_type in (
+        "integer", "enum", "multiple_enum", "month", "time", "day_of_week",
+        "year", "short_distance", "attribute", "unique_id", "button", "id",
+    ):
         return 195
     if value_type == "cash":
         return 5_212_500
     if value_type == "boolean":
         return True
-    if value_type == "date":
+    if value_type in ("date", "date_fields", "relative_date", "fixture_date"):
         return "2026-08-01"
-    if value_type == "string":
+    if value_type in ("string", "file", "label", "string_and_sort_order"):
         return "synthetic"
-    if value_type in ("color", "colour"):
+    if value_type in ("color", "colour", "colours_example"):
         return "#FF0000"
     if value_type in ("real", "float", "f32"):
         return 1.5
@@ -175,7 +178,7 @@ class TestRuleFieldCoverage(unittest.TestCase):
 
     def test_every_long_ui_name_and_mapping_tag_encodes_offline(self):
         ui_map = fm27_rules._rule_ui_tag_map()
-        self.assertEqual(len(ui_map), 137)
+        self.assertGreaterEqual(len(ui_map), 2900)
         for name, expected_tag in ui_map.items():
             with self.subTest(name=name, tag=expected_tag):
                 self.assertIn(expected_tag, fm27_rules._BUILTIN_RULE_FIELDS)

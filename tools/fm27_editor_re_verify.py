@@ -1507,6 +1507,95 @@ def _normalize_comp_error_lines(text: Optional[str]) -> List[str]:
     return out
 
 
+_COMP_ON_HOLIDAY_RE = re.compile(r"^Comp ID (\d+),.*\bon holiday\b")
+_FRIENDLY_DATE_RANGE_1900_RE = re.compile(
+    r"^Comp ID (\d+), .*\bFriendly date range for \d{4} .*\(checking [^)]+\)\.\s*Last preseason fixture date is 1/1/1900$"
+)
+
+
+def _extract_fmf_comp_uids(fmf_path: str) -> set:
+    """Return all competition UIDs referenced in an .fmf patch's rules or DB changes."""
+    uids = set()
+    if not fmf_path or not os.path.isfile(fmf_path):
+        return uids
+    try:
+        bundle = dbc_codec.extract_fmf_docs(fmf_path)
+    except Exception:
+        return uids
+    dbc = bundle.get("dbc") or {}
+    meta = dbc.get("meta") or []
+    fles = next((f.get("value") for f in meta if isinstance(f, dict) and f.get("tag") == "fles"), None) or []
+    for item in fles:
+        rec = item.get("value") if isinstance(item, dict) and "tag" not in item else item
+        if not isinstance(rec, list):
+            continue
+        for f in rec:
+            if not isinstance(f, dict):
+                continue
+            if f.get("tag") == "comp" and isinstance(f.get("value"), list):
+                for sub in f["value"]:
+                    if isinstance(sub, dict) and sub.get("type") == dbc_codec.TYPE_UID_PAIR:
+                        v = sub.get("value")
+                        if isinstance(v, list) and v:
+                            uids.add(int(v[-1]))
+            elif f.get("tag") == "chdc" and isinstance(f.get("value"), list):
+                for ch in f["value"]:
+                    crec = ch.get("value") if isinstance(ch, dict) else None
+                    if isinstance(crec, list):
+                        for sub in crec:
+                            if isinstance(sub, dict) and sub.get("type") == dbc_codec.TYPE_UID_PAIR:
+                                v = sub.get("value")
+                                if isinstance(v, list) and v:
+                                    uids.add(int(v[-1]))
+    for ch in dbc.get("changes") or []:
+        if isinstance(ch, dict) and ch.get("dtty") == 25 and ch.get("uid") is not None:
+            uids.add(int(ch["uid"]))
+    return uids
+
+
+def _filter_baseline_thirdparty_holiday_noise(
+    new_lines: List[str],
+    baseline_text: str,
+    patch_comp_uids: set,
+) -> Tuple[List[str], List[str]]:
+    """Filter stochastic baseline comp-error noise whose club/date varies across random seeds.
+
+    Tolerates:
+    1. ``on holiday`` lines on untouched base-DB competitions (not in ``patch_comp_uids``)
+       whose Comp ID already emitted ``on holiday`` in the baseline run.
+    2. ``Friendly date range ... Last preseason fixture date is 1/1/1900`` lines whose
+       Comp ID already emitted the identical ``1/1/1900`` preseason diagnostic in baseline
+       (the engine samples a random club per run via ``(checking <club>)``).
+    """
+    baseline_holiday_cids = set()
+    baseline_friendly_1900_cids = set()
+    for ln in _normalize_comp_error_lines(baseline_text):
+        m = _COMP_ON_HOLIDAY_RE.match(ln)
+        if m:
+            cid = int(m.group(1))
+            if cid not in patch_comp_uids:
+                baseline_holiday_cids.add(cid)
+            continue
+        fm = _FRIENDLY_DATE_RANGE_1900_RE.match(ln)
+        if fm:
+            baseline_friendly_1900_cids.add(int(fm.group(1)))
+    if not baseline_holiday_cids and not baseline_friendly_1900_cids:
+        return ([], list(new_lines))
+    extra_noise: List[str] = []
+    remaining: List[str] = []
+    for ln in new_lines:
+        m = _COMP_ON_HOLIDAY_RE.match(ln)
+        if m and int(m.group(1)) in baseline_holiday_cids:
+            extra_noise.append(ln)
+            continue
+        fm = _FRIENDLY_DATE_RANGE_1900_RE.match(ln)
+        if fm and int(fm.group(1)) in baseline_friendly_1900_cids:
+            extra_noise.append(ln)
+            continue
+        remaining.append(ln)
+    return (extra_noise, remaining)
+
+
 def _diff_comp_error_lines(baseline_text: str, actual_text: str) -> Tuple[List[str], List[str]]:
     """Multiset-diff comp error lines between a baseline run and an actual run.
 
@@ -1644,7 +1733,13 @@ def verify_with_baseline_diff(
         result["baseline_diff"] = _diff_block(baseline_norm, [], False)
         return result
 
-    _noise_lines, new_lines = _diff_comp_error_lines(baseline_result["comp_errors_raw"], actual_raw)
+    noise_lines, new_lines = _diff_comp_error_lines(baseline_result["comp_errors_raw"], actual_raw)
+    patch_cids = _extract_fmf_comp_uids(fmf_path)
+    extra_noise, new_lines = _filter_baseline_thirdparty_holiday_noise(
+        new_lines, baseline_result["comp_errors_raw"], patch_cids
+    )
+    if extra_noise:
+        noise_lines = list(noise_lines) + extra_noise
     value_report = actual_result.get("value_report")
     values_ok = value_report.get("ok") if isinstance(value_report, dict) else True
     clean_apart_from_noise = bool(
@@ -1669,7 +1764,7 @@ def verify_with_baseline_diff(
             result.setdefault(
                 "error", "Official Editor 27 verification failed (see baseline_diff and editor_messages)."
             )
-    result["baseline_diff"] = _diff_block(baseline_norm, new_lines, result.get("ok"))
+    result["baseline_diff"] = _diff_block(noise_lines if extra_noise else baseline_norm, new_lines, result.get("ok"))
     return result
 
 

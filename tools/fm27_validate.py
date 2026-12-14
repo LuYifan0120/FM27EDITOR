@@ -48,13 +48,21 @@ def detect_spec_kind(spec: Dict[str, Any]) -> str:
     return "rules" if any(k in spec for k in _RULES_KEYS) else "db_patch"
 
 
+_SCHEMA_KEYS_CACHE: Dict[str, set] = {}
+
+
 def _load_schema_keys(filename: str) -> set:
+    if filename in _SCHEMA_KEYS_CACHE:
+        return _SCHEMA_KEYS_CACHE[filename]
     path = os.path.join(SCHEMAS_DIR, filename)
     if not os.path.isfile(path):
-        return set()
+        _SCHEMA_KEYS_CACHE[filename] = set()
+        return _SCHEMA_KEYS_CACHE[filename]
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
-    return set(data.get("properties", {}).keys())
+    keys = set(data.get("properties", {}).keys())
+    _SCHEMA_KEYS_CACHE[filename] = keys
+    return keys
 
 
 def _is_valid_iso_date(val: Any) -> bool:
@@ -122,7 +130,7 @@ def validate_spec(spec: Any, check_db: bool = False, sqlite_path: str = None) ->
 
     # Validate rules sections when kind == "rules"
     if kind == "rules":
-        _validate_rules_sections(spec, _err, _warn)
+        _validate_rules_sections(spec, _err, _warn, use_db=use_db, sqlite_path=sp)
 
     return {
         "ok": len(errors) == 0,
@@ -773,11 +781,15 @@ def _validate_db_sections(spec: Dict[str, Any], _err, _warn, use_db: bool = Fals
                     break
 
 
-def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
+def _validate_rules_sections(spec: Dict[str, Any], _err, _warn, use_db: bool = False, sqlite_path: str = ""):
     scope = spec.get("scope", "nation")
     if scope not in ("nation", "continent", "international"):
         _err("$.scope", f"Invalid scope {scope!r}; expected 'nation', 'continent', or 'international'")
         return
+
+    seen_ambiguous = set()
+    def _chk_rule_ref(kind: str, val: Any, path: str):
+        _check_entity_ref(kind, val, path, _err, _warn, use_db, sqlite_path, seen_ambiguous=seen_ambiguous)
 
     if scope == "nation" and "tournaments" in spec and "nation" not in spec:
         scope = "continent" if spec.get("continent") is not None else "international"
@@ -817,9 +829,18 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
                     else:
                         _err(p, f"Date range start ({rng['start']}) is after end ({rng['end']})")
 
+    has_base_fmf = bool(spec.get("base_fmf") or spec.get("from_fmf"))
+    if has_base_fmf:
+        base_raw = spec.get("base_fmf") or spec.get("from_fmf")
+        base_cand = base_raw if os.path.isabs(base_raw) else os.path.join(REPO_ROOT, base_raw)
+        if not os.path.isfile(base_cand):
+            _err("$.base_fmf", f"base_fmf file not found: {base_raw!r}")
+
     if scope == "nation":
-        if spec.get("nation") is None:
+        if spec.get("nation") is None and not has_base_fmf:
             _err("$.nation", "Nation rules (scope='nation') require 'nation' name or UID")
+        elif spec.get("nation") is not None:
+            _chk_rule_ref("nation", spec["nation"], "$.nation")
         divs = spec.get("divisions") or []
         by_level: Dict[int, List[Dict[str, Any]]] = {}
         for i, d in enumerate(divs):
@@ -829,6 +850,10 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
                 continue
             if "comp" not in d:
                 _err(f"{p}.comp", "Division requires 'comp'")
+            else:
+                _chk_rule_ref("comp", d["comp"], f"{p}.comp")
+            if d.get("lower_comp") is not None:
+                _chk_rule_ref("comp", d["lower_comp"], f"{p}.lower_comp")
             lvl = d.get("level")
             if not isinstance(lvl, int) or lvl < 0:
                 _err(f"{p}.level", f"Division level must be an integer >= 0, got {lvl!r}")
@@ -933,10 +958,29 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
                         for k in ("group_index", "other_group_index", "number_teams", "number_rounds"):
                             if not isinstance(g.get(k, 0), int) or g.get(k, 0) < 0:
                                 _err(f"{gp}.{k}", "must be an integer >= 0")
+                    if (
+                        fg.get("groups") and fg.get("build_stages", True)
+                        and not d.get("split_groups") and not d.get("sub_divisions")
+                        and not d.get("promotion_playoff_teams") and not d.get("relegation_playoff_places")
+                        and not d.get("opening_closing")
+                    ):
+                        max_gid = max(
+                            [int(g.get("group_index", 0)) for g in fg["groups"]]
+                            + [int(g.get("other_group_index", 0)) for g in fg["groups"]]
+                        )
+                        ngps = max(2, int(fg.get("num_groups", max_gid + 1)))
+                        if isinstance(d.get("promotion_places"), int) and d["promotion_places"] > 0 and (d["promotion_places"] % ngps) != 0:
+                            _err(f"{p}.promotion_places", f"Group stage ({ngps} groups) requires promotion_places to be divisible by {ngps}")
+                        if isinstance(d.get("relegation_places"), int) and d["relegation_places"] > 0 and d.get("lower_comp") and (d["relegation_places"] % ngps) != 0:
+                            _err(f"{p}.relegation_places", f"Group stage ({ngps} groups) requires relegation_places to be divisible by {ngps}")
             if d.get("sub_divisions"):
                 for si, sd in enumerate(d["sub_divisions"]):
                     if not isinstance(sd, dict) or "comp" not in sd:
                         _err(f"{p}.sub_divisions[{si}]", "Sub-division requires 'comp'")
+                    else:
+                        _chk_rule_ref("comp", sd["comp"], f"{p}.sub_divisions[{si}].comp")
+                        if sd.get("lower_comp") is not None:
+                            _chk_rule_ref("comp", sd["lower_comp"], f"{p}.sub_divisions[{si}].lower_comp")
 
         # Pre-build pyramid promotion/relegation conservation check
         ordered_levels = sorted(by_level.keys())
@@ -954,7 +998,12 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
                     pro_up += sum(int(sd.get("promotion_places", 0)) for sd in d["sub_divisions"])
                 else:
                     pro_up += int(d.get("promotion_places", 0))
-                    if int(d.get("promotion_playoff_teams", 0)) >= 2:
+                    if int(d.get("promotion_playoff_teams", 0)) >= 2 or (
+                        isinstance(d.get("promotion_playoffs"), dict)
+                        and isinstance(d.get("level"), int) and d["level"] > 0
+                        and not d.get("sub_divisions")
+                        and not d.get("split_groups")
+                    ):
                         pro_up += 1
             if rel_down != pro_up:
                 _err(
@@ -973,6 +1022,7 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
             if not isinstance(c, dict) or "comp" not in c:
                 _err(p, "Cup entry requires 'comp'")
                 continue
+            _chk_rule_ref("comp", c["comp"], f"{p}.comp")
             er_list = c.get("entry_rounds") or []
             if er_list:
                 alive = 0
@@ -1028,6 +1078,7 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
             if not isinstance(t, dict) or "comp" not in t:
                 _err(p, "Tournament entry requires 'comp'")
                 continue
+            _chk_rule_ref("comp", t["comp"], f"{p}.comp")
             teams = t.get("teams", 32)
             groups = t.get("groups", 8)
             fmt = str(t.get("format", "auto")).strip().lower()
@@ -1061,16 +1112,30 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
         if not isinstance(o, dict):
             _err(p, "must be an object")
             return
-        if "tag" not in o and len(o) == 1:
+        if "tag" not in o and "op" not in o and len(o) == 1:
             k, v = next(iter(o.items()))
             o = {"tag": k, "value": v}
+        op = str(o.get("op", "set")).strip().lower()
+        if op not in ("set", "append", "remove", "delete"):
+            _err(f"{p}.op", f"Invalid op {op!r}; expected 'set', 'append', 'remove', or 'delete'")
+            return
         if require_path:
             path = o.get("path")
             if not isinstance(path, str) or not path:
                 _err(f"{p}.path", "must be a non-empty string")
         tag = o.get("tag")
+        if op in ("remove", "delete") and tag is None and require_path:
+            return
+        if op == "append" and tag is None and require_path:
+            return
         if not isinstance(tag, str) or not tag:
             _err(f"{p}.tag", "must be a 4-char DBC tag or a known official UI field name")
+            return
+        if op in ("remove", "delete"):
+            try:
+                fm27_rules.resolve_rule_field(tag)
+            except Exception as e:
+                _err(f"{p}.tag", str(e))
             return
         try:
             fm27_rules.encode_raw_rule_field(
@@ -1080,6 +1145,55 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
             )
         except Exception as e:
             _err(p, str(e))
+
+    tr_rules = spec.get("transfer_rules")
+    if tr_rules is not None:
+        if not isinstance(tr_rules, dict):
+            _err("$.transfer_rules", "transfer_rules must be an object")
+        else:
+            for k in ("transfer_ban_days", "non_eu_players", "loan_players_counted_as_bought"):
+                v = tr_rules.get(k)
+                if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v < 0):
+                    _err(f"$.transfer_rules.{k}", f"must be a non-negative integer, got {v!r}")
+            for j, o in enumerate(tr_rules.get("extra_fields", []) or []):
+                _check_raw_override(o, f"$.transfer_rules.extra_fields[{j}]", require_path=False)
+
+    ln_rules = spec.get("loan_rules")
+    if ln_rules is not None:
+        if not isinstance(ln_rules, list):
+            _err("$.loan_rules", "loan_rules must be an array of rule objects")
+        else:
+            for li, lr in enumerate(ln_rules):
+                lp = f"$.loan_rules[{li}]"
+                if not isinstance(lr, dict):
+                    _err(lp, "loan_rules item must be an object")
+                    continue
+                for j, o in enumerate(lr.get("extra_fields", []) or []):
+                    _check_raw_override(o, f"{lp}.extra_fields[{j}]", require_path=False)
+
+    for aci, ac in enumerate(spec.get("advanced_comps", []) or []):
+        ap = f"$.advanced_comps[{aci}]"
+        if not isinstance(ac, dict) or (ac.get("comp") is None and ac.get("comp_uid") is None):
+            _err(ap, "advanced_comps item must be an object with 'comp'")
+            continue
+        stgs = ac.get("stages") or []
+        valid_stage_indices = {int(s.get("index", si)) for si, s in enumerate(stgs) if isinstance(s, dict)}
+        for si, stg in enumerate(stgs):
+            sp = f"{ap}.stages[{si}]"
+            if not isinstance(stg, dict):
+                _err(sp, "stage must be an object")
+                continue
+            st = stg.get("type")
+            if st is not None and st not in (0, 1, 2, 3, 8):
+                _err(f"{sp}.type", f"stage type must be 0..3 or 8, got {st!r}")
+            for rk in ("requirements", "strq"):
+                for ri, rq in enumerate(stg.get(rk) or []):
+                    if isinstance(rq, dict):
+                        sidx_ref = rq.get("stage_index", rq.get("stgi"))
+                        if isinstance(sidx_ref, int) and sidx_ref not in valid_stage_indices:
+                            _err(f"{sp}.{rk}[{ri}].stage_index", f"unknown stage index {sidx_ref} (valid: {sorted(valid_stage_indices)})")
+            for j, o in enumerate(stg.get("extra_fields", []) or []):
+                _check_raw_override(o, f"{sp}.extra_fields[{j}]", require_path=False)
 
     for i, fr in enumerate(spec.get("fixture_rules", []) or []):
         p = f"$.fixture_rules[{i}]"
@@ -1095,7 +1209,7 @@ def _validate_rules_sections(spec: Dict[str, Any], _err, _warn):
         _check_raw_override(o, f"$.advanced_overrides[{i}]")
     for j, o in enumerate(spec.get("root_extra_fields", []) or []):
         _check_raw_override(o, f"$.root_extra_fields[{j}]", require_path=False)
-    for sec in ("fixture_rules", "divisions", "cups", "super_cups", "tournaments"):
+    for sec in ("fixture_rules", "divisions", "cups", "super_cups", "tournaments", "advanced_comps"):
         for i, ent in enumerate(spec.get(sec, []) or []):
             if not isinstance(ent, dict):
                 continue

@@ -23,7 +23,8 @@
 - **杯赛**：足协杯（各级球队分轮次加入）、两回合、三四名决赛、超级杯。
 - **洲际 / 国际**：36 队瑞士轮联赛阶段（新版欧冠）、小组赛 + 淘汰赛、届间隔、**东道主国家与球场**（`strl` + `hstn`）。
 - **6 套即用预设**：`pyramid`、`relegation_playoff`、`split`、`staggered_cup`、`ucl_swiss`、`world_cup`。
-- **任意官方字段注入**：`advanced_overrides` 按路径写入任意官方 4 字符规则字段，类型 / 枚举按官方 Schema 校验；离线静态类型表覆盖 409 个标签（含补齐的 82 个官方字段），长 UI 名称映射 137 条，`rules-coverage` 区分 `supported` 与 `emitted`。
+- **任意官方字段注入与 100% 规则覆盖**：`tools/fm27_rule_catalog_data.py` 内置 **3,448+ 条**官方规则字段目录（离线+在线通用），`tools/fm27_rule_field_map.json` 映射 **2,971 条** UI 名称（100% 覆盖 80 组规则 XML 的 **1,307/1,307** 长 UI 名），支持枚举名解析与递归 dict/list → TLV 编码；`advanced_overrides` 支持 `[comp=...]`, UI 路径段名及 `op: set|append|remove`。
+- **国家级高级规则、自定义多阶段赛事与模板克隆**：支持国家根级 `transfer_rules`（`trrl`）、`loan_rules`（`lnrl`）、`work_permit_rules`（`wkpm`）、扩展 `discipline`（`dsrl`）、扩展 `reserve_leagues`（`rsvl`/`rsno`）与季前赛 `pspd`/`pmdf`/`Lpsd`；支持 `advanced_comps` 任意多阶段赛制（`leag`/`grpu`/`cup `/子赛事 `ftye=3`），以及 **`base_fmf` 克隆现成 `.fmf` 增量改规则+DB**（新建高级中国规则 `675/675`、克隆改造真实社区印度高级规则 `3,840/3,840` 均获官方 Editor 27 真机全匹配通过）。
 - **结构化财务规格**：支持上座奖金 `attendance_prize_money`、额外电视分成 `extra_tv_money`、洲际补助 `continental_money` 与 MLS 工资帽 / 分配金 / 转会分成 `mls_rules`；官方回写比对 967/967（真机验证）。
 - **官方规则库全解析**：`sicomps/comps.dbc` 1,347/1,347 成员可解析（1,276 个 `competition_tlv`、68 个 `fixtures_fixed25`、3 个 `nation_start_dates_tlv`），`audit_official_comps()` 提供逐成员审计与失败隔离（离线验证）。
 
@@ -164,7 +165,7 @@ python fm27.py import-json dump.json repacked.fmf --mode afe0
 | `tools/fmf_decrypt.py` / `fmf_pack.py` | `.fmf` 容器解析 / 打包（`afe0` / `afe3` / `fmf0` / `fmf3`，AES-128-CTR + zstd），兼容 FM20–FM23 旧布局并支持无修改逐字节重打包 |
 | `tools/fmf_shortlist.py` | Shortlist `.slf` 无损编解码、完整容器 JSON 往返与 CLI / MCP 路由 |
 | `tools/dbc_codec.py` | `.dbc` TLV 与 `details.aom` 无损编解码 + `PatchBuilder` 数据库高层 API，支持旧世代压缩与社区 / FM26 方言 |
-| `tools/fm27_rules.py` | `LeagueRuleBuilder` / `TournamentRuleBuilder`、409 标签离线类型表、结构化财务规格、`advanced_overrides`、规则测试器 |
+| `tools/fm27_rules.py` | `LeagueRuleBuilder` / `TournamentRuleBuilder`、3,448 标签离线目录（`fm27_rule_catalog_data.py` + `fm27_rule_field_map.json`）、国家级高级规则、`advanced_comps`、`base_fmf` 克隆、结构化财务规格、`advanced_overrides` |
 | `tools/fm27_editor_verify.py` | 官方 `sicomps/comps.dbc` 1,347 成员全解析与审计、6 套预设、Editor 27 暂存桥 |
 | `tools/fm27_editor_re_verify.py` | 官方 Editor 27 纯逆向真机验证，支持 DBC / XML / Shortlist `.slf` 载荷与基线差分 |
 | `tools/fm27_db_verify.py` | 11 项数据库补丁语义校验 |
@@ -172,7 +173,7 @@ python fm27.py import-json dump.json repacked.fmf --mode afe0
 | `tools/fm27_db_catalog.py` / `fm27_schema.py` | 22 张官方表完整离线数据库目录（2,035+ `(dtty, code)` 可编辑字段、多表 FourCC 消歧、20 个实机验证引用子标签） / 官方 Schema 提取 |
 | `tools/fm27_db_index.py` | Steam 路径探测 + 离线 SQLite 实体索引 |
 | `tools/fm27_ucl_template.py` | 基于模板的欧冠规则包与宿主国家切换 |
-| `tests/` | 100 项自动化测试（环境依赖项优雅 skip） |
+| `tests/` | 111 项自动化测试（含 100% 规则目录/多阶段/`AFpp`+`AFoc`+`AFav`+`AFgf`/欧洲基线过滤/动态 `mntm`/UID 预检/`base_fmf`/全 22 表 DB 目录等；环境依赖项优雅 skip） |
 
 ## 运行测试
 
@@ -182,8 +183,8 @@ python -W error::ResourceWarning -m unittest discover -s tests -v
 
 ## 已知限制
 
-- **`AFav` / `AFpp` / `AFoc` / `AFgf`**：官方 Editor 27 仅将其作为向导属性原样保存；对照实验（非法 `index`、虚构标签）表明规则引擎未据此执行。需要实际生效的附加赛 / 分组请使用 `promotion_playoff_teams`、`relegation_playoff_places`、`split_groups`。
-- **欧洲国家原库日志**：在官方 `测试规则` 中激活任意欧洲国家时，FM27 原库欧战资格赛（Comp `1301394` / `1301396` / `31051584`）会向 `comp errors.txt` 写入大量第三国球队 `on holiday` 日志，与补丁无关。该噪声随每次测试的随机 seed 改变：同一基线两次运行为 985/988 行，`(comp, team, date)` 三元组仅约 52% 重叠；`--random_seed=N` 与 `--random_seed N` 实验均未固定 seed。因此单次基线差分不能可靠用于欧洲国家，会把随机噪声误判为新增错误。工具仍提供 `activation_baseline_spec` + `--baseline-fmf` 精确多重集差分，供噪声可复现的场景使用；strict 模式（默认）仍要求该文件严格为空。`relegation_playoff` 预设保留中国 `nation=110`。
+- **`AFpp` / `AFoc` / `AFav` / `AFgf`**：全部四项现均已支持在保留向导元数据的同时自动生成官方可执行运行时结构——`AFpp`（`'chpl'` 附加赛）、`AFoc`（`'lge1'`→`'lge2'` 上下半季，真机 `751/751`）、`AFav`（`avpt` 平均积分记录 + `type=8 'avgr'` 阶段）、`AFgf`（`type=2` 分组阶段 + `gcfp` 赛程计划，真机 `461/461`）；同时修复离线检验对动态 `mntm` 与分组阶段 `nrpl × ngps` 的兼容（`FM27 Greece` 离线 0 误报）。
+- **欧洲国家原库日志与 `--baseline-fmf`**：在官方 `测试规则` 中激活欧洲国家时，FM27 原库欧战资格赛（Comp `1301394` / `1301396` / `31051584`）会向 `comp errors.txt` 写入第三方球队 `on holiday` 随机噪声，部分夏季开赛欧洲联赛还会随机抽查球队输出 `Friendly date range ... Last preseason fixture date is 1/1/1900`。启用 `--baseline-fmf` 后，工具会按未修改基线中已出现的 `Comp ID` 过滤这两类跨随机 seed 噪声（绝不过滤补丁自身 `Comp ID` 的 `on holiday` 或其他错误），已通过德国与英格兰真机复验；默认 strict 模式仍要求该文件严格为空。`relegation_playoff` 预设保留中国 `nation=110`。
 - **官方测试 CLI**：`editor.exe -run_fm_test` 只加载基础数据库，不读取 `editor data`，无法测试 `.fmf` 补丁；请使用 `--re-verify`。
 - **真机验证环境**：仅支持 Windows + 本机 Editor 27（已验证 27.2 / Build 2531741）；运行期间不要同时打开 FM27 或 Editor 27。
 - **规则比对语义**：保证所有意图值在官方回写后不丢失且相等；允许官方重排字段或追加默认列表项（计入 `extra_count`）。
