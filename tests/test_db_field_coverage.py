@@ -185,6 +185,19 @@ class TestDBFieldCoverage(unittest.TestCase):
             self.assertTrue(rep["ok"], rep)
             self.assertEqual(rep["matched"], 2)
 
+    def test_title_with_colon_or_slash_writes_safe_dbc_entry_and_inspects(self):
+        title = "2026 Super League: East / West?"
+        pb = dbc_codec.PatchBuilder(title)
+        pb.edit_field("Club", 680, "Crep", value=9000)
+        with tempfile.TemporaryDirectory() as td:
+            out_fmf = os.path.join(td, "colon_title.fmf")
+            pb.write_fmf(out_fmf)
+            stem, ext = fm27_editor_re_verify._inspect_fmf_inner_payload(out_fmf)
+            self.assertEqual(ext, ".dbc")
+            self.assertNotIn(":", stem)
+            self.assertNotIn("/", stem)
+            self.assertTrue(fm27_db_verify.verify_db_patch(out_fmf, check_db_uids=False)["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

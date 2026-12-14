@@ -38,7 +38,7 @@
 
 ## 验证状态（2026-12）
 
-- 自动化测试：**99 项**全部通过（`-W error::ResourceWarning`），覆盖 shortlist、sicomps 特殊布局、旧世代容器、全 22 张数据库表离线目录与规则字段；无论是已初始化（含 `work/` 提取物）还是干净 clone（无 `work/`、无游戏安装）均全量通过，环境依赖项优雅 skip，配有 GitHub Actions CI。
+- 自动化测试：**100 项**全部通过（`-W error::ResourceWarning`），覆盖 shortlist、sicomps 特殊布局、旧世代容器、全 22 张数据库表离线目录与规则字段；无论是已初始化（含 `work/` 提取物）还是干净 clone（无 `work/`、无游戏安装）均全量通过，环境依赖项优雅 skip，配有 GitHub Actions CI。
 - Shortlist `.slf` 已通过官方 Editor 27 `db_only` 真机加载验证；新增结构化财务规格官方回写比对 **967/967**。
 - MCP 可选包安装与 16 个工具注册冒烟通过；未安装 `mcp` 时仍可导入核心纯函数并运行单测。
 - 6 套预设均已通过官方 Editor 27 strict 真机验证（`load_ok` / `test_rules_ok` / 回写字段比对全部通过，输入 SHA-256 不变）：
@@ -172,7 +172,7 @@ python fm27.py import-json dump.json repacked.fmf --mode afe0
 | `tools/fm27_db_catalog.py` / `fm27_schema.py` | 22 张官方表完整离线数据库目录（2,035+ `(dtty, code)` 可编辑字段、多表 FourCC 消歧、20 个实机验证引用子标签） / 官方 Schema 提取 |
 | `tools/fm27_db_index.py` | Steam 路径探测 + 离线 SQLite 实体索引 |
 | `tools/fm27_ucl_template.py` | 基于模板的欧冠规则包与宿主国家切换 |
-| `tests/` | 99 项自动化测试（环境依赖项优雅 skip） |
+| `tests/` | 100 项自动化测试（环境依赖项优雅 skip） |
 
 ## 运行测试
 

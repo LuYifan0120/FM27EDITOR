@@ -448,17 +448,16 @@ def _read_text(path: Optional[str]) -> str:
 
 def _inspect_fmf_inner_payload(fmf_path: str) -> Tuple[str, str]:
     """Return the primary ``.dbc``/``.xml``/``.slf`` stem and extension inside ``fmf_path``."""
-    with tempfile.TemporaryDirectory(prefix="fm27_re_inspect_") as td:
-        with contextlib.redirect_stdout(io.StringIO()):
-            fmf_decrypt.extract_archive(fmf_path, td)
-        for root, _dirs, files in os.walk(td):
-            for fn in sorted(files):
-                rel = os.path.relpath(os.path.join(root, fn), td).replace("\\", "/")
-                if rel.lower().startswith("_data/"):
-                    continue
-                stem, ext = os.path.splitext(fn)
-                if ext.lower() in (".dbc", ".xml", ".slf"):
-                    return stem, ext.lower()
+    info = fmf_decrypt.parse_archive(fmf_path)
+    candidates = []
+    for name_b, ext_b, *_rest in info.get("top_entries", []):
+        stem = name_b.decode("utf-8", "replace")
+        ext = ext_b.decode("utf-8", "replace").lower()
+        if ext in (".dbc", ".xml", ".slf"):
+            candidates.append((stem, ext))
+    if candidates:
+        candidates.sort(key=lambda item: (0 if item[1] == ".dbc" else 1, item[0]))
+        return candidates[0]
     raise ValueError(f"No .dbc, .xml or .slf editor-data payload found inside FMF archive: {fmf_path}")
 
 

@@ -27,7 +27,7 @@ FM27EDITOR 是面向 **Football Manager 27 (FM27)** 的纯 Python 离线 `.fmf` 
 | `tools/fm27_ucl_template.py` | 基于 `rlgr + fles` 模板生成欧冠（UCL）规则包并支持 `--host-package` 宿主国家切换 |
 | `tools/fm27_db_index.py` | Steam 多库自动探测 + 解析本机 `2700_fm` 数据库为离线 SQLite 实体名 → UID 索引 |
 | `examples/` | 已验证的 JSON 规格与成品 `.fmf` 示例 |
-| `tests/` | 全量自动化单元测试套件共 99 项（含 shortlist/sicomps/legacy/全 22 表 DB 目录/规则字段覆盖测试；含或不含 `work/` 提取物均全量通过，环境依赖项优雅 skip） |
+| `tests/` | 全量自动化单元测试套件共 100 项（含 shortlist/sicomps/legacy/全 22 表 DB 目录/规则字段覆盖测试；含或不含 `work/` 提取物均全量通过，环境依赖项优雅 skip） |
 
 ## 1.1 已知限制与已验证边界
 

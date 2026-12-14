@@ -2132,13 +2132,16 @@ class PatchBuilder:
         }
 
     def write_fmf(self, out_path: str, magic: bytes = b"afe.", comp_mode: int = 0) -> dict:
+        import re
         dbc_bytes = encode_dbc(self.build_dbc_doc())
         aom_bytes = encode_aom(self.build_aom_doc())
         title_b = self.title.encode("utf-8")
+        safe_stem = re.sub(r'[<>:"/\\|?*]', "_", self.title).strip(" .") or "patch"
+        dbc_name_b = safe_stem.encode("utf-8")
         now_ts = int(datetime.datetime.now().timestamp())
         fmf_bytes = fmf_pack.build_fmf(
             title=title_b,
-            top_entries=[(title_b, b".dbc", dbc_bytes, now_ts, now_ts)],
+            top_entries=[(dbc_name_b, b".dbc", dbc_bytes, now_ts, now_ts)],
             folder_entries=[(b"_data", [(b"details", b".aom", aom_bytes, now_ts, now_ts)])],
             magic=magic,
             comp_mode=comp_mode,
