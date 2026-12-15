@@ -85,6 +85,12 @@ python fm27.py merge combined.fmf patch_a.fmf patch_b.fmf --title "Combined DB P
 # 对比两个 DB 补丁的字段级语义差异
 python fm27.py diff patch_a.fmf patch_b.fmf
 
+# 精确计算球员（ERCL）与职员（NRCA）推荐当前能力，支持直查实库人物及 .fmf 补丁自动叠加 2700_fm 基础属性
+python fm27.py rca --person "Mbappé"
+python fm27.py rca --pos ST=20 --attr PDfn=17 --attr Ppac=16 --default-attr 13 --ca 140
+python fm27.py rca --staff --role Manager=20 --attr NDja=17 --default-attr 14 --ca 145
+python fm27.py rca --fmf my_patch.fmf
+
 # 构建、校验并直接安装到本机 FM27 editor data/ 目录
 python fm27.py build my_spec.json my_patch.fmf --no-sim --install
 ```

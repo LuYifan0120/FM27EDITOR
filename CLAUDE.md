@@ -8,8 +8,8 @@ FM27EDITOR 是面向 **Football Manager 27 (FM27)** 的纯 Python 离线 `.fmf` 
 
 | 路径 | 职责 |
 | --- | --- |
-| `fm27.py` | 统一 CLI 入口（`doctor` / `init` / `find` / `squad` / `info` / `schema` / `validate` / `build` / `merge` / `diff` / `test` / `official` / `preset` / `inspect` / `export-json` / `import-json`） |
-| `mcp_server.py` | 极薄 MCP Server（16 个 MCP 工具，供无终端纯聊天客户端直接调用；核心逻辑为纯 Python 函数，未装 `mcp` 包也可导入单测） |
+| `fm27.py` | 统一 CLI 入口（`doctor` / `init` / `find` / `squad` / `info` / `schema` / `validate` / `build` / `merge` / `diff` / `test` / `rca` / `official` / `preset` / `inspect` / `export-json` / `import-json`） |
+| `mcp_server.py` | 极薄 MCP Server（17 个 MCP 工具，供无终端纯聊天客户端直接调用；核心逻辑为纯 Python 函数，未装 `mcp` 包也可导入单测） |
 | `skills/fm27-editor/SKILL.md` | 标准 Agent Skill，指导 AI 按 SOP 将自然语言需求编成经过验证的 `.fmf` |
 | `schemas/*.schema.json` | 数据库补丁与联赛/杯赛/洲际/国际规则的机器可读 JSON Schema |
 | `tools/fmf_decrypt.py` | `.fmf` 容器解析与解密（`afe.` 加密 `0x00`/`0x03` 与明文 `fmf.`，保留递归目录树）；兼容 FM20 `legacy-zlib` 与 FM21/FM22/FM23 `legacy-sized-zstd`（u32 帧长前缀多帧），按帧魔数而非不可靠的 `header[6]` 检测；741 个真实旧世代背录文件全解析、全无损（离线验证） |
@@ -25,9 +25,10 @@ FM27EDITOR 是面向 **Football Manager 27 (FM27)** 的纯 Python 离线 `.fmf` 
 | `tools/fm27_db_verify.py` | 11 项数据库补丁语义、跨字段一致性与实库 UID 校验器（接入 `fm27.py build/test/merge` 与 `mcp_server.py`） |
 | `tools/fm27_validate.py` | 零依赖构建前 JSON 规格校验器（检查 Schema 键名、FourCC、表类型、日期/颜色/范围、实库 UID/同名歧义、冬歇期拆分与升降级守恒） |
 | `tools/fm27_ucl_template.py` | 基于 `rlgr + fles` 模板生成欧冠（UCL）规则包并支持 `--host-package` 宿主国家切换 |
-| `tools/fm27_db_index.py` | Steam 多库自动探测 + 解析本机 `2700_fm` 数据库为离线 SQLite 实体名 → UID 索引 |
+| `tools/fm27_rca.py` | FM27 球员 RCA（`ERCL`）与职员 RCA（`NRCA`/`NRCJ`）计算器：基于 `editor.exe` 逆向与 `2700_fm` 15×54 球员权重 / 16×52 职员权重表，105 组官方真机基准向量（球员 60 + 职员 45）+ `people_db.dat` 实库真机还原 100% 精确一致；支持 `--person` 直查实库人物及 `.fmf` 增量补丁自动叠加 `2700_fm` 基础属性，接入 `fm27.py rca` 与 MCP `fm27_calculate_rca` |
+| `tools/fm27_db_index.py` | Steam 多库自动探测 + 解析本机 `2700_fm` 数据库为离线 SQLite 实体名 → UID 索引 + `people_db.dat` 球员/职员基础属性反序列化（`parse_people_record_slice` / `read_db_people_attributes`） |
 | `examples/` | 已验证的 JSON 规格与成品 `.fmf` 示例 |
-| `tests/` | 全量自动化单元测试套件共 111 项（含 100% 规则目录/多阶段/`AFpp`+`AFoc`+`AFav`+`AFgf`/欧洲基线过滤/动态分组 `mntm`/UID 预检/`lsop=4`/`base_fmf`/shortlist/sicomps/legacy/全 22 表 DB 目录/规则字段覆盖测试；含或不含 `work/` 提取物均全量通过，环境依赖项优雅 skip） |
+| `tests/` | 全量自动化单元测试套件共 123 项（含球员/职员 RCA 官方真机对齐与 `people_db.dat` 实库还原叠加/100% 规则目录/多阶段/`AFpp`+`AFoc`+`AFav`+`AFgf`/欧洲基线过滤/动态分组 `mntm`/UID 预检/`lsop=4`/`base_fmf`/shortlist/sicomps/legacy/全 22 表 DB 目录/规则字段覆盖测试；含或不含 `work/` 提取物均全量通过，环境依赖项优雅 skip） |
 
 ## 1.1 已知限制与已验证边界
 

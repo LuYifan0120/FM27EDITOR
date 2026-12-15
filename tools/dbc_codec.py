@@ -1234,6 +1234,45 @@ class PatchBuilder:
         # Explicit user overrides always win
         for k, v in (explicit or {}).items():
             out[k] = v
+
+        # Calibrate generated attributes against exact FM27 ERCL so CA ≈ RCA
+        if pos_map and len(explicit or {}) < 25:
+            try:
+                import fm27_rca
+                pos_idx = max(pos_map.items(), key=lambda kv: kv[1])[0]
+                pid = fm27_rca.resolve_position_index(pos_idx)
+                row_w = fm27_rca.ATTR_WEIGHT_TABLE[pid]
+                editable = [
+                    spec[0] for idx, spec in enumerate(fm27_rca.ATTRIBUTE_SPECS)
+                    if row_w[idx] > 0 and spec[0] not in (explicit or {})
+                    and spec[0] not in ("PDlf", "PDri", "PDcc")
+                    and (arch == "GK" or spec[0] not in cls._ALL_GK_ATTRS)
+                    and spec[0] in out
+                ]
+                for _ in range(18):
+                    cur_rca = fm27_rca.calculate_player_rca(
+                        positions=pos_map, attributes=out, ca=ca_eff, default_attr=10
+                    )["rca"]
+                    diff = ca_eff - cur_rca
+                    if abs(diff) <= 2 or (ca_eff <= 20 and cur_rca <= 20):
+                        break
+                    step = 1 if diff > 0 else -1
+                    # Adjust more attributes per pass when far from target, sorted by weight
+                    ranked = sorted(editable, key=lambda c: row_w[fm27_rca.resolve_attribute_index(c)], reverse=True)
+                    n_step = max(1, min(len(ranked), max(2, abs(diff) // 2)))
+                    changed = False
+                    for code in ranked:
+                        nv = out[code] + step
+                        if 1 <= nv <= 20:
+                            out[code] = nv
+                            changed = True
+                            n_step -= 1
+                            if n_step == 0:
+                                break
+                    if not changed:
+                        break
+            except Exception:
+                pass
         return out
 
     def _emit_list_add_item(self, dtty: int, db_id: int, uid: int, list_tag: str,

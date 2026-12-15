@@ -176,6 +176,10 @@ def detect_fm27_paths() -> dict:
     game_root = game_root or r"C:\Program Files (x86)\Steam\steamapps\common\Football Manager 27"
     editor_root = editor_root or r"C:\Program Files (x86)\Steam\steamapps\common\Football Manager 27 Editor"
     db_dir = os.path.join(game_root, "shared", "data", "database", "db", "2700", "2700_fm")
+    if not os.path.isdir(db_dir):
+        ed_db_dir = os.path.join(editor_root, "shared", "data", "database", "db", "2700", "2700_fm")
+        if os.path.isdir(ed_db_dir):
+            db_dir = ed_db_dir
     return {
         "game_root": game_root,
         "editor_root": editor_root,
@@ -862,6 +866,212 @@ def check_name_resolution(kind: str, name_or_id, sqlite_path: str = DEFAULT_SQLI
         if len(hits) == 1:
             return {"status": "fuzzy_unique", "uid": hits[0]["uid"], "candidates": hits}
         return {"status": "ambiguous", "uid": hits[0]["uid"], "candidates": hits[:3]}
+
+
+_PEOPLE_ANCHOR = b"\xff\xff\xff\xff\xff\xff\xff\xff\x01\x00\x6c\x07"
+_NP_PSTY3_MARKER = b"\xff\xff\xff\xff\xff\xff\xff\x00\x00"
+_BASIC_PEOPLE_CACHE: dict = {}
+
+
+def _is_valid_attr_vec(seq) -> bool:
+    return all(b <= 20 or b >= 252 for b in seq)
+
+
+def parse_people_record_slice(buf: bytes, idx: int, ridx: int, psty: int) -> dict:
+    """Decode Player (69B) and/or NonPlayer (52B + jobs15) fields from ``people_db.dat`` around ``idx``.
+
+    ``idx`` is the byte offset of ``struct.pack('<III', ridx, uid, uid)`` inside ``buf``.
+    Returns ``None`` if the slice does not contain a valid ``psty in (1, 2, 3)`` layout.
+    """
+    if psty not in (1, 2, 3) or idx < 12 or idx + 12 > len(buf):
+        return None
+    pat_ridx = struct.pack("<I", ridx)
+    s0 = max(12, idx - 4096)
+    p_start = None
+    sp = s0
+    while sp < idx - 20:
+        sp = buf.find(pat_ridx, sp, idx - 20)
+        if sp == -1:
+            break
+        if buf[sp - 8:sp - 4] == buf[sp - 4:sp] and buf[sp - 8:sp - 4] != b"\x00\x00\x00\x00" and buf[sp + 4] == psty:
+            p_start = sp
+            break
+        sp += 1
+    if p_start is None:
+        return None
+
+    out: dict = {"ridx": ridx, "psty": psty}
+    if psty in (2, 3):
+        if p_start + 104 > idx:
+            return None
+        pos15 = list(buf[p_start + 35:p_start + 50])
+        atr54 = list(buf[p_start + 50:p_start + 104])
+        if not (_is_valid_attr_vec(pos15) and _is_valid_attr_vec(atr54)):
+            return None
+        ca_p, pa_p = struct.unpack_from("<HH", buf, p_start + 11)
+        out["player"] = {
+            "ca": ca_p,
+            "pa": pa_p,
+            "positions": pos15,
+            "attributes": atr54,
+        }
+
+    if psty in (1, 3):
+        if psty == 1:
+            cn = buf[p_start + 5]
+            off_52 = p_start + 27 + 7 * cn
+            if off_52 + 52 > idx or buf[off_52 - 1] != 12:
+                return None
+            ca_np, pa_np = struct.unpack_from("<HH", buf, off_52 - 14)
+            np52 = list(buf[off_52:off_52 + 52])
+        else:
+            seg_start = p_start + 104
+            seg = buf[seg_start:idx]
+            pos = len(seg)
+            off_np = -1
+            while True:
+                hit = seg.rfind(_NP_PSTY3_MARKER, 0, pos)
+                if hit == -1:
+                    break
+                if hit + 81 <= len(seg) and seg[hit + 28] == 12 and _is_valid_attr_vec(seg[hit + 29:hit + 81]):
+                    off_np = hit
+                    break
+                pos = hit
+            if off_np == -1:
+                return None
+            ca_np, pa_np = struct.unpack_from("<HH", seg, off_np + 15)
+            np52 = list(seg[off_np + 29:off_np + 81])
+        if not _is_valid_attr_vec(np52):
+            return None
+
+        a_off = buf.rfind(_PEOPLE_ANCHOR, max(0, idx - 2500), idx)
+        if (
+            a_off >= 33
+            and buf[a_off - 33] == 1
+            and buf[a_off - 17:a_off - 13] == b"\x00\x00\x00\x00"
+            and all(b <= 20 for b in buf[a_off - 32:a_off - 17])
+        ):
+            jdb = list(buf[a_off - 32:a_off - 17])
+            jobs_16 = jdb[:7] + [0] + jdb[7:15]
+        else:
+            jobs_16 = [0] * 16
+
+        out["non_player"] = {
+            "ca": ca_np,
+            "pa": pa_np,
+            "jobs_16": jobs_16,
+            "attributes": np52,
+        }
+
+    return out
+
+
+def _get_basic_people_lut(db_dir: str) -> dict:
+    bp_path = os.path.join(db_dir, "basic_people_db.dat")
+    mtime = os.path.getmtime(bp_path)
+    cached = _BASIC_PEOPLE_CACHE.get(db_dir)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    rows = _parse_basic_people(db_dir)
+    by_uid = {uid: row for row in rows if (uid := row[1]) > 0}
+    _BASIC_PEOPLE_CACHE[db_dir] = (mtime, by_uid)
+    return by_uid
+
+
+def read_db_people_attributes(uids, db_dir: str = None) -> dict:
+    """Load exact base Player/NonPlayer vectors from ``2700_fm/people_db.dat`` for ``uids``.
+
+    Degrades cleanly to ``{}`` when ``basic_people_db.dat`` or ``people_db.dat`` is absent
+    (e.g., offline CI environments without FM27 installed).
+    """
+    target_uids = sorted({int(u) for u in uids if u is not None})
+    if not target_uids:
+        return {}
+    use_dir = db_dir or DEFAULT_DB_DIR
+    bp_path = os.path.join(use_dir, "basic_people_db.dat")
+    pp_path = os.path.join(use_dir, "people_db.dat")
+    if not (os.path.isfile(bp_path) and os.path.isfile(pp_path)):
+        return {}
+
+    by_uid = _get_basic_people_lut(use_dir)
+    targets = []
+    for u in target_uids:
+        row = by_uid.get(u)
+        if row and row[2] in (1, 2, 3):
+            targets.append(row)
+    if not targets:
+        return {}
+
+    with open(pp_path, "rb") as f:
+        pp_data = f.read()
+    pp_raw = z.ZstdDecompressor().stream_reader(io.BytesIO(pp_data[12:]), read_across_frames=True).read()
+
+    out = {}
+    if len(targets) <= 30:
+        for ridx, uid, psty, nat_uid, club_uid, ca, pa, yr in targets:
+            idx = pp_raw.find(struct.pack("<III", ridx, uid, uid))
+            if idx == -1:
+                continue
+            parsed = parse_people_record_slice(pp_raw, idx, ridx, psty)
+            if parsed:
+                parsed.update({
+                    "uid": uid, "basic_ca": ca, "basic_pa": pa,
+                    "nation_uid": nat_uid, "club_uid": club_uid, "birth_year": yr,
+                })
+                out[uid] = parsed
+        return out
+
+    # Single-pass scan for large batch requests (>30 UIDs)
+    target_by_ridx = {row[0]: row for row in targets}
+    unpack_3i = struct.Struct("<III").unpack_from
+    Z4 = b"\x00\x00\x00\x00"
+    total = len(pp_raw)
+    pos = 0
+    remaining = len(target_by_ridx)
+    while remaining > 0:
+        pos = pp_raw.find(_PEOPLE_ANCHOR, pos)
+        if pos == -1:
+            break
+        cand = pos + 21
+        pos += 12
+        if cand + 19 > total:
+            continue
+        slen = struct.unpack_from("<I", pp_raw, cand + 15)[0]
+        if slen >= 120:
+            continue
+        scan_s = cand + 19 + slen
+        scan_e = min(total - 12, scan_s + 1600)
+        zpos = scan_s
+        while True:
+            zpos = pp_raw.find(Z4, zpos, scan_e)
+            if zpos == -1:
+                break
+            p = zpos + 4
+            while p < scan_e and pp_raw[p] == 0:
+                p += 1
+            hit_row = None
+            hit_idx = -1
+            for q in (p, p - 1, p - 2, p - 3):
+                if q >= zpos + 4 and q + 12 <= total:
+                    rx, dbid, uid = unpack_3i(pp_raw, q)
+                    row = target_by_ridx.get(rx)
+                    if row and dbid == uid and row[1] == uid:
+                        hit_row = row
+                        hit_idx = q
+                        break
+            if hit_row:
+                ridx, uid, psty, nat_uid, club_uid, ca, pa, yr = hit_row
+                parsed = parse_people_record_slice(pp_raw, hit_idx, ridx, psty)
+                if parsed:
+                    parsed.update({
+                        "uid": uid, "basic_ca": ca, "basic_pa": pa,
+                        "nation_uid": nat_uid, "club_uid": club_uid, "birth_year": yr,
+                    })
+                    out[uid] = parsed
+                    remaining -= 1
+                break
+            zpos = p
+    return out
 
 
 def resolve_uid(kind: str, name_or_id, sqlite_path: str = DEFAULT_SQLITE_PATH,

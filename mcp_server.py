@@ -29,6 +29,7 @@ import dbc_codec
 import fm27_db_index
 import fm27_db_verify
 import fm27_editor_verify
+import fm27_rca
 import fm27_rules
 import fm27_schema
 import fm27_validate
@@ -440,6 +441,77 @@ def tool_rule_preset(name: str = None) -> Dict[str, Any]:
         return {"ok": False, "error": str(e)}
 
 
+def tool_calculate_rca(
+    kind: str = "player",
+    person: Optional[Union[int, str]] = None,
+    positions: Optional[Dict[str, int]] = None,
+    attributes: Optional[Dict[str, int]] = None,
+    position: Optional[str] = None,
+    roles: Optional[Dict[str, int]] = None,
+    role: Optional[str] = None,
+    ca: Optional[int] = None,
+    left_foot: Optional[int] = None,
+    right_foot: Optional[int] = None,
+    scale: str = "20",
+    default_attr: int = 1,
+    ignore_missing: bool = False,
+    fmf_path: Optional[str] = None,
+    db_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Calculate exact FM27 Player ERCL or Staff NRCA, best position/role fit, and CA delta.
+
+    Pass ``person`` (EN/ZH name or UID) to evaluate a real player/staff from local ``2700_fm/people_db.dat``
+    (optionally overlaid with ``positions``/``roles``/``attributes``/``ca``), ``fmf_path`` to inspect
+    an ``.fmf`` patch (automatically overlaid on ``2700_fm``), or explicit ``positions``/``roles`` & ``attributes``.
+    """
+    try:
+        if fmf_path:
+            return fm27_rca.calculate_fmf_players_rca(
+                fmf_path,
+                default_attr=default_attr if default_attr != 1 else 10,
+                ignore_missing=ignore_missing,
+                db_dir=db_dir,
+            )
+        if person is not None:
+            ov = {
+                k: v for k, v in {
+                    "positions": positions, "roles": roles, "attributes": attributes,
+                    "ca": ca, "left_foot": left_foot, "right_foot": right_foot,
+                }.items() if v is not None
+            }
+            return fm27_rca.calculate_db_person_rca(
+                person,
+                kind="staff" if (kind == "staff" or roles is not None or role is not None) else "person",
+                position=position,
+                role=role,
+                overrides=ov or None,
+                db_dir=db_dir,
+            )
+        if kind == "staff" or roles is not None or role is not None:
+            return fm27_rca.calculate_staff_rca(
+                roles=roles,
+                attributes=attributes,
+                role=role,
+                ca=ca,
+                scale=scale,
+                default_attr=default_attr,
+                ignore_missing=ignore_missing,
+            )
+        return fm27_rca.calculate_player_rca(
+            positions=positions,
+            attributes=attributes,
+            position=position,
+            ca=ca,
+            left_foot=left_foot,
+            right_foot=right_foot,
+            scale=scale,
+            default_attr=default_attr,
+            ignore_missing=ignore_missing,
+        )
+    except (FileNotFoundError, ValueError) as e:
+        return {"ok": False, "error": str(e)}
+
+
 # ---------------------------------------------------------------------------
 # Optional MCP Server Binding (only imported when launched as an MCP server)
 # ---------------------------------------------------------------------------
@@ -470,6 +542,7 @@ def create_mcp_server():
     mcp.tool(name="fm27_roundtrip_json")(tool_roundtrip_json)
     mcp.tool(name="fm27_official_comp")(tool_official_comp)
     mcp.tool(name="fm27_rule_preset")(tool_rule_preset)
+    mcp.tool(name="fm27_calculate_rca")(tool_calculate_rca)
     return mcp
 
 

@@ -8,6 +8,7 @@ Provides one-stop commands for:
   - `schema`  : Search official FM27 database & league-rule FourCC fields
   - `build`   : Auto-detect DB patch vs League Rules (or combined!) from JSON spec, build, test, and optionally install
   - `test`    : Run integrated 11-point FM27 Rule Tester + container/binary verification on any .fmf
+  - `rca`     : Calculate exact FM27 Player ERCL & Staff NRCA (attributes JSON or .fmf)
   - `inspect` : Human-readable inspection of any .fmf patch (both DB changes and league rules)
 """
 import argparse
@@ -25,6 +26,7 @@ import dbc_codec
 import fm27_db_index
 import fm27_db_verify
 import fm27_editor_verify
+import fm27_rca
 import fm27_rules
 import fm27_schema
 import fm27_validate
@@ -587,6 +589,14 @@ def cmd_import_json(args):
     print(f"Packed {res['out_path']} ({res['fmf_size']}B, dbc={res['dbc_size']}B, aom={res['aom_size']}B)")
 
 
+def cmd_rca(args):
+    res, force_json = fm27_rca.evaluate_cli_args(args)
+    if force_json:
+        _print_json(res)
+    else:
+        print(fm27_rca.format_rca_text(res))
+
+
 def main():
     ap = argparse.ArgumentParser(prog="fm27", description="FM27EDITOR unified offline patch & league-rules CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -695,6 +705,10 @@ def main():
     p_imp.add_argument("out_fmf")
     p_imp.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
 
+    p_rca = fm27_rca.add_rca_cli_arguments(
+        sub.add_parser("rca", help="Calculate exact FM27 Player ERCL / Staff NRCA from attributes JSON or .fmf")
+    )
+
     args = ap.parse_args()
     try:
         {
@@ -715,6 +729,7 @@ def main():
             "validate": cmd_validate,
             "export-json": cmd_export_json,
             "import-json": cmd_import_json,
+            "rca": cmd_rca,
         }[args.cmd](args)
     except (FileNotFoundError, ValueError) as e:
         print(f"fm27: error: {e}", file=sys.stderr)
