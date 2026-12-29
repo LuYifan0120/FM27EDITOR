@@ -49,7 +49,7 @@ import secrets
 import struct
 import sys
 import zlib
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import zstandard as z
 

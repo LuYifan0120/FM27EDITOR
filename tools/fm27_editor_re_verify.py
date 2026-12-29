@@ -51,6 +51,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -519,17 +520,45 @@ def _ensure_pid_terminated(proc: Optional[subprocess.Popen]) -> None:
             pass
 
 
+def _start_window_hider(pid: int) -> Tuple[Optional[threading.Event], Optional[threading.Thread]]:
+    """Hide every top-level window owned by ``pid`` as soon as it appears (headless verification)."""
+    if os.name != "nt":
+        return None, None
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    stop = threading.Event()
+
+    def _poll() -> None:
+        while not stop.is_set():
+            def _cb(hwnd: int, _lparam: int) -> bool:
+                owner = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+                if owner.value == pid and user32.IsWindowVisible(hwnd):
+                    user32.ShowWindow(hwnd, 0)  # SW_HIDE
+                return True
+
+            user32.EnumWindows(enum_proc(_cb), 0)
+            stop.wait(0.05)
+
+    thread = threading.Thread(target=_poll, name="fm27-window-hider", daemon=True)
+    thread.start()
+    return stop, thread
+
+
 def _run_editor_frida_once(
     ed_exe: str,
     agent_js: str,
     timeout: float,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[int], bool]:
-    """Spawn ``editor.exe`` minimized-no-activate, inject ``agent_js``, and return ``(payload, exit_code, timed_out)``."""
+    """Spawn ``editor.exe`` hidden, inject ``agent_js``, and return ``(payload, exit_code, timed_out)``."""
     import frida
 
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    si.wShowWindow = 7  # SW_SHOWMINNOACTIVE: never steals focus
+    si.wShowWindow = 0  # SW_HIDE: run Editor 27 fully headless
 
     state: Dict[str, Any] = {"done": False, "payload": None}
     proc = subprocess.Popen(
@@ -539,6 +568,7 @@ def _run_editor_frida_once(
         stderr=subprocess.DEVNULL,
         startupinfo=si,
     )
+    hide_stop, hide_thread = _start_window_hider(proc.pid)
     session = None
     timed_out = False
     try:
@@ -591,6 +621,10 @@ def _run_editor_frida_once(
         except Exception:
             pass
         _ensure_pid_terminated(proc)
+        if hide_stop is not None:
+            hide_stop.set()
+        if hide_thread is not None:
+            hide_thread.join(timeout=2.0)
 
 
 def _change_key(ch: List[Dict[str, Any]]) -> Tuple[Any, Any, Any]:

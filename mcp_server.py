@@ -17,7 +17,7 @@ import json
 import os
 import shutil
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
