@@ -15,7 +15,11 @@ Used by:
 """
 from typing import Dict, List, Optional, Tuple
 
-from fm27_db_catalog_data import SCHEMA_FIELD_ROWS
+from fm27_db_catalog_data import (
+    DEBUG_ONLY_FIELD_PAIRS,
+    READ_ONLY_FIELD_PAIRS,
+    SCHEMA_FIELD_ROWS,
+)
 
 # Table ID (dtty) -> entity slug used by fm27_schema / fm27_db_index
 DTTY_TO_ENTITY = {
@@ -353,6 +357,10 @@ _ENTRIES = [
 _BY_DTTY_CODE: Dict[Tuple[int, str], dict] = {}
 for _code, _dtty, _kind, _name, _mn, _mx, _cat in SCHEMA_FIELD_ROWS:
     _, _info = _f(_code, _dtty, DTTY_TO_ENTITY.get(_dtty, f"table#{_dtty}"), _kind, _name, mn=_mn, mx=_mx, category=_cat)
+    if (_dtty, _code) in READ_ONLY_FIELD_PAIRS:
+        _info["read_only"] = True
+    if (_dtty, _code) in DEBUG_ONLY_FIELD_PAIRS:
+        _info["debug_only"] = True
     _BY_DTTY_CODE[(_dtty, _code)] = _info
 
 # Curated bilingual entries take precedence over generated schema rows on the same (dtty, code)

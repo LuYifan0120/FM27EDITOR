@@ -337,6 +337,37 @@ class TestRuleFieldCoverage(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 fm27_rules._competition_financial_extras(**kwargs)
 
+    def test_every_official_xml_rule_field_encodes_offline(self):
+        import glob
+        import xml.etree.ElementTree as ET
+        root = fm27_rules.RULE_XML_ROOT
+        if not os.path.isdir(root):
+            self.skipTest("official rule XMLs not extracted locally")
+        seen = {}
+        for path in glob.glob(os.path.join(root, "**", "*.xml"), recursive=True):
+            if "database test" in path:
+                continue
+            tree = ET.parse(path).getroot()
+            for rec in tree.iter("record"):
+                f_el = rec.find("flags[@id='field']")
+                if f_el is None:
+                    continue
+                value = f_el.attrib.get("value")
+                t_el = rec.find("flags[@id='type']")
+                typ = t_el.attrib.get("value", "") if t_el is not None else ""
+                if value and value not in seen:
+                    seen[value] = (typ, os.path.relpath(path, root))
+        self.assertGreater(len(seen), 1000)
+        for value, (typ, src) in seen.items():
+            if not typ:
+                typ = fm27_rules.resolve_rule_field(value)[1].get("type", "integer")
+            with self.subTest(field=value, type=typ, source=src):
+                field = fm27_rules.encode_raw_rule_field(
+                    value, _sample_value(typ), value_type=typ
+                )
+                self.assertIsInstance(field, dict)
+                self.assertEqual(len(field["tag"]), 4)
+
     def test_extracted_ui_map_does_not_hijack_known_fourcc_or_curated_map(self):
         with tempfile.TemporaryDirectory() as td:
             extracted_map = os.path.join(td, "ui_field_tag_map.json")

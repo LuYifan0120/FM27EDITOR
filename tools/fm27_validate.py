@@ -218,6 +218,13 @@ def _validate_db_sections(spec: Dict[str, Any], _err, _warn, use_db: bool = Fals
                     _err(f"$.{sec_key}[{i}].ref", f"Duplicate local ref {alias!r}")
                 else:
                     declared_refs[alias] = ent_kind
+    for i, item in enumerate(spec.get("create_records") or []):
+        if isinstance(item, dict) and item.get("ref"):
+            alias = str(item["ref"]).strip().lstrip("$")
+            if alias in declared_refs:
+                _err(f"$.create_records[{i}].ref", f"Duplicate local ref {alias!r}")
+            else:
+                declared_refs[alias] = str(item.get("table", "")).strip().lower()
 
     def _chk(kind: str, val: Any, path: str, club_uid=None):
         _check_entity_ref(
@@ -763,6 +770,90 @@ def _validate_db_sections(spec: Dict[str, Any], _err, _warn, use_db: bool = Fals
             _err(f"{p}.seating", f"Stadium seating ({seat}) cannot exceed capacity ({cap})")
         if isinstance(cap, int) and isinstance(exp, int) and exp < cap:
             _err(f"{p}.expansion", f"Stadium expansion ({exp}) cannot be smaller than capacity ({cap})")
+
+    for i, cr in enumerate(spec.get("create_records") or []):
+        p = f"$.create_records[{i}]"
+        if not isinstance(cr, dict):
+            _err(p, "create_records entry must be an object")
+            continue
+        if not cr.get("table"):
+            _err(f"{p}.table", "create_records entry requires 'table'")
+            continue
+        dtty = _resolve_spec_table_dtty(cr)
+        if dtty < 0:
+            _err(f"{p}.table", f"Unknown table {cr.get('table')!r}")
+            continue
+        flds = cr.get("fields") or {}
+        if not isinstance(flds, dict):
+            _err(f"{p}.fields", "'fields' must be an object mapping FourCC -> value")
+            continue
+        for code, val in flds.items():
+            if not isinstance(code, str) or len(code.encode("latin1", "replace")) != 4:
+                sugg = fm27_db_catalog.suggest_fourcc(code) if isinstance(code, str) else None
+                hint = f" (did you mean {sugg!r}?)" if sugg else ""
+                _err(f"{p}.fields.{code}", f"FourCC must be a 4-character string, got {code!r}{hint}")
+                continue
+            finfo = fm27_db_catalog.get_field_info(code, dtty=dtty)
+            if finfo is None:
+                valid_dttys = fm27_db_catalog.get_field_dttys(code)
+                if valid_dttys:
+                    exp_name = "/".join(
+                        fm27_schema.BUILTIN_TABLES.get(str(d), f"table#{d}") for d in valid_dttys
+                    )
+                    _err(
+                        f"{p}.fields.{code}",
+                        f"Field {code!r} belongs to table {exp_name!r} (dtty={list(valid_dttys)}), not dtty={dtty}",
+                    )
+                else:
+                    sugg = fm27_db_catalog.suggest_fourcc(code)
+                    if sugg:
+                        _err(f"{p}.fields.{code}", f"FourCC mismatch {code!r}; official FM27 FourCC is {sugg!r}")
+                    elif code not in (fm27_schema.load_schema().get("fields") or {}):
+                        _err(f"{p}.fields.{code}", f"Unknown FourCC {code!r}")
+                continue
+            v = val.get("value") if isinstance(val, dict) else val
+            if finfo["type"] in ("int", "float") and isinstance(v, (int, float)) and not isinstance(v, bool):
+                mn, mx = finfo.get("min"), finfo.get("max")
+                if (mn is not None and v < mn) or (mx is not None and v > mx):
+                    _err(f"{p}.fields.{code}", f"Value {v} for {code!r} out of valid FM27 range [{mn}..{mx}]")
+
+    for i, rc in enumerate(spec.get("raw_changes") or []):
+        p = f"$.raw_changes[{i}]"
+        if not isinstance(rc, dict):
+            _err(p, "raw_changes entry must be an object")
+            continue
+        if rc.get("table") is None and rc.get("dtty") is None:
+            _err(f"{p}.table", "raw_changes entry requires 'table' or 'dtty'")
+        else:
+            dtty = _resolve_spec_table_dtty(rc if rc.get("table") is not None else {"table": rc.get("dtty")})
+            if dtty < 0:
+                _err(f"{p}.table", f"Unknown table {rc.get('table', rc.get('dtty'))!r}")
+        field = rc.get("field", rc.get("prty"))
+        if not isinstance(field, str) or len(field.encode("latin1", "replace")) != 4:
+            sugg = fm27_db_catalog.suggest_fourcc(field) if isinstance(field, str) else None
+            hint = f" (did you mean {sugg!r}?)" if sugg else ""
+            _err(f"{p}.field", f"FourCC 'field' must be a 4-character string, got {field!r}{hint}")
+        if rc.get("uid") is None:
+            _err(f"{p}.uid", "raw_changes entry requires 'uid'")
+        if isinstance(rc.get("nwvl"), dict):
+            type_val = rc["nwvl"].get("type")
+        else:
+            type_val = rc.get("value_type", rc.get("type"))
+        if type_val is not None:
+            try:
+                dbc_codec._raw_tlv_type_code(type_val)
+            except ValueError as exc:
+                _err(f"{p}.type", str(exc))
+        if rc.get("old_value_type") is not None:
+            try:
+                dbc_codec._raw_tlv_type_code(rc["old_value_type"])
+            except ValueError as exc:
+                _err(f"{p}.old_value_type", str(exc))
+        for ef in rc.get("extra_fields") or []:
+            try:
+                dbc_codec._normalize_tlv_field_dict(ef)
+            except ValueError as exc:
+                _err(f"{p}.extra_fields", str(exc))
 
     for i, rm in enumerate(spec.get("remove_records") or []):
         p = f"$.remove_records[{i}]"

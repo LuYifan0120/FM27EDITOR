@@ -10,7 +10,14 @@ Verified entry chunk layout (2026-11-29):
     There is NO 32-byte MAC trailer. When header[25] == 0x00, span == raw + 40
     and ciphertext decrypts directly to `raw` plaintext bytes.
     When header[25] == 0x03 (e.g. FM Scout archives or official game/editor
-    fmf archives), entry data is zstd-compressed (after AES decryption if afe.).
+    fmf archives), entry data is a single zstd frame (after AES decryption if
+    afe.).  When header[25] == 0x04 (official Editor 27 ``fonts.fmf`` /
+    ``languages.fmf`` and nested DB archives), an entry is a concatenation of
+    zstd frames (4 KiB source chunks, produced by parallel compression)
+    optionally followed by a zstd *skippable* metadata frame (magic
+    0x184D2A50..0x184D2A5F); the trailing frame decompresses to zero bytes and
+    is preserved as opaque metadata.  Both modes decode to exactly the TOC
+    ``raw`` length.
     For unencrypted archives (header magic == b"fmf."), chunk holds raw or
     zstd-compressed bytes directly without the 40-byte AES header.
 
@@ -210,6 +217,15 @@ def decrypt_entry(chunk, raw, encrypted=True, comp_mode=0):
 
     if comp_mode == 3:
         plain = z.ZstdDecompressor().decompressobj().decompress(plain)
+    elif comp_mode == 4:
+        # Concatenated zstd frames + optional trailing skippable metadata
+        # frame (ignored by the decoder, zero output bytes).
+        try:
+            plain = z.ZstdDecompressor().stream_reader(
+                io.BytesIO(plain), read_across_frames=True
+            ).read()
+        except z.ZstdError as exc:
+            raise ValueError(f"invalid multi-frame zstd entry: {exc}") from exc
     elif comp_mode != 0:
         raise ValueError(f"unsupported container compression mode: {comp_mode}")
 

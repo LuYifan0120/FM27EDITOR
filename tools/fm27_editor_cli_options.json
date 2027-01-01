@@ -1,0 +1,541 @@
+[
+ {
+  "kind": "flag",
+  "name": "save_backup_file",
+  "slot": "0x1420638d8"
+ },
+ {
+  "kind": "value",
+  "name": "test_fixture_scheduling",
+  "code": "SFST",
+  "slot": "0x1420638e0",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "save_tests",
+  "code": "STVS",
+  "slot": "0x1420638e8",
+  "default": null
+ },
+ {
+  "kind": "flag",
+  "name": "use_fmf_format",
+  "slot": "0x1420638f0"
+ },
+ {
+  "kind": "value",
+  "name": "test_extraction",
+  "code": "XEXT",
+  "slot": "0x1420638f8",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "check_in_extraction",
+  "code": "eihc",
+  "slot": "0x142063900",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "ordb_database",
+  "code": "BDRO",
+  "slot": "0x142063908",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "extract_fm",
+  "code": "mfxe",
+  "slot": "0x142063910",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "extract_fmt",
+  "code": "tmfe",
+  "slot": "0x142063918",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "extract_fmm",
+  "code": "mmfe",
+  "slot": "0x142063920",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "output_bios",
+  "code": "iBuO",
+  "slot": "0x142063928",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "copy_fm_test_extraction",
+  "code": "MFPC",
+  "slot": "0x142063930",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "copy_fmc_test_extraction",
+  "code": "CMFC",
+  "slot": "0x142063938",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "copy_fmm_test_extraction",
+  "code": "MMFC",
+  "slot": "0x142063940",
+  "default": null
+ },
+ {
+  "kind": "flag",
+  "name": "use_compression",
+  "slot": "0x142063948"
+ },
+ {
+  "kind": "flag",
+  "name": "include_debug_in_xml",
+  "slot": "0x142063950"
+ },
+ {
+  "kind": "flag",
+  "name": "show_active_fields_only",
+  "slot": "0x142063958"
+ },
+ {
+  "kind": "flag",
+  "name": "compress_xml_files",
+  "slot": "0x142063960"
+ },
+ {
+  "kind": "flag",
+  "name": "encrypt_xml_files",
+  "slot": "0x142063968"
+ },
+ {
+  "kind": "value",
+  "name": "sku",
+  "code": "UKSd",
+  "slot": "0x142063970",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "number_soaks",
+  "code": "kSmN",
+  "slot": "0x142063978",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "create_summary",
+  "code": "mSrC",
+  "slot": "0x142063980",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "create_comps_dbc",
+  "code": "cbDC",
+  "slot": "0x142063988",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "check_in_comps_dbc",
+  "code": "mcIC",
+  "slot": "0x142063990",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "skip_comps_sync",
+  "code": "SCkS",
+  "slot": "0x142063998",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "fail_if_disabled_rule_groups",
+  "code": "RDlF",
+  "slot": "0x1420639a0",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "create_fmt_record_to_keep_files",
+  "code": "tTMF",
+  "slot": "0x1420639a8",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "create_fmm_record_to_keep_files",
+  "code": "tMMF",
+  "slot": "0x1420639b0",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "create_start_dates",
+  "code": "tSrC",
+  "slot": "0x1420639b8",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "output_homegrown_data",
+  "code": "GHUO",
+  "slot": "0x1420639c0",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "output_comp_display_types",
+  "code": "dcuo",
+  "slot": "0x1420639c8",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "output_comp_rules",
+  "code": "RCuO",
+  "slot": "0x1420639d0",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "output_club_comp_rules",
+  "code": "CCuO",
+  "slot": "0x1420639d8",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "log_comp_uid",
+  "code": "IUCL",
+  "slot": "0x1420639e0",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "run_fm_test",
+  "code": "TMFR",
+  "slot": "0x1420639e8",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "single_test",
+  "code": "sTgS",
+  "slot": "0x1420639f0",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "stop_test_on_error",
+  "code": "EOTS",
+  "slot": "0x1420639f8",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "random_seed",
+  "code": "dSnR",
+  "slot": "0x142063a00",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "test_savegames",
+  "code": "GSST",
+  "slot": "0x142063a08",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "run_savegame_tests",
+  "code": "TGSR",
+  "slot": "0x142063a10",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "test_old_databsess",
+  "code": "DOST",
+  "slot": "0x142063a18",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "specific_savegame",
+  "code": "GSPS",
+  "slot": "0x142063a20",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "specific_database",
+  "code": "BDPS",
+  "slot": "0x142063a28",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "remove_comps_from_old_saves",
+  "code": "sOcR",
+  "slot": "0x142063a30",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "run_fmt_test",
+  "code": "TTFR",
+  "slot": "0x142063a38",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "run_fmm_test",
+  "code": "MMFR",
+  "slot": "0x142063a40",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "leagues",
+  "code": "saeL",
+  "slot": "0x142063a48",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "test_start_date",
+  "code": "tdST",
+  "slot": "0x142063a50",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "test_end_date",
+  "code": "tdET",
+  "slot": "0x142063a58",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "test_number_years",
+  "code": "YmNT",
+  "slot": "0x142063a60",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "annual_save_date",
+  "code": "tdsA",
+  "slot": "0x142063a68",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "simulate_custom_lower_comps",
+  "code": "cclS",
+  "slot": "0x142063a70",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "test_backup_teams",
+  "code": "KBsT",
+  "slot": "0x142063a78",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "use_sat_and_wed_matchdays",
+  "code": "MWSU",
+  "slot": "0x142063a80",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "start_date_competition",
+  "code": "MCDS",
+  "slot": "0x142063a88",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "update_ordb_rules",
+  "code": "ROPU",
+  "slot": "0x142063a90",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "create_inactive_comps",
+  "code": "mCIC",
+  "slot": "0x142063a98",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "dont_create_continental_comps",
+  "code": "CCCD",
+  "slot": "0x142063aa0",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "check_cancelled_friendlies",
+  "code": "FChC",
+  "slot": "0x142063aa8",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "fix_broken_leagues",
+  "code": "LBxf",
+  "slot": "0x142063ab0",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "deterministic_processing_limits",
+  "code": "mLPD",
+  "slot": "0x142063ab8",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "divergence_created_vs_loaded",
+  "code": "LCvD",
+  "slot": "0x142063ac0",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "divergence_loaded_vs_loaded",
+  "code": "LLvD",
+  "slot": "0x142063ac8",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "divergence_load_test",
+  "code": "TLvD",
+  "slot": "0x142063ad0",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "divergence_record",
+  "code": "cRvD",
+  "slot": "0x142063ad8",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "divergence_compare",
+  "code": "mCvD",
+  "slot": "0x142063ae0",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "export_fmm_database",
+  "code": "DmFE",
+  "slot": "0x142063ae8",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "test_edts",
+  "code": "DEST",
+  "slot": "0x142063af0",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "forced_division_level",
+  "code": "LDRF",
+  "slot": "0x142063af8",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "validate_leagues",
+  "code": "GLLV",
+  "slot": "0x142063b00",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "test_inactive_comps",
+  "code": "CIsT",
+  "slot": "0x142063b08",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "test_view_only_comps",
+  "code": "CVsT",
+  "slot": "0x142063b10",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "default_database_record_view",
+  "code": "vrFD",
+  "slot": "0x142063b18",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "fmm_db_export_version",
+  "code": "vEMF",
+  "slot": "0x142063b20",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "current_test_index",
+  "code": "ITuC",
+  "slot": "0x142063b28",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "max_test_index",
+  "code": "ITaM",
+  "slot": "0x142063b30",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "claude_control",
+  "code": "tClC",
+  "slot": "0x142063b38",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "claude_control_port",
+  "code": "pClC",
+  "slot": "0x142063b40",
+  "default": null
+ },
+ {
+  "kind": "value",
+  "name": "claude_control_token",
+  "code": "kClC",
+  "slot": "0x142063b48",
+  "default": null
+ }
+]

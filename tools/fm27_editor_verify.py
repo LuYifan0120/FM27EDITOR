@@ -15,6 +15,7 @@ Provides three capabilities:
      for official Editor 27 `Rules -> Test Rules`.
 """
 import contextlib
+import datetime
 import io
 import os
 import pathlib
@@ -50,10 +51,17 @@ def get_sicomps_path() -> Optional[str]:
 # * 1,276 competition records use the normal TLV record layout below.
 # * 68 ``fixtures_N`` members use byte 8 = 0x09, a u32 fixture-set id, a u32
 #   record count, then exactly N fixed-width 25-byte rows (no FourCC/TLV tags).
-#   Each row starts with two u32 team UIDs, a four-byte FM date and a u16 round;
-#   the remaining eleven bytes are retained as raw hex because their semantics
-#   have not been established.  No compression or external reference table is
-#   involved: the archive layer has already decrypted/decompressed these bytes.
+#   Row layout (verified on all 16,724 rows of the installed Editor 27 build):
+#     0:4  team1 UID (u32 LE)        4:8  team2 UID (u32 LE)
+#     8:10 year (u16 LE)            10:12 kick-off time as decimal HHMM (u16 LE)
+#     12   weekday (u8: 0=unspecified, 1=Sunday .. 7=Saturday)
+#     13   day (u8 1..31)           14   month (u8 1..12)
+#     15:20  five 0xFF bytes        20   u8 (0 in 16,723 rows, 6 in one)
+#     21   round/fixture-day index (u8)   22  u8 constant 1
+#     23:25 u16 constant 0xFFFF
+#   Every row decodes to a valid calendar date, HHMM time and consistent weekday;
+#   the remaining opaque bytes stay visible in ``unknown_hex``/``flags_hex``/``raw_hex``.
+#   No compression or external reference table is involved.
 # * 3 ``nation_start_dates*`` members use normal nested TLV records, plus value
 #   type 0x0c: a u32 byte length followed by UTF-8 bytes.  It is a string wire
 #   type distinct from the already-supported 0x1a string, not a new container.
@@ -123,9 +131,20 @@ def _parse_sicomps_fixtures(raw_bytes: bytes) -> Dict[str, Any]:
             f"Invalid sicomps fixture table: {count} rows require {expected_size} bytes, "
             f"got {len(raw_bytes)}"
         )
+    weekday_names = (None, "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
     fixtures = []
     for index in range(count):
         row = r.raw(_SICOMPS_FIXTURE_ROW_SIZE)
+        year = int.from_bytes(row[8:10], "little")
+        hhmm = int.from_bytes(row[10:12], "little")
+        weekday = row[12]
+        day = row[13]
+        month = row[14]
+        iso = None
+        try:
+            iso = datetime.date(year, month, day).isoformat()
+        except ValueError:
+            pass
         fixtures.append({
             "index": index,
             # Team order is preserved; home/away roles are not assumed here.
@@ -133,9 +152,16 @@ def _parse_sicomps_fixtures(raw_bytes: bytes) -> Dict[str, Any]:
                 int.from_bytes(row[0:4], "little"),
                 int.from_bytes(row[4:8], "little"),
             ],
-            "date": dbc_codec.decode_fm_date(row[8:12]),
-            "round": int.from_bytes(row[12:14], "little"),
-            # Unknown bytes stay visible rather than receiving invented names.
+            "date": {"iso": iso, "year": year, "month": month, "day": day},
+            "time": None if hhmm == 0 else f"{hhmm // 100:02d}:{hhmm % 100:02d}",
+            "time_hhmm": hhmm,
+            "weekday": weekday,
+            "weekday_name": weekday_names[weekday] if 1 <= weekday <= 7 else None,
+            "round": row[21],
+            "round_index": row[21],
+            # Opaque bytes stay visible rather than receiving invented names.
+            "unknown_hex": row[15:21].hex(),
+            "flags_hex": row[22:25].hex(),
             "raw_hex": row.hex(),
         })
     return {

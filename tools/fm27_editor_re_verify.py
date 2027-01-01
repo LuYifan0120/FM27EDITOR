@@ -1,21 +1,31 @@
 """Pure Reverse-Engineered Official Editor 27 Verifier (Zero GUI Automation).
 
 Loads a target ``.fmf`` editor-data patch into the installed Football Manager 27
-Editor (``editor.exe``, Build 2531741, x64 native C++) and executes the official
-``Rules -> Test Rules`` engine completely in-process via Frida, without any GUI
-automation (no mouse clicks, no ``SendMessage``/``PostMessage`` window messages,
-no screenshots/OCR, no binary/memory patching of ``editor.exe``, and no
-modification of the user's ``Documents/.../editor data`` directory).
+Editor (``editor.exe``, x64 native C++; addresses re-verified against 27.2 /
+Build 2531741 and 27.2.1 / Build 2536568 by ``editor_re/REPORT.md`` §11) and
+executes the official ``Rules -> Test Rules`` engine completely in-process via
+Frida, without any GUI automation (no mouse clicks, no ``SendMessage``/
+``PostMessage`` window messages, no screenshots/OCR, no binary/memory patching
+of ``editor.exe``, and no modification of the user's
+``Documents/.../editor data`` directory).
 
 Reverse-engineered internal architecture (ImageBase ``0x140000000``):
   * ``editor.exe`` separates the OS Win32 window pump thread from the
     ``sitoolkit`` engine/database thread (which owns ``gs:[0x58]`` engine TLS).
   * At startup, single-DB auto-load dispatches ``lddc`` (``0x6c646463``) to
-    ``MAIN_PANEL::on_lddc`` (``0x140044F40``) on the ``sitoolkit`` engine thread.
+    ``COMP_EDITOR_PANEL::on_lddc`` (``0x140044F40``, historically labelled
+    ``MAIN_PANEL`` in this repository) on the ``sitoolkit`` engine thread.
   * When ``0x140044F40`` finishes (``onLeave``), the base database ``2700_fm``
     is ready and execution is guaranteed to be on the ``sitoolkit`` engine thread
-    with valid ``CONTROLS_PANEL*`` (vtable ``0x141B4EA28``) and ``MAIN_PANEL*``
-    (vtable ``0x141B4DBF8``).
+    with valid ``CONTROLS_PANEL*`` (vtable ``0x141B4EA28``, handle_event slot 5 =
+    ``0x140053F20``) and ``COMP_EDITOR_PANEL*`` (vtable ``0x141B4DBF8``,
+    handle_event slot 5 = ``0x1400436B0``).  A runtime vtable/slot preflight
+    fails fast with a clear error if another editor build is installed.
+  * Note on event dispatch (``editor_re/REPORT.md`` §7): ``tsan``/``tsar``/
+    ``tsrl`` are handled by ``record_command_dispatch`` (``0x140057300``), which
+    is tail-called from the ``mupi`` case of ``CONTROLS_PANEL::handle_event``;
+    this verifier calls the concrete ``on_tsan_tsar`` / ``on_tsrl`` handlers
+    directly, which is equivalent and has been validated live.
   * Native ``.fmf`` mounting & loading (bypasses ``ADD_ON_MANAGER_DIALOG``):
       1. ``0x1405F87C0`` + ``0x140853A50`` + ``0x140852890`` resolves the
          parent directory into a disk ``FOLDER_ITEM*``.
@@ -48,7 +58,6 @@ from collections import Counter
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -73,6 +82,36 @@ const base = mod.base;
 function va(addr) {
     return base.add(ptr(addr).sub(ptr("0x140000000")));
 }
+
+// ---- headless window hooks (installed while editor.exe is suspended) ----
+// Reverse-engineered dynamic method (editor_re/scripts/20c_dyn_hidden.py):
+// force SW_HIDE on ShowWindow, strip WS_VISIBLE from CreateWindowEx and
+// SWP_SHOWWINDOW from SetWindowPos so no window can become visible even briefly.
+try {
+    const u32 = Process.getModuleByName("user32.dll");
+    const show = u32.findExportByName("ShowWindow");
+    if (show) Interceptor.attach(show, {
+        onEnter(args) { args[1] = ptr(0); }
+    });
+    const showAsync = u32.findExportByName("ShowWindowAsync");
+    if (showAsync) Interceptor.attach(showAsync, {
+        onEnter(args) { args[1] = ptr(0); }
+    });
+    for (const nm of ["CreateWindowExW", "CreateWindowExA"]) {
+        const p = u32.findExportByName(nm);
+        if (!p) continue;
+        Interceptor.attach(p, {
+            onEnter(args) {
+                const style = args[3].toUInt32();
+                args[3] = ptr(style & ~0x10000000);
+            }
+        });
+    }
+    const swp = u32.findExportByName("SetWindowPos");
+    if (swp) Interceptor.attach(swp, {
+        onEnter(args) { args[6] = ptr(args[6].toUInt32() & ~0x40); }
+    });
+} catch (e) {}
 function readSiStr(strObjPtr) {
     try {
         if (strObjPtr.isNull()) return "";
@@ -118,7 +157,24 @@ const fn_on_lodc        = new NativeFunction(va("0x140055e60"), "uint8",   ["poi
 const fn_on_tsan        = new NativeFunction(va("0x140047bc0"), "uint8",   ["pointer", "pointer"]);
 const fn_on_tsrl        = new NativeFunction(va("0x1400473d0"), "uint8",   ["pointer"]);
 const fn_controls_ev    = new NativeFunction(va("0x140053f20"), "uint8",   ["pointer", "uint32", "pointer"]);
+// editor_re REPORT.md §11 symbol: virtual EDITOR::log_advanced_rule_errors
 const fn_store_err_msg  = new NativeFunction(va("0x14010ea90"), "void",    ["pointer", "pointer"]);
+// RE-verified RTTI vtables: CONTROLS_PANEL @ 0x141b4ea28 (slot 5 = 0x140053f20),
+// COMP_EDITOR_PANEL @ 0x141b4dbf8 (slot 5 = 0x1400436b0).
+const VT_CONTROLS_PANEL = "0x141b4ea28";
+const VT_COMP_EDITOR_PANEL = "0x141b4dbf8";
+function checkPanelABI(panel, vtableVa, handleEventVa, label) {
+    const vt = panel.readPointer();
+    if (!vt.equals(va(vtableVa))) {
+        throw new Error("Unsupported editor.exe build: " + label + " vtable " +
+            vt.sub(base) + " != " + vtableVa);
+    }
+    const slot5 = vt.add(5 * 8).readPointer();
+    if (!slot5.equals(va(handleEventVa))) {
+        throw new Error("Unsupported editor.exe build: " + label +
+            " handle_event slot " + slot5.sub(base) + " != " + handleEventVa);
+    }
+}
 
 const fn_db_change_cnt  = new NativeFunction(va("0x14002d170"), "uint64",  ["pointer"]);
 const fn_get_rule_group = new NativeFunction(va("0x140114490"), "pointer", ["pointer"]);
@@ -215,6 +271,8 @@ function executeInProcessVerification() {
         if (controlsPanel.isNull() || mainPanel.isNull()) {
             throw new Error("Engine panels were not initialized before database load finished.");
         }
+        checkPanelABI(controlsPanel, VT_CONTROLS_PANEL, "0x140053f20", "CONTROLS_PANEL");
+        checkPanelABI(mainPanel, VT_COMP_EDITOR_PANEL, "0x1400436b0", "COMP_EDITOR_PANEL");
 
         // 1. Resolve parent directory FOLDER_ITEM
         const dirStr = allocSiStr(CONFIG.dir_path);
@@ -502,24 +560,6 @@ def _restore_preferences(backup_info: Optional[Tuple[str, str]]) -> None:
         shutil.rmtree(tmp_backup, ignore_errors=True)
 
 
-def _ensure_pid_terminated(proc: Optional[subprocess.Popen]) -> None:
-    if proc is None:
-        return
-    try:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-
-
 def _start_window_hider(pid: int) -> Tuple[Optional[threading.Event], Optional[threading.Thread]]:
     """Hide every top-level window owned by ``pid`` as soon as it appears (headless verification)."""
     if os.name != "nt":
@@ -553,40 +593,26 @@ def _run_editor_frida_once(
     agent_js: str,
     timeout: float,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[int], bool]:
-    """Spawn ``editor.exe`` hidden, inject ``agent_js``, and return ``(payload, exit_code, timed_out)``."""
+    """Spawn ``editor.exe`` suspended, inject ``agent_js`` (window hooks + RE hooks), resume.
+
+    Spawning suspended guarantees the window-hiding interceptors and the startup
+    ``on_lddc`` hook are installed before the entry point runs (the approach
+    validated in ``editor_re/scripts/20c_dyn_hidden.py``), so no editor window can
+    ever become visible and no early startup event can race the attach.
+    """
     import frida
 
-    si = subprocess.STARTUPINFO()
-    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    si.wShowWindow = 0  # SW_HIDE: run Editor 27 fully headless
-
-    state: Dict[str, Any] = {"done": False, "payload": None}
-    proc = subprocess.Popen(
-        [ed_exe, "-force_windowed"],
-        cwd=os.path.dirname(ed_exe),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        startupinfo=si,
-    )
-    hide_stop, hide_thread = _start_window_hider(proc.pid)
+    state: Dict[str, Any] = {"done": False, "payload": None, "detached": False}
+    device = frida.get_local_device()
+    try:
+        pid = device.spawn([ed_exe, "-force_windowed"], cwd=os.path.dirname(ed_exe))
+    except TypeError:
+        pid = device.spawn([ed_exe, "-force_windowed"])
+    hide_stop, hide_thread = _start_window_hider(pid)
     session = None
     timed_out = False
     try:
-        # Poll briefly until process initializes main modules before attaching
-        attach_deadline = time.time() + 8.0
-        last_err = None
-        while time.time() < attach_deadline:
-            if proc.poll() is not None:
-                return None, proc.returncode, False
-            try:
-                session = frida.attach(proc.pid)
-                break
-            except Exception as e:
-                last_err = e
-                time.sleep(0.2)
-        if session is None:
-            return {"event": "re_verify_error", "error": f"Frida failed to attach to editor.exe: {last_err}"}, proc.poll(), False
-
+        session = device.attach(pid)
         script = session.create_script(agent_js)
 
         def _on_message(msg: Dict[str, Any], _data: Any) -> None:
@@ -603,24 +629,39 @@ def _run_editor_frida_once(
                 }
                 state["done"] = True
 
+        def _on_detached(*_args: Any) -> None:
+            state["detached"] = True
+
         script.on("message", _on_message)
+        session.on("detached", _on_detached)
         script.load()
+        device.resume(pid)
 
         deadline = time.time() + timeout
-        while time.time() < deadline and not state["done"]:
-            if proc.poll() is not None:
-                break
-            time.sleep(0.2)
-        if not state["done"] and proc.poll() is None:
+        while (
+            time.time() < deadline
+            and not state["done"]
+            and not state["detached"]
+        ):
+            time.sleep(0.1)
+        if not state["done"] and not state["detached"]:
             timed_out = True
-        return state["payload"], proc.poll(), timed_out
+        return state["payload"], None, timed_out
+    except Exception as exc:
+        return {
+            "event": "re_verify_error",
+            "error": f"Frida spawn/attach failed for editor.exe: {exc}",
+        }, None, False
     finally:
         try:
             if session is not None:
                 session.detach()
         except Exception:
             pass
-        _ensure_pid_terminated(proc)
+        try:
+            device.kill(pid)
+        except Exception:
+            pass
         if hide_stop is not None:
             hide_stop.set()
         if hide_thread is not None:

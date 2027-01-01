@@ -4,13 +4,16 @@ Verified 2026-11-29:
 - FM27 .fmf entries do NOT have a hidden-key 32-byte MAC trailer.
 - Each encrypted (`afe.`) entry chunk is simply:
       u32(16) + u32(16) + random_key(16) + random_iv(16) + AES-128-CTR(data)
-  where `data` is either the raw entry bytes (`comp_mode=0`, matching official
-  Editor 27 output) or zstd(raw) (`comp_mode=3`, matching FM Scout archives).
+  where `data` is the raw entry bytes (`comp_mode=0`, matching official
+  Editor 27 output), zstd(raw) (`comp_mode=3`, matching FM Scout archives), or
+  concatenated 4 KiB zstd frames + optional trailing zstd skippable metadata
+  frame (`comp_mode=4`, official ``fonts.fmf`` / ``languages.fmf``).
 - Unencrypted (`fmf.`) archives store raw (or zstd) entry bytes directly.
 """
 import argparse
 import json
 import os
+import re
 import secrets
 import struct
 import subprocess
@@ -43,11 +46,40 @@ def _pack_str(s: bytes) -> bytes:
     return struct.pack("<I", len(s)) + s
 
 
+_MODE4_FRAME_CHUNK = 4096
+_SKIPPABLE_MAGIC_RE = re.compile(rb"[\x50-\x5f]\x2a\x4d\x18")
+
+
+def _trailing_skippable_frame(chunk: bytes) -> bytes:
+    """Return the trailing zstd skippable metadata frame of a comp_mode=4 entry, if any."""
+    for match in _SKIPPABLE_MAGIC_RE.finditer(chunk):
+        off = match.start()
+        if off + 8 <= len(chunk):
+            size = struct.unpack_from("<I", chunk, off + 4)[0]
+            if off + 8 + size == len(chunk):
+                return chunk[off:]
+    return b""
+
+
 def encode_entry(plain: bytes, encrypted: bool = True, comp_mode: int = 0,
-                 key: bytes = None, iv: bytes = None) -> bytes:
+                 key: bytes = None, iv: bytes = None,
+                 mode4_tail: bytes = b"") -> bytes:
     """Encode a single entry into its archive payload chunk."""
     if comp_mode == 3:
         body = z.ZstdCompressor(level=3).compress(plain)
+    elif comp_mode == 4:
+        # Official Editor 27 comp_mode=4: concatenated zstd frames (4 KiB
+        # source chunks) optionally followed by an opaque skippable frame.
+        cctx = z.ZstdCompressor(level=3)
+        if plain:
+            body = b"".join(
+                cctx.compress(plain[i:i + _MODE4_FRAME_CHUNK])
+                for i in range(0, len(plain), _MODE4_FRAME_CHUNK)
+            )
+        else:
+            body = cctx.compress(b"")
+        if mode4_tail:
+            body += mode4_tail
     elif comp_mode == 0:
         body = plain
     else:
@@ -72,7 +104,7 @@ def encode_entry(plain: bytes, encrypted: bool = True, comp_mode: int = 0,
 
 def _encode_tree_node(node: dict, payload: bytearray, toc: bytearray,
                       encrypted: bool, comp_mode: int, entry_secrets=None,
-                      prefix: bytes = b""):
+                      entry_tails=None, prefix: bytes = b""):
     """Recursively encode a folder tree node `{name, files, subfolders}` into payload & TOC."""
     toc += _pack_str(node["name"])
     files = node.get("files", [])
@@ -81,8 +113,10 @@ def _encode_tree_node(node: dict, payload: bytearray, toc: bytearray,
         rel = len(payload)
         rel_path = (prefix + b"/" + name + ext) if prefix else (name + ext)
         key, iv = (entry_secrets or {}).get(rel_path, (None, None))
+        mode4_tail = (entry_tails or {}).get(rel_path, b"")
         chunk = encode_entry(
-            plain, encrypted=encrypted, comp_mode=comp_mode, key=key, iv=iv
+            plain, encrypted=encrypted, comp_mode=comp_mode, key=key, iv=iv,
+            mode4_tail=mode4_tail,
         )
         payload += chunk
         toc += _pack_str(name) + _pack_str(ext) + struct.pack(
@@ -94,17 +128,20 @@ def _encode_tree_node(node: dict, payload: bytearray, toc: bytearray,
         sub_prefix = (prefix + b"/" + sub["name"]) if prefix else sub["name"]
         _encode_tree_node(
             sub, payload, toc, encrypted=encrypted, comp_mode=comp_mode,
-            entry_secrets=entry_secrets, prefix=sub_prefix,
+            entry_secrets=entry_secrets, entry_tails=entry_tails,
+            prefix=sub_prefix,
         )
 
 
 def build_fmf_from_tree(root_node: dict, magic: bytes = b"afe.", comp_mode: int = 0,
                         hdr_u64: int = 0x11, layout: str = "direct-zstd",
-                        entry_secrets=None) -> bytes:
+                        entry_secrets=None, entry_tails=None) -> bytes:
     """Build an FM27 or reverse-engineered legacy .fmf from a folder tree.
 
     ``entry_secrets`` maps relative file paths to their original (key, IV),
-    allowing deterministic legacy repacks. It does not affect the FM27 default.
+    allowing deterministic legacy repacks. ``entry_tails`` maps relative file
+    paths to opaque comp_mode=4 trailing zstd skippable frames preserved from
+    an official archive. Neither affects the FM27 default.
     """
     if magic not in (b"afe.", b"fmf."):
         raise ValueError(f"magic must be b'afe.' or b'fmf.', got {magic!r}")
@@ -116,7 +153,7 @@ def build_fmf_from_tree(root_node: dict, magic: bytes = b"afe.", comp_mode: int 
     toc = bytearray()
     _encode_tree_node(
         root_node, payload, toc, encrypted=encrypted, comp_mode=comp_mode,
-        entry_secrets=entry_secrets,
+        entry_secrets=entry_secrets, entry_tails=entry_tails,
     )
 
     if layout == "legacy-zlib":
@@ -138,7 +175,7 @@ def build_fmf_from_tree(root_node: dict, magic: bytes = b"afe.", comp_mode: int 
 
 def build_fmf(title: bytes, top_entries, folder_entries,
               magic: bytes = b"afe.", comp_mode: int = 0,
-              hdr_u64: int = 0x11) -> bytes:
+              hdr_u64: int = 0x11, entry_tails=None) -> bytes:
     """Build a complete FM27 .fmf container.
 
     top_entries:    [(name_bytes, ext_bytes, plain_bytes, t1, t2), ...]
@@ -152,7 +189,10 @@ def build_fmf(title: bytes, top_entries, folder_entries,
             for fname, items in folder_entries
         ],
     }
-    return build_fmf_from_tree(root_node, magic=magic, comp_mode=comp_mode, hdr_u64=hdr_u64)
+    return build_fmf_from_tree(
+        root_node, magic=magic, comp_mode=comp_mode, hdr_u64=hdr_u64,
+        entry_tails=entry_tails,
+    )
 
 
 def repack_fmf(in_path: str, out_path: str, replacements: dict = None,
@@ -173,6 +213,7 @@ def repack_fmf(in_path: str, out_path: str, replacements: dict = None,
     top_out_summary = []
     folder_out_summary = []
     entry_secrets = {}
+    entry_tails = {}
 
     def _convert_node(node: dict, prefix: bytes = b"") -> dict:
         out_files = []
@@ -194,6 +235,12 @@ def repack_fmf(in_path: str, out_path: str, replacements: dict = None,
                 entry_secrets[out_rel_path] = (
                     chunk[8:8 + klen], chunk[8 + klen:8 + klen + ivlen]
                 )
+            if src_mode == 4 and not src_enc:
+                # Preserve the official trailing zstd skippable metadata frame
+                # verbatim so repacked mode-4 entries stay metadata-equivalent.
+                tail = _trailing_skippable_frame(chunk)
+                if tail:
+                    entry_tails[out_rel_path] = tail
             if not prefix:
                 top_out_summary.append((out_name + ext, pt))
             else:
@@ -220,9 +267,13 @@ def repack_fmf(in_path: str, out_path: str, replacements: dict = None,
             out_tree, magic=magic, comp_mode=comp_mode,
             hdr_u64=struct.unpack("<Q", info["hdr_tail"][:8])[0],
             layout=info["layout"], entry_secrets=entry_secrets,
+            entry_tails=entry_tails,
         )
     else:
-        out_bytes = build_fmf_from_tree(out_tree, magic=magic, comp_mode=comp_mode)
+        out_bytes = build_fmf_from_tree(
+            out_tree, magic=magic, comp_mode=comp_mode,
+            entry_tails=entry_tails if comp_mode == 4 else None,
+        )
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "wb") as f:
         f.write(out_bytes)
@@ -334,8 +385,10 @@ def _parse_mode(mode_str: str):
     mapping = {
         "afe0": (b"afe.", 0),
         "afe3": (b"afe.", 3),
+        "afe4": (b"afe.", 4),
         "fmf0": (b"fmf.", 0),
         "fmf3": (b"fmf.", 3),
+        "fmf4": (b"fmf.", 4),
     }
     if mode_str not in mapping:
         raise ValueError(f"unknown mode {mode_str!r}, choose from {list(mapping)}")
@@ -349,7 +402,7 @@ def main():
     p_rep = sub.add_parser("repack", help="Repack an existing .fmf with optional replacements")
     p_rep.add_argument("input", help="Source .fmf path")
     p_rep.add_argument("output", help="Destination .fmf path")
-    p_rep.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
+    p_rep.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "afe4", "fmf0", "fmf3", "fmf4"])
     p_rep.add_argument("--replace", action="append", default=[],
                        help="Replace entry: entry_name=local_file (e.g. _data/details.aom=new.aom)")
     p_rep.add_argument("--rename-jpg", action="store_true",

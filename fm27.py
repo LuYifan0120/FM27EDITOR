@@ -10,6 +10,12 @@ Provides one-stop commands for:
   - `test`    : Run integrated 11-point FM27 Rule Tester + container/binary verification on any .fmf
   - `rca`     : Calculate exact FM27 Player ERCL & Staff NRCA (attributes JSON or .fmf)
   - `inspect` : Human-readable inspection of any .fmf patch (both DB changes and league rules)
+  - `ltc`     : Inspect / validate an official FM27 .ltc language catalogue
+  - `editor-cli`: Drive official Editor 27 with any of its 79 built-in CLI options
+  - `jsb`     : Decode / round-trip FM27 .jsb binary JSON resource files
+  - `parity`  : Audit implemented headless feature parity against official Editor data
+  - `dat`     : Inspect / extract an official FM27 .dat container (tad./tadc/summary)
+  - `editor-events`: List / search recovered Editor 27 4CC event dispatcher tables
 """
 import argparse
 import json
@@ -25,7 +31,10 @@ sys.path.insert(0, TOOLS_DIR)
 import dbc_codec
 import fm27_db_index
 import fm27_db_verify
+import fm27_editor_cli
+import fm27_editor_events
 import fm27_editor_verify
+import fm27_parity
 import fm27_rca
 import fm27_rules
 import fm27_schema
@@ -33,6 +42,9 @@ import fm27_validate
 import fmf_decrypt
 import fmf_pack
 import fmf_shortlist
+import jsb_codec
+import ltc_codec
+import tad_codec
 
 # Windows 控制台常为 GBK；规则报告含箭头等字符，替换不可编码字符而不是崩溃。
 for _stream in (sys.stdout, sys.stderr):
@@ -597,7 +609,56 @@ def cmd_rca(args):
         print(fm27_rca.format_rca_text(res))
 
 
+def cmd_ltc(args):
+    ltc_codec.main([args.ltc] + (["--json", args.out_json] if args.out_json else [])
+                   + ["--limit", str(args.limit)])
+
+
+def cmd_editor_cli(args):
+    fm27_editor_cli.cli_main(args.editor_cli_args)
+
+
+def cmd_jsb(args):
+    argv = [args.jsb]
+    if args.out_json:
+        argv += ["--json", args.out_json]
+    if args.roundtrip:
+        argv.append("--roundtrip")
+    jsb_codec.main(argv)
+
+
+def cmd_parity(args):
+    fm27_parity.main(["--json"] if args.json else [])
+
+
+def cmd_editor_events(args):
+    argv = []
+    if args.dispatcher:
+        argv += ["--dispatcher", args.dispatcher]
+    if args.search:
+        argv += ["--search", args.search]
+    if args.json:
+        argv.append("--json")
+    fm27_editor_events.main(argv)
+
+
+def cmd_dat(args):
+    argv = [args.dat]
+    if args.out:
+        argv += ["--out", args.out]
+    if args.max_payload is not None:
+        argv += ["--max-payload", str(args.max_payload)]
+    if args.json:
+        argv.append("--json")
+    tad_codec.main(argv)
+
+
 def main():
+    # `editor-cli` forwards arbitrary official editor option tokens (including
+    # option-like `-name=value` / `--list` forms), so bypass the outer parser.
+    if len(sys.argv) >= 2 and sys.argv[1] == "editor-cli":
+        fm27_editor_cli.cli_main(sys.argv[2:])
+        return
     ap = argparse.ArgumentParser(prog="fm27", description="FM27EDITOR unified offline patch & league-rules CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -624,7 +685,7 @@ def main():
     p_bld = sub.add_parser("build", help="Build DB patch or League Rules .fmf from JSON spec")
     p_bld.add_argument("spec_json")
     p_bld.add_argument("out_fmf")
-    p_bld.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
+    p_bld.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "afe4", "fmf0", "fmf3", "fmf4"])
     p_bld.add_argument("--no-test", action="store_true", help="Skip automatic pre/post-build validation & test")
     p_bld.add_argument("--no-sim", action="store_true", help="Skip optional FM27Simulator native check")
     p_bld.add_argument("--skip-uid-check", action="store_true", help="Skip SQLite entity UID existence check")
@@ -646,7 +707,7 @@ def main():
     p_mrg.add_argument("--title", required=True)
     p_mrg.add_argument("--author", default="FM27AI")
     p_mrg.add_argument("--description", default=None)
-    p_mrg.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
+    p_mrg.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "afe4", "fmf0", "fmf3", "fmf4"])
     p_mrg.add_argument("--dedupe", action="store_true", help="Keep last write for duplicate scalar (dtty, duni, prty) edits")
     p_mrg.add_argument("--no-test", action="store_true")
     p_mrg.add_argument("--skip-uid-check", action="store_true")
@@ -703,10 +764,42 @@ def main():
     p_imp = sub.add_parser("import-json", help="Pack a lossless JSON export back into an .fmf archive")
     p_imp.add_argument("in_json")
     p_imp.add_argument("out_fmf")
-    p_imp.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
+    p_imp.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "afe4", "fmf0", "fmf3", "fmf4"])
 
     p_rca = fm27_rca.add_rca_cli_arguments(
         sub.add_parser("rca", help="Calculate exact FM27 Player ERCL / Staff NRCA from attributes JSON or .fmf")
+    )
+
+    p_ltc = sub.add_parser("ltc", help="Inspect / validate an official FM27 .ltc language catalogue")
+    p_ltc.add_argument("ltc")
+    p_ltc.add_argument("--json", dest="out_json", default=None)
+    p_ltc.add_argument("--limit", type=int, default=5)
+
+    p_ev = sub.add_parser("editor-events", help="List / search recovered Editor 27 4CC event dispatch tables")
+    p_ev.add_argument("--dispatcher", choices=["handle_event", "record_command_dispatch"], default=None)
+    p_ev.add_argument("--search", default=None)
+    p_ev.add_argument("--json", action="store_true")
+
+    p_dat = sub.add_parser("dat", help="Inspect / extract an official FM27 .dat container")
+    p_dat.add_argument("dat")
+    p_dat.add_argument("--out", default=None)
+    p_dat.add_argument("--max-payload", type=int, default=None)
+    p_dat.add_argument("--json", action="store_true")
+
+    p_par = sub.add_parser("parity", help="Audit implemented headless feature parity against official Editor data")
+    p_par.add_argument("--json", action="store_true")
+
+    p_jsb = sub.add_parser("jsb", help="Decode / round-trip official FM27 .jsb binary JSON files")
+    p_jsb.add_argument("jsb")
+    p_jsb.add_argument("--json", dest="out_json", default=None)
+    p_jsb.add_argument("--roundtrip", action="store_true")
+
+    p_ecli = sub.add_parser(
+        "editor-cli", help="Drive official Editor 27 with any of its 79 built-in CLI options"
+    )
+    p_ecli.add_argument(
+        "editor_cli_args", nargs=argparse.REMAINDER,
+        help="run_fm_test | random_seed=12345 | --list | --dry-run | --json ...",
     )
 
     args = ap.parse_args()
@@ -730,6 +823,12 @@ def main():
             "export-json": cmd_export_json,
             "import-json": cmd_import_json,
             "rca": cmd_rca,
+            "ltc": cmd_ltc,
+            "editor-cli": cmd_editor_cli,
+            "jsb": cmd_jsb,
+            "parity": cmd_parity,
+            "dat": cmd_dat,
+            "editor-events": cmd_editor_events,
         }[args.cmd](args)
     except (FileNotFoundError, ValueError) as e:
         print(f"fm27: error: {e}", file=sys.stderr)

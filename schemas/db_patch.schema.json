@@ -549,6 +549,50 @@
         }
       }
     },
+    "create_records": {
+      "type": "array",
+      "description": "通用记录创建：为官方 22 张表中的任意一张新建记录（ADDR + 字段变更）；Person 表用 person_type 指定 player/staff",
+      "items": {
+        "type": "object",
+        "required": ["table"],
+        "properties": {
+          "table": { "type": ["string", "integer"], "description": "目标表（名称如 City/Nation/Competition 或 dtty，如 2/10/25）" },
+          "ref": { "type": "string", "description": "可选本地符号名，供同文件其他段落通过 '$alias' 引用" },
+          "person_type": { "type": ["string", "integer"], "description": "仅 Person 表：player(2) 或 staff/non_player(1)，默认 1" },
+          "db_id": { "type": "integer" },
+          "uid": { "type": "integer" },
+          "fields": {
+            "type": "object",
+            "description": "字段 FourCC -> 值（标量/日期/颜色/引用），或显式控制对象 {value,value_type} / {date} / {color} / {club_id} 等",
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    "raw_changes": {
+      "type": "array",
+      "description": "底层 TLV 变更兜底：任意表/字段/记录/列表/日期/颜色/引用等类型均可显式编码写入（对应 PatchBuilder.add_raw_change）",
+      "items": {
+        "type": "object",
+        "required": ["field", "uid"],
+        "properties": {
+          "table": { "type": ["string", "integer"], "description": "目标表名或 dtty" },
+          "dtty": { "type": "integer" },
+          "uid": { "type": ["integer", "string"], "description": "记录 UID；也可写 '$ref' 引用已创建记录" },
+          "db_id": { "type": ["integer", "string"] },
+          "field": { "type": "string", "minLength": 4, "maxLength": 4, "description": "4 字符 FourCC（prty）" },
+          "prty": { "type": "string" },
+          "value": {},
+          "value_type": { "type": ["string", "integer"], "description": "显式 TLV 类型名（int/u8/u16/i32/string/bool/date/color/f32/record/list/uid_pair/...）或数值类型码" },
+          "type": { "type": ["string", "integer"] },
+          "nwvl": { "type": "object", "properties": { "type": { "type": ["string", "integer"] }, "value": {} } },
+          "odvl": { "type": "object", "properties": { "type": { "type": ["string", "integer"] }, "value": {} } },
+          "old_value": {},
+          "old_value_type": { "type": ["string", "integer"] },
+          "extra_fields": { "type": "array", "items": { "type": "object", "description": "{tag,type,value} TLV 字段" } }
+        }
+      }
+    },
     "remove_records": {
       "type": "array",
       "description": "删除数据库记录（REMR）",

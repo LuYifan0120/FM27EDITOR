@@ -581,6 +581,100 @@ def _resolve_typed_value(value_type, value):
     return t, value
 
 
+_RAW_TLV_EXTRA_TYPE_NAMES = {
+    "record": TYPE_RECORD,
+    "list": TYPE_LIST,
+    "uid_pair": TYPE_UID_PAIR,
+    "uidpair": TYPE_UID_PAIR,
+    "id32_alt": TYPE_ID32_ALT,
+    "u24": TYPE_U24,
+}
+
+
+def _raw_tlv_type_code(value_type) -> int:
+    """Resolve a raw TLV type given as an int code or a friendly name."""
+    if isinstance(value_type, bool):
+        raise ValueError(f"Invalid raw TLV type bool: {value_type!r}")
+    if isinstance(value_type, int):
+        return value_type
+    key = str(value_type).strip().lower()
+    if key in _STRING_VALUE_TYPES:
+        return _STRING_VALUE_TYPES[key]
+    if key in _RAW_TLV_EXTRA_TYPE_NAMES:
+        return _RAW_TLV_EXTRA_TYPE_NAMES[key]
+    raise ValueError(f"Unknown raw TLV type {value_type!r}")
+
+
+def _normalize_tlv_raw_value(type_code: int, value):
+    if type_code == TYPE_RECORD:
+        if not isinstance(value, list):
+            raise ValueError("TLV record value must be a list of field objects {tag,type,value}")
+        return [_normalize_tlv_field_dict(f) for f in value]
+    if type_code == TYPE_LIST:
+        if not isinstance(value, list):
+            raise ValueError("TLV list value must be a list of item objects {type,value}")
+        return [_normalize_tlv_item(it) for it in value]
+    if type_code == TYPE_DATE and isinstance(value, str):
+        return {"iso": value, "extra": 0}
+    if type_code == TYPE_COLOR and isinstance(value, str):
+        return _normalize_color_hex(value)
+    if type_code == TYPE_UID_PAIR:
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            raise ValueError("uid_pair value must be a 2-element [id1, id2] list")
+        return [int(value[0]), int(value[1])]
+    return value
+
+
+def _normalize_tlv_field_dict(f) -> dict:
+    if not isinstance(f, dict):
+        raise ValueError("TLV field must be an object {tag,type,value}")
+    tag = f.get("tag")
+    if not isinstance(tag, str) or len(tag) != 4:
+        raise ValueError(f"TLV field tag must be a 4-char FourCC, got {tag!r}")
+    if "type" not in f:
+        raise ValueError(f"TLV field {tag!r} requires 'type'")
+    tc = _raw_tlv_type_code(f["type"])
+    return _fld(tag, tc, _normalize_tlv_raw_value(tc, f.get("value")))
+
+
+def _normalize_tlv_item(it) -> dict:
+    if isinstance(it, dict):
+        if "type" not in it:
+            raise ValueError("TLV list item object requires 'type'")
+        tc = _raw_tlv_type_code(it["type"])
+        return {"flag": it.get("flag", 1), "type": tc,
+                "value": _normalize_tlv_raw_value(tc, it.get("value"))}
+    if isinstance(it, bool):
+        return _litem_impl(TYPE_BOOL, it)
+    if isinstance(it, int):
+        t, v = compact_int_typed(it)
+        return {"flag": 1, "type": t, "value": v}
+    if isinstance(it, float):
+        return {"flag": 1, "type": TYPE_F32, "value": it}
+    if isinstance(it, str):
+        return {"flag": 1, "type": TYPE_STRING, "value": it}
+    raise ValueError(f"Unsupported raw TLV list item: {it!r}")
+
+
+def _default_old_value_for_type(tc: int, value):
+    if tc == TYPE_DATE:
+        return TYPE_DATE, {"iso": "1900-01-01", "extra": 0}
+    if tc == TYPE_BOOL:
+        return TYPE_BOOL, not bool(value)
+    if tc == TYPE_STRING:
+        return TYPE_STRING, ""
+    if tc in (TYPE_F32, TYPE_F64):
+        return tc, 0.0
+    if tc in (TYPE_I8, TYPE_U8, TYPE_I16, TYPE_U16, TYPE_I32, TYPE_U32,
+              TYPE_I64, TYPE_U64, TYPE_ID32, TYPE_ID32_ALT, TYPE_U24):
+        return TYPE_U8, 0
+    return TYPE_NULL, None
+
+
+def _litem_impl(t: int, val) -> dict:
+    return {"flag": 1, "type": t, "value": val}
+
+
 def _ref_record(ref_tag: str, target_id: int) -> dict:
     db_t, db_v = compact_int_typed(target_id)
     return _fld("nwvl", TYPE_RECORD, [
@@ -955,6 +1049,56 @@ class PatchBuilder:
             55, 1, 1, "REMR", TYPE_RECORD, rem_nw,
             extra_fields=[_fld("DBCI", TYPE_I32, _rand_rdui())],
         )
+
+    def create_record(self, table, fields: dict = None, uid: int = None,
+                      db_id: int = None, person_type=None) -> tuple:
+        """Create a new record in any of the 22 official FM27 tables.
+
+        Emits the table-55 ``ADDR`` meta operation followed by one typed change per
+        supplied field. ``fields`` maps a 4-char FourCC to a plain value (same forms
+        accepted by ``edit_field``: scalar, ISO date string, hex color, reference id)
+        or to an explicit control dict such as ``{"value": 1, "value_type": "u16"}``.
+        For the Person table (dtty=1), ``person_type`` selects ``dcty``: ``1``/``staff``
+        = Non-Player (default), ``2``/``player`` = Player.
+        """
+        dtty = self.resolve_table(table)
+        db_id, uid = self._alloc_new_ids(db_id=db_id, uid=uid)
+        addr_nw = [_fld("dtty", TYPE_U8, dtty)]
+        if dtty == 1:
+            if person_type is None:
+                pcty = 1
+            elif isinstance(person_type, str):
+                low = person_type.strip().lower()
+                if low in ("player", "2"):
+                    pcty = 2
+                elif low in ("staff", "non_player", "non-player", "nonplayer", "official", "1", ""):
+                    pcty = 1
+                else:
+                    pcty = int(low)
+            else:
+                pcty = int(person_type)
+            addr_nw.append(_fld("dcty", TYPE_U32, pcty))
+        addr_nw.append(_fld("duni", TYPE_UID_PAIR, [db_id, uid]))
+        self.add_raw_change(
+            55, 1, 1, "ADDR", TYPE_RECORD, addr_nw,
+            extra_fields=[_fld("ISCF", TYPE_BOOL, True), _fld("DBCI", TYPE_I32, _rand_rdui())],
+        )
+        ctrl_keys = (
+            "value", "value_type", "date", "color",
+            "club_id", "nation_id", "comp_id", "cont_id", "city_id",
+            "stadium_id", "award_id", "person_id", "old_value",
+        )
+        for code, spec_v in (fields or {}).items():
+            if not isinstance(code, str) or len(code) != 4:
+                raise ValueError(
+                    f"create_record({table!r}): field code must be a 4-char FourCC, got {code!r}"
+                )
+            if isinstance(spec_v, dict) and any(k in spec_v for k in ctrl_keys):
+                kwargs = {k: spec_v[k] for k in ctrl_keys if k in spec_v}
+                self.edit_field(table, uid, code, db_id=db_id, **kwargs)
+            else:
+                self.edit_field(table, uid, code, value=spec_v, db_id=db_id)
+        return db_id, uid
 
     def transfer_player(self, person_uid: int, club_id=None,
                         contract_expiry: str = None, join_date: str = None,
@@ -2374,6 +2518,39 @@ def apply_spec_to_builder(pb: PatchBuilder, spec: dict):
         )
         _register_ref(pb, cs.get("ref"), "person", db_id, uid)
 
+    # 4b. Generic record creation for ANY of the 22 official tables (ADDR + typed fields)
+    for cr in spec.get("create_records", []):
+        if not isinstance(cr, dict) or not cr.get("table"):
+            raise ValueError("create_records entry requires 'table'")
+        tbl = cr["table"]
+        dtty_cr = pb.resolve_table(tbl)
+        resolved_fields = {}
+        for code, val in (cr.get("fields") or {}).items():
+            finfo = (fm27_db_catalog.get_field_info(code, dtty=dtty_cr)
+                     if isinstance(code, str) and len(code) == 4 else None)
+            is_ref_field = bool(finfo and str(finfo.get("type", "")).startswith("ref:"))
+            if is_ref_field and isinstance(val, str) and val.startswith("$"):
+                alias = val[1:].strip()
+                if alias not in refs:
+                    raise ValueError(
+                        f"Unknown local $ref {val!r}; declare 'ref': {alias!r} on a create_* entry"
+                    )
+                val = refs[alias]["uid"]
+            elif (is_ref_field and isinstance(val, dict)
+                  and isinstance(val.get("value"), str) and val["value"].startswith("$")):
+                alias = val["value"][1:].strip()
+                if alias not in refs:
+                    raise ValueError(
+                        f"Unknown local $ref {val['value']!r}; declare 'ref': {alias!r} on a create_* entry"
+                    )
+                val = {**val, "value": refs[alias]["uid"]}
+            resolved_fields[code] = val
+        db_id, uid = pb.create_record(
+            tbl, fields=resolved_fields, uid=cr.get("uid"), db_id=cr.get("db_id"),
+            person_type=cr.get("person_type"),
+        )
+        _register_ref(pb, cr.get("ref"), str(tbl).strip().lower(), db_id, uid)
+
     # 5. High-level declarative player & club editors, plus raw edits / transfers / loans / lists
     for ep in spec.get("edit_players", []):
         c_hint = _opt_resolve("club", ep.get("player_club"), refs)
@@ -2757,6 +2934,60 @@ def apply_spec_to_builder(pb: PatchBuilder, spec: dict):
             p_db_id, p_uid = _resolve_target_pair("person", lg["person"], refs)
         pb.add_person_language(p_uid, lang_id=int(lg["lang_id"]), proficiency=lg.get("proficiency", 10), db_id=p_db_id)
 
+    # 5c. Generic raw TLV changes (any table / field / TLV type, full escape hatch)
+    for i, rc in enumerate(spec.get("raw_changes") or []):
+        if not isinstance(rc, dict):
+            raise ValueError(f"raw_changes[{i}] must be an object")
+        table = rc.get("table", rc.get("dtty"))
+        field = rc.get("field", rc.get("prty"))
+        if table is None:
+            raise ValueError(f"raw_changes[{i}] requires 'table' or 'dtty'")
+        if not isinstance(field, str) or len(field) != 4:
+            raise ValueError(f"raw_changes[{i}].field must be a 4-char FourCC, got {field!r}")
+        dtty = pb.resolve_table(table)
+        uid = rc.get("uid")
+        db_id = rc.get("db_id")
+        if isinstance(uid, str) and uid.startswith("$") and refs:
+            alias = uid[1:].strip()
+            if alias not in refs:
+                raise ValueError(f"raw_changes[{i}]: unknown local $ref {uid!r}")
+            if db_id is None:
+                db_id = refs[alias]["db_id"]
+            uid = refs[alias]["uid"]
+        if isinstance(db_id, str) and db_id.startswith("$") and refs:
+            alias = db_id[1:].strip()
+            if alias not in refs:
+                raise ValueError(f"raw_changes[{i}]: unknown local $ref {db_id!r}")
+            db_id = refs[alias]["db_id"]
+        if uid is None:
+            raise ValueError(f"raw_changes[{i}] requires 'uid'")
+        uid = int(uid)
+        db_id = uid if db_id is None else int(db_id)
+        if "nwvl" in rc and isinstance(rc["nwvl"], dict):
+            nw_type = _raw_tlv_type_code(rc["nwvl"].get("type"))
+            nw_val = _normalize_tlv_raw_value(nw_type, rc["nwvl"].get("value"))
+        elif "value_type" in rc or "type" in rc:
+            nw_type = _raw_tlv_type_code(rc.get("value_type", rc.get("type")))
+            nw_val = _normalize_tlv_raw_value(nw_type, rc.get("value"))
+        else:
+            # No explicit TLV type: delegate to catalog-aware edit_field.
+            pb.edit_field(table, uid, field, value=rc.get("value"), db_id=db_id,
+                          old_value=rc.get("old_value"))
+            continue
+        if isinstance(rc.get("odvl"), dict):
+            od_type = _raw_tlv_type_code(rc["odvl"].get("type"))
+            od_val = _normalize_tlv_raw_value(od_type, rc["odvl"].get("value"))
+        elif "old_value_type" in rc or "old_value" in rc:
+            od_type = _raw_tlv_type_code(rc.get("old_value_type", "null"))
+            od_val = _normalize_tlv_raw_value(od_type, rc.get("old_value"))
+        else:
+            od_type, od_val = _default_old_value_for_type(nw_type, nw_val)
+        extras = [_normalize_tlv_field_dict(x) for x in (rc.get("extra_fields") or [])]
+        pb.add_raw_change(
+            dtty, db_id, uid, field, nw_type, nw_val,
+            odvl_type=od_type, odvl_val=od_val, extra_fields=extras or None,
+        )
+
     # 6. Remove Records
     for rm in spec.get("remove_records", []):
         table = rm.get("table", "Person")
@@ -3115,12 +3346,12 @@ def main():
     p_imp = sub.add_parser("import-json", help="Pack a lossless JSON (from export-json) back into .fmf")
     p_imp.add_argument("in_json")
     p_imp.add_argument("out_fmf")
-    p_imp.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
+    p_imp.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "afe4", "fmf0", "fmf3", "fmf4"])
 
     p_bld = sub.add_parser("build", help="Build a brand-new .fmf patch from a high-level JSON spec")
     p_bld.add_argument("spec_json")
     p_bld.add_argument("out_fmf")
-    p_bld.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "fmf0", "fmf3"])
+    p_bld.add_argument("--mode", default="afe0", choices=["afe0", "afe3", "afe4", "fmf0", "fmf3", "fmf4"])
     p_bld.add_argument("--verify", action="store_true", help="Verify with FM27Simulator.exe")
 
     args = ap.parse_args()

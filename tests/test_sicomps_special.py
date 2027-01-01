@@ -19,22 +19,32 @@ def _field(tag, value_type, value):
     return {"tag": tag, "type": value_type, "value": value}
 
 
+def _fixture_row(home, away, year, hhmm, weekday, day, month, round_index, opaque20=0):
+    row = bytearray()
+    row += home.to_bytes(4, "little")
+    row += away.to_bytes(4, "little")
+    row += year.to_bytes(2, "little")
+    row += hhmm.to_bytes(2, "little")
+    row += bytes([weekday, day, month])
+    row += b"\xff" * 5
+    row += bytes([opaque20, round_index, 1])
+    row += b"\xff\xff"
+    assert len(row) == 25
+    return bytes(row)
+
+
 def _fixture_member():
     """Synthetic 0x09 fixture table; all IDs and rows are invented."""
     rows = [
-        (1000001, 1000002, "2030-01-02", 3, bytes(range(11))),
-        (1000003, 1000004, "2030-02-04", 5, bytes(range(10, 21))),
+        _fixture_row(1000001, 1000002, 2030, 1430, 4, 2, 1, 3),
+        _fixture_row(1000003, 1000004, 2030, 0, 2, 4, 2, 5),
     ]
     out = bytearray(MEMBER_HEADER)
     out.append(0x09)
     out += (77).to_bytes(4, "little")
     out += len(rows).to_bytes(4, "little")
-    for home, away, date_iso, round_index, tail in rows:
-        out += home.to_bytes(4, "little")
-        out += away.to_bytes(4, "little")
-        out += dbc_codec.encode_fm_date(date_iso)
-        out += round_index.to_bytes(2, "little")
-        out += tail
+    for row in rows:
+        out += row
     return bytes(out)
 
 
@@ -77,8 +87,19 @@ class TestSyntheticSicompsLayouts(unittest.TestCase):
         first = summary["fixtures"][0]
         self.assertEqual(first["team_uids"], [1000001, 1000002])
         self.assertEqual(first["date"]["iso"], "2030-01-02")
+        self.assertEqual((first["date"]["year"], first["date"]["month"], first["date"]["day"]),
+                         (2030, 1, 2))
+        self.assertEqual(first["time"], "14:30")
+        self.assertEqual(first["time_hhmm"], 1430)
+        self.assertEqual(first["weekday"], 4)
+        self.assertEqual(first["weekday_name"], "Wednesday")
         self.assertEqual(first["round"], 3)
+        self.assertEqual(first["round_index"], 3)
         self.assertEqual(first["raw_hex"], raw[17:42].hex())
+        second = summary["fixtures"][1]
+        self.assertIsNone(second["time"])
+        self.assertEqual(second["weekday_name"], "Monday")
+        self.assertEqual(second["round_index"], 5)
         self.assertEqual(summary["stages"], [])  # Existing non-JSON CLI summary contract.
 
     def test_nested_start_dates_and_private_string(self):
@@ -150,6 +171,30 @@ class TestOfficialSicompsLayouts(unittest.TestCase):
         self.assertEqual(report["layout_counts"].get("fixtures_fixed25"), 68)
         self.assertEqual(report["layout_counts"].get("nation_start_dates_tlv"), 3)
         self.assertTrue(report["ok"])
+
+    def test_all_16724_fixture_rows_decode_valid_date_time_and_weekday(self):
+        import datetime
+        checked = 0
+        for name, raw in self.members:
+            if not name.startswith("fixtures_"):
+                continue
+            parsed = fm27_editor_verify._parse_sicomps_member(raw)
+            for row in parsed["fixtures"]:
+                dt = row["date"]
+                self.assertIsNotNone(dt["iso"], (name, row["index"]))
+                self.assertGreaterEqual(dt["year"], 2000)
+                self.assertTrue(1 <= dt["month"] <= 12)
+                self.assertTrue(1 <= dt["day"] <= 31)
+                if row["time_hhmm"]:
+                    self.assertIsNotNone(row["time"])
+                    self.assertTrue(0 <= row["time_hhmm"] // 100 <= 23)
+                    self.assertTrue(0 <= row["time_hhmm"] % 100 <= 59)
+                if row["weekday"]:
+                    d = datetime.date(dt["year"], dt["month"], dt["day"])
+                    expected = (d.weekday() + 1) % 7 + 1  # 1=Sunday .. 7=Saturday
+                    self.assertEqual(row["weekday"], expected, (name, row["index"], row["weekday_name"]))
+                checked += 1
+        self.assertEqual(checked, 16724)
 
     def test_all_71_special_members_inspect_without_exception(self):
         special_names = [f"fixtures_{index}" for index in range(68)]
